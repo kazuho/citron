@@ -1,6 +1,6 @@
 # Hamaguri
 
-Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds the Vulkan command buffers for batched prompt processing and autoregressive generation. Both models also support fixed-token logit comparisons with llama.cpp. [Implementation plan](qwen-vulkan-implementation-plan.md)
+Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds the Vulkan command buffers for batched prompt processing and autoregressive generation. Both models also support fixed-token logit comparisons with llama.cpp. [Implementation plan](qwen-vulkan-implementation-plan.md) On the 65k English prompt, ordinary Hamaguri processes 2,856 input tokens/s on GSQ-RCO-IQ3_XXS. A local Strata-rdna3 build processes 5,560 from the same source checkpoint. [Same-card GPU measurements](examples/qwen4-benchmarks.md#same-card-comparison-with-strata-rdna3)
 
 ## Build and check a projection
 

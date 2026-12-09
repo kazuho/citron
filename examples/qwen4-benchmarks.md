@@ -2,6 +2,33 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
+## Same-card comparison with Strata-rdna3
+
+Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The local Strata runs finished prefill and stopped in verification, so they establish prompt throughput only. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+
+| Source checkpoint | Hamaguri seconds | Hamaguri input tok/s | Strata seconds | Strata input tok/s |
+|---|---:|---:|---:|---:|
+| GSQ-RCO-IQ3_XXS | 22.769 | 2,856 | 11.695 / 11.696 | 5,560 / 5,559 |
+| UD-Q4_K_M | 25.347 | 2,565 | 9.323 | 6,974 |
+
+The quant changes throughput in opposite directions in the two engines. Strata's Q4 run used its fused int8 prompt expert path. Running the IQ3 source in Strata required adding down-projection instantiations for the checkpoint's expert formats and a BF16 projection fallback. Its split tool rounded 241 small tensors to BF16 in compatibility mode. The experts and the PLE table came from the original checkpoint. The Q4 run used the published Unsloth shards. [Checkpoint revision](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_M)
+
+On IQ3, Hamaguri's first 64,512 input tokens spent 3.25 s scoring selected keys and accumulating values, 1.39 s scoring and selecting pools, and 1.69 s updating recurrent state. Strata reported 1.23, 0.65 and 0.56 s respectively across its 65,023-token prefill. Hamaguri's routed projections took 4.68 s. Strata attributed 3.26 s to routed gate/up and down GEMMs and 0.63 s to dequantization. The engines group preparation and projection work differently. Set `HAMAGURI_PROFILE_PROMPT=full` to sum GPU timestamps across full-width batches. Measure wall time in a separate uninstrumented run.
+
+### Compact projections and shared prompt reads
+
+Partial BF16 weight planes and the corresponding activation transpose cut a 2,048-by-512 projection from 0.244 to 0.064 ms in GPU replay. The model runner pays for both activation transposes. Sparse index scoring now shares each 16-key tile among 32 queries. The router shares each weight tile across eight input positions and eight output rows. The residual stream normalization writes the floating-point and quantized outputs in one dispatch. Packed resident weights still occupy 13.060 GiB. Target arenas use 16.643 GiB at 262,144 tokens and 14.415 GiB at 65,536.
+
+| Prompt and runner | Input tokens | Seconds to first token | Input tok/s | Emitted tok/s after first |
+|---|---:|---:|---:|---:|
+| RFC code, ordinary | 53,145 | 19.260 / 19.811 | 2,759 / 2,683 | 147.35 / 133.15 |
+| RFC prose, ordinary | 53,140 | 19.359 | 2,745 | 142.98 |
+| Frozen English, ordinary | 65,024 | 22.769 | 2,856 | 137.76 |
+| Frozen Python, ordinary | 65,024 | 22.479 | 2,893 | 144.99 |
+| RFC code, DFlash2, 128-token prefill | 53,145 | 27.877 | 1,906 | 180.68 |
+
+All five continuations matched their controls byte for byte, including the 302-token ordinary C response, the 1,209-token prose response and the 368-token speculative C response. The ordinary RFC code run at the preceding wider-prefill baseline took 21.719–21.799 s. On this checkpoint llama.cpp Vulkan previously took 28.340 s for prompt evaluation.
+
 ## Wider prefill on the RX 7900 XTX
 
 Ordinary Qwen4 prefill uses 768 input tokens per batch for long prompts. Each layer groups its actual top-eight expert assignments on the GPU. Each nonempty segment contains at most 64 assignments to one expert, and every assignment carries its original slot. Gate/up and down reuse the same ordering. A workgroup unpacks two output channels’ compact weights into registers once per segment and consumes the corresponding Q8 inputs four assignments at a time. The output goes directly to each original slot for the eight-expert reduction. [Expert grouping](../shaders/qwen4_ops.glsl) · [Routed projection](../shaders/qwen4_segment_prompt.comp)
