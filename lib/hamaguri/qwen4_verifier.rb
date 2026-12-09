@@ -31,13 +31,14 @@ module Hamaguri
 
     private
 
-    def build_layer(x, layer)
-      if @tap_layers.include?(layer)
+    # DFlash2 consumes each tapped attention block's normalized, gated input.
+    def mix(x, prefix, **kwargs)
+      result = super
+      if prefix == 'hc_attn' && @tap_layers.include?(@layer)
         raise 'multiple feature taps in one group' if @tap
-        @tap = alloc(@emb)
-        record(0,(@emb+63)/64,38,x,@tap,@emb)
+        @tap = result.first
       end
-      super
+      result
     end
 
     def state(words)
@@ -58,7 +59,6 @@ module Hamaguri
     end
 
     def token_fields(op)
-      return [1,2] if op==38
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
     end
 
