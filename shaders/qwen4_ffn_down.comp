@@ -22,8 +22,19 @@ void main() {
     limit=first+p.slot_count;
 #endif
     float routed=first==0 ? 0 : uintBitsToFloat(w[p.dest+4*t*p.emb+row]);
+#ifndef EXPERT_GROUP
+    // Resolve the entire router row before streaming any compact weights.
+    uint offsets[8];
+    [[unroll]] for(uint slot=0;slot<8;slot++)
+        offsets[slot]=p.down+w[p.ids+8*t+slot]*p.down_stride;
+    [[unroll]]
+#endif
     for(uint slot=first;slot<limit;slot++) {
+#ifdef EXPERT_GROUP
         uint weight=p.down+w[p.ids+8*t+slot]*p.down_stride;
+#else
+        uint weight=offsets[slot];
+#endif
         uint q=p.mid+((9*t+slot)*16+block)*10;
         float v=block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
         routed+=subgroupClusteredAdd(v,16)*uintBitsToFloat(w[p.routing+8*t+slot]);

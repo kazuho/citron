@@ -106,7 +106,7 @@ The one-expert pipeline also passed all 29 accepted-prefix and rollback checks a
 
 #### Reading one expert after another in one dispatch
 
-`bin/bench-qwen4 routes --fetch --prompt english` samples 16 real top-eight router rows from the first 8,192 tokens of the frozen English prompt. Each timed dispatch reads the eight IDs on device and all 10,813,440 bytes of their block-7 IQ3_S gate, up and down tensors in the same compact layout as inference. A separate dispatch streams through a disjoint 256 MiB buffer before each timed fetch. The driver shuffles the configurations and rows together, collects nine timed rounds after two warm-ups, and checks the output against a CPU sum of the selected tensor bytes. The table gives median useful GB/s with eager reads of all eight IDs.
+`bin/bench-qwen4 routes --fetch --prompt english` samples 16 real top-eight router rows from the first 8,192 tokens of the frozen English prompt. Each timed dispatch reads the eight IDs on device and all 10,813,440 bytes of their block-7 IQ3_S gate, up and down tensors in the same compact layout as inference. A separate dispatch streams through a disjoint 256 MiB buffer before each timed fetch. The driver shuffles the configurations and rows together, collects nine timed rounds after two warm-ups, and checks the output against a CPU checksum over every 32-bit word of the selected tensors. The table gives median useful GB/s with eager reads of all eight IDs.
 
 | 64-thread workgroups | One expert at a time | Eight streams |
 |---:|---:|---:|
@@ -116,6 +116,8 @@ The one-expert pipeline also passed all 29 accepted-prefix and rollback checks a
 | 768 | 802.2 | 809.4 |
 
 Every lane reads adjacent 16-byte values with its neighbors. In the one-stream case each workgroup walks the eight experts in router order without any inter-expert barrier. With eight streams each workgroup owns a slice of one expert. Independent workgroups may progress at different rates in both cases. At 440 groups, one pass across all lanes exactly covers one 450,560-byte projection per expert. Loading each ID only when needed reduced the one-stream result there to 779.1 GB/s. A second layout assigned 4 KiB contiguous tiles to workgroups and ordered the workgroup IDs by expert or round-robin across eight experts. These reached 687.9 and 693.2 GB/s respectively. The fetch kernels omit router score computation, activation loads, dequantization, matrix products and residual writes.
+
+The full-group inference down projection now resolves all eight compact weight addresses before starting its unrolled loop. It consumes one expert at a time and accumulates in routing order. On the project brief, alternating builds in control, eager, eager, control order took 0.321, 0.311, 0.312 and 0.323 ms per token in the down stage. All four runs matched the 96-token control. On the full RFC, ordinary decode with eager addresses emitted the same 1,209 tokens at 142.82 tok/s. The previous 142.41 and 143.03 tok/s runs bracket that result. At RFC code depth all 29 accepted-prefix cases matched the independent scalar candidate rows and full next-token logits.
 
 ```sh
 bin/bench-qwen4 ordinary --prompt rfc-prose --label all-eight
