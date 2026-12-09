@@ -53,3 +53,21 @@ all: build/libvocab.so
 
 build/libvocab.so: native/vocab.cpp | build
 	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama
+
+all: build/attention_tile.spv
+
+build/attention_tile.spv: shaders/attention_tile.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/libpack.so build/tile_matvec.spv
+
+build/libpack.so: native/pack.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+	$(CC) $(CFLAGS) -O3 -fopenmp -fPIC -shared -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/ggml/src $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lggml-base
+
+build/tile_matvec.spv: shaders/tile_matvec.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/prepare.spv
+
+build/prepare.spv: shaders/prepare.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

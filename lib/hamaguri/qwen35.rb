@@ -4,15 +4,22 @@ require_relative 'weights'
 module Hamaguri
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Qwen35
-    KERNELS = %w[decode q8_matvec iq4_xs_matvec f16_matvec grid_matvec].freeze
-    PACKED = { 'Q8_0' => 1, 'IQ4_XS' => 2, 'IQ2_XXS' => 4, 'IQ3_XXS' => 4, 'IQ3_S' => 4, 'IQ2_S' => 4 }.freeze
+    KERNELS = %w[decode attention_tile prepare].freeze
+    # Shader format and words of storage per 32 weights.
+    TILES = { 'IQ2_XXS' => [2,3], 'IQ2_XS' => [7,3], 'IQ2_S' => [8,3],
+              'IQ3_XXS' => [3,4], 'IQ3_S' => [4,4], 'IQ4_XS' => [5,9],
+              'Q8_0' => [5,9], 'Q4_K' => [6,5], 'IQ1_S' => [9,9], 'IQ1_M' => [9,9],
+              'Q3_K' => [9,9], 'Q2_K' => [10,4] }.freeze
     attr_reader :input, :output, :position, :checkpoints
 
-    def initialize(model, layers, capacity, logits: false)
+    def initialize(model, layers, capacity, logits: false, greedy: false)
       @model = model
       @words = 0
       @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
       @table_offset = alloc(@tables.bytesize / 4)
+      @variants = {}
+      @quantized = {}
+      @normalizer = {}
       @weights = {}
       @dispatches = []
       @zero = []
@@ -27,36 +34,66 @@ module Hamaguri
       if logits
         @output_size = model.tensors.fetch('output.weight').dims.last
         @layer = nil
-        @output = matrix('output', norm(@output, 'output_norm', @emb))
+        @output = matrix('output', prepared_norm(@output, 'output_norm').last)
+        if greedy
+          blocks = (@output_size + 255) / 256
+          values, ids = alloc(blocks), alloc(blocks)
+          record(0, blocks, 11, @output, values, ids, @output_size, 256, 0)
+          @output = alloc(1)
+          record(0, 1, 11, values, alloc(1), @output, blocks, blocks, ids)
+          @output_size = 1
+        end
       end
     end
 
-    def run(resident: false)
+    def run(resident: false, previous: nil, readback: true)
       paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
-      Compute.open(@words * 4, paths.shift) do |ctx, arena|
+      Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
         paths.each do |path|
           shader = File.binread(path)
           Compute.check(Compute.hm_add_kernel(ctx, shader, shader.bytesize))
         end
+        shader = File.binread(File.expand_path('../../build/tile_matvec.spv', __dir__))
+        @variants.each_key do |formats|
+          Compute.check(Compute.hm_add_variant(ctx, shader, shader.bytesize, 2, formats.pack('L2')))
+        end
         File.open(@model.path, 'rb') do |io|
-          @weights.each_value { |offset, t, expand| Weights.load(io, t, arena + offset * 4, expand) }
+          @weights.each_value do |offset, t, expand|
+            Weights.load(io, t, arena + offset * 4, expand, tile_words: TILES[t.type]&.last)
+          end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
           Compute.check(Compute.hm_upload(ctx))
-          Compute.hm_input(ctx, @input * 4, @emb * 4)
+          if previous
+            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @emb * 4)
+          else
+            Compute.hm_input(ctx, @input * 4, @emb * 4)
+          end
           Compute.hm_input(ctx, @position * 4, 4)
         end
         @dispatches.each do |kernel, groups, params|
           Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
         end
-        Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident
+        Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.hm_finish(ctx))
         yield ctx, arena, name
       end
+    end
+
+    def gpu_times(ctx)
+      buf = "\0" * (8 * @dispatches.size)
+      count = Compute.hm_last_times(ctx, buf, @dispatches.size)
+      sums = Hash.new(0.0)
+      buf.unpack('d*').first(count).each_with_index do |ms, i|
+        kernel, _, params = @dispatches[i]
+        label = kernel.zero? ? "decode_op_#{params.first}" : KERNELS.fetch(kernel, "projection")
+        sums[label] += ms
+      end
+      sums
     end
 
     private
@@ -80,22 +117,43 @@ module Hamaguri
       key = @layer ? "blk.#{@layer}.#{name}" : name
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)
-        expand = t.type != 'F32' && !PACKED.key?(t.type)
-        bytes = expand ? t.dims.reduce(:*) * 2 : Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
+        tile = TILES[t.type]
+        expand = t.type != 'F32' && !tile
+        if tile
+          cols, rows = t.dims
+          raise "unaligned tile matrix #{name}" unless cols % 256 == 0 && rows % 4 == 0
+          bytes = cols * rows / 32 * tile.last * 4
+        else
+          bytes = t.dims.reduce(:*) * (expand ? 2 : 4)
+        end
         [alloc((bytes + 3) / 4), t, expand]
       end
     end
 
-    def matrix(name, x)
-      offset, t = weight(name + '.weight')
+    def fused_projection(x, first, second: nil, residual: 0)
+      offset, t = first
       cols, rows = t.dims
-      y = alloc(rows)
-      row_words = (PACKED.key?(t.type) ? Weights.row_size(t) : cols * 2) / 4
-      (0...rows).step(65535) do |start|
-        record(PACKED.fetch(t.type, 3), [65535, rows - start].min, offset + start * row_words, x, y + start, cols,
-               @table_offset, GGUF::TYPES.index(t.type), Weights.row_size(t) * 256 / cols)
+      raise 'unsupported projection dimensions' unless cols % 256 == 0 && rows % 4 == 0 && rows/4 <= 65535
+      qx = @quantized[x] ||= begin
+        dest = alloc(10 * cols / 32)
+        record(2, cols / 32, x, 0, 0, 0, 0, dest, 0)
+        dest
       end
+      other = 0
+      formats = [TILES.fetch(t.type, [1]).first, 0]
+      if second
+        other, u = second
+        raise 'incompatible gate and up projections' unless t.dims == u.dims
+        formats[1] = TILES.fetch(u.type, [1]).first
+      end
+      kernel = @variants[formats] ||= KERNELS.size + @variants.size
+      y = alloc(rows)
+      record(kernel, rows/4, x, qx, y, cols, offset, other, residual, @normalizer.fetch(x, 0), @table_offset)
       y
+    end
+
+    def matrix(name, x)
+      fused_projection(x, weight(name + '.weight'))
     end
 
     def record(kernel, groups, *args)
@@ -114,14 +172,24 @@ module Hamaguri
       y
     end
 
+    def prepared_norm(x, name, addend = 0)
+      blocks = @emb / 32
+      residual = addend.zero? ? x : alloc(@emb)
+      weighted, qx, sums, inv = alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
+      record(2, blocks, x, addend, residual, weight(name + '.weight').first, weighted, qx, sums)
+      record(0, 1, 12, sums, inv, blocks, @emb, @eps)
+      @normalizer[weighted] = inv
+      @quantized[weighted] = qx
+      [residual, weighted]
+    end
+
     def build_layer(x, layer)
       @layer = layer
-      y = norm(x, 'attn_norm', @emb)
+      _, y = prepared_norm(x, 'attn_norm')
       attn = (layer + 1) % meta('full_attention_interval') == 0 ? attention(y) : recurrent(y)
-      residual = elementwise(4, x, attn, @emb)
-      y = norm(residual, 'post_attention_norm', @emb)
-      ffn = elementwise(3, matrix('ffn_gate', y), matrix('ffn_up', y), meta('feed_forward_length'))
-      @checkpoints[layer] = elementwise(4, residual, matrix('ffn_down', ffn), @emb)
+      residual, y = prepared_norm(x, 'post_attention_norm', attn)
+      ffn = fused_projection(y, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
+      @checkpoints[layer] = fused_projection(ffn, weight('ffn_down.weight'), residual: residual)
     end
 
     def recurrent(x)
@@ -159,7 +227,10 @@ module Hamaguri
         cache
       end
       out = alloc(dim * heads)
-      record(0, heads, 7, qrot, kc, vc, qg, out, @position, dim, kvheads, heads/kvheads)
+      tiles = (@capacity + 15) / 16
+      partial = alloc(heads * tiles * (dim + 2))
+      record(1, heads * tiles, qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
+      record(0, heads, 7, partial, qg, out, dim, @position, tiles)
       matrix('attn_output', out)
     end
   end

@@ -4,28 +4,32 @@ module Hamaguri
   module Compute
     extend Fiddle::Importer
     dlload File.expand_path('../../build/libhamaguri.so', __dir__)
-    extern 'int hm_create(void *, unsigned int, void *, size_t)'
+    extern 'int hm_create(void *, unsigned int, void *, size_t, void *)'
     extern 'void hm_free(void *)'
     extern 'void *hm_mapped(void *)'
     extern 'char *hm_device_name(void *)'
     extern 'void hm_dispatch(void *, void *, unsigned int)'
+    extern 'int hm_add_variant(void *, void *, size_t, unsigned int, void *)'
     extern 'int hm_add_kernel(void *, void *, size_t)'
     extern 'void hm_record(void *, unsigned int, void *, unsigned int)'
     extern 'int hm_upload(void *)'
     extern 'void hm_input(void *, unsigned int, unsigned int)'
     extern 'void hm_output(void *, unsigned int, unsigned int)'
     extern 'int hm_finish(void *)'
+    extern 'void hm_link(void *, void *, unsigned int, unsigned int, unsigned int)'
+    extern 'int hm_run_chain(void *, unsigned int)'
+    extern 'int hm_last_times(void *, void *, unsigned int)'
     extern 'int hm_run(void *)'
 
     def self.check(status)
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
-    def self.open(bytes, shader)
+    def self.open(bytes, shader, parent: nil)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
       slot = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
       code = File.binread(shader)
-      check(hm_create(slot, bytes, code, code.bytesize))
+      check(hm_create(slot, bytes, code, code.bytesize, parent))
       handle = slot.ptr
       begin
         yield handle, hm_mapped(handle)

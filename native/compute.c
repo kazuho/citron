@@ -6,11 +6,12 @@
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 typedef struct {
+    int owns_device;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
     VkPhysicalDevice gpu;
-    uint32_t bytes;
+    uint32_t bytes, family;
     VkBuffer local_buffer;
     VkDeviceMemory local_memory;
     VkBuffer buffer;
@@ -18,12 +19,15 @@ typedef struct {
     void *mapped;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
-    VkPipeline pipelines[16];
+    VkPipeline pipelines[128];
     uint32_t pipeline_count;
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd;
+    VkQueryPool timers;
+    float timestamp_ns;
+    uint32_t timed_dispatches;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 } Compute;
 
@@ -31,6 +35,7 @@ void hm_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -42,63 +47,93 @@ void hm_free(Compute *c) {
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
-        vkDestroyDevice(c->device, NULL);
+        if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
-    vkDestroyInstance(c->instance, NULL);
+    if (c->owns_device) vkDestroyInstance(c->instance, NULL);
     free(c);
 }
 
-int hm_add_kernel(Compute *c, const uint32_t *code, size_t length) {
-    if (c->pipeline_count == 16) return VK_ERROR_TOO_MANY_OBJECTS;
+int hm_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    VkSpecializationMapEntry entries[2] = {{0,0,4},{1,4,4}};
+    VkSpecializationInfo spec = {count, entries, count*4, values};
+    if (c->pipeline_count == 128 || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = length, .pCode = code};
     VkShaderModule shader;
     VkResult rc = vkCreateShaderModule(c->device, &sm, NULL, &shader);
     if (rc != VK_SUCCESS) return rc;
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main"}};
+        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
     return rc;
 }
 
+int hm_add_kernel(Compute *c, const uint32_t *code, size_t length) {
+    return hm_add_variant(c, code, length, 0, NULL);
+}
+
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
-int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length) {
+int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent) {
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult rc;
-    VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    CHECK(vkCreateInstance(&instance, NULL, &c->instance));
-    uint32_t n = 0, family = 0;
-    CHECK(vkEnumeratePhysicalDevices(c->instance, &n, NULL));
-    if (!n) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-    VkPhysicalDevice *devices = calloc(n, sizeof(*devices));
-    if (!devices) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
-    rc = vkEnumeratePhysicalDevices(c->instance, &n, devices);
-    VkPhysicalDevice gpu = devices[0];
-    free(devices);
-    if (rc != VK_SUCCESS) goto fail;
-    c->gpu = gpu;
-    c->bytes = bytes;
+    VkPhysicalDevice gpu;
+    uint32_t family = 0;
+    int timestamps = 0;
     VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(gpu, &props);
-    memcpy(c->name, props.deviceName, sizeof(c->name));
+    c->bytes = bytes;
+    if (parent) {
+        c->gpu = gpu = parent->gpu;
+        c->device = parent->device;
+        c->queue = parent->queue;
+        family = parent->family;
+        timestamps = parent->timers != VK_NULL_HANDLE;
+        vkGetPhysicalDeviceProperties(gpu, &props);
+        memcpy(c->name, parent->name, sizeof(c->name));
+    } else {
+        c->owns_device = 1;
+        VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+        VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+        CHECK(vkCreateInstance(&instance, NULL, &c->instance));
+        uint32_t n = 0;
+        CHECK(vkEnumeratePhysicalDevices(c->instance, &n, NULL));
+        if (!n) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        VkPhysicalDevice *devices = calloc(n, sizeof(*devices));
+        if (!devices) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+        rc = vkEnumeratePhysicalDevices(c->instance, &n, devices);
+        gpu = devices[0];
+        free(devices);
+        if (rc != VK_SUCCESS) goto fail;
+        c->gpu = gpu;
+        vkGetPhysicalDeviceProperties(gpu, &props);
+        memcpy(c->name, props.deviceName, sizeof(c->name));
+        if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
+        VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
+        if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
+        while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        timestamps = family < n && families[family].timestampValidBits == 64;
+        free(families);
+        if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        float priority = 1;
+        VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+        VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
+        vkGetPhysicalDeviceFeatures2(gpu, &features);
+        if (!v13.shaderIntegerDotProduct) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        v13 = (VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .shaderIntegerDotProduct = VK_TRUE};
+        VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13};
+        CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
+        vkGetDeviceQueue(c->device, family, 0, &c->queue);
+    }
+    c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
-    VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
-    if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
-    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
-    while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
-    free(families);
-    if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    float priority = 1;
-    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
-    CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
-    vkGetDeviceQueue(c->device, family, 0, &c->queue);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->buffer));
@@ -151,6 +186,13 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
+    if (timestamps && getenv("HAMAGURI_PROFILE")) {
+        VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1024};
+        CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
+        c->timestamp_ns = props.limits.timestampPeriod;
+        vkCmdResetQueryPool(c->cmd, c->timers, 0, 1024);
+    }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     *out = c;
     return VK_SUCCESS;
@@ -176,11 +218,14 @@ void hm_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
 }
 
 void hm_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
+    int timed = c->timers && c->timed_dispatches < 512;
+    if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
     vkCmdPushConstants(c->cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, params);
     vkCmdDispatch(c->cmd, groups, 1, 1);
     barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches++ + 1);
 }
 
 static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags src_access,
@@ -259,4 +304,32 @@ int hm_run(Compute *c) {
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c->cmd};
     VkResult rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(c->queue) : rc;
+}
+
+int hm_last_times(Compute *c, double *ms, uint32_t capacity) {
+    uint64_t ticks[1024];
+    uint32_t n = c->timed_dispatches;
+    if (!n || n > capacity) return 0;
+    if (vkGetQueryPoolResults(c->device, c->timers, 0, 2*n, sizeof(ticks), ticks, sizeof(*ticks),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
+    for (uint32_t i = 0; i < n; ++i) ms[i] = (ticks[2*i+1]-ticks[2*i]) * (double)c->timestamp_ns / 1e6;
+    return n;
+}
+
+void hm_link(Compute *dst, Compute *src, uint32_t input, uint32_t output, uint32_t bytes) {
+    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy copy = {output, input, bytes};
+    vkCmdCopyBuffer(dst->cmd, src->local_buffer, dst->local_buffer, 1, &copy);
+    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+
+int hm_run_chain(Compute **groups, uint32_t count) {
+    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmds[count];
+    for (uint32_t i = 0; i < count; ++i) cmds[i] = groups[i]->cmd;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
+    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
 }

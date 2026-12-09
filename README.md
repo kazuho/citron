@@ -44,11 +44,18 @@ bin/dense-completion "$dense" examples/summary-prompt.txt 96
   -ctk q8_0 -ctv q8_0 --temp 0 --repeat-penalty 1 -n 96 --no-warmup --perf
 ```
 
-On one RX 7900 XTX run, both engines finished a one-sentence summary and identified the hardware and the differences in quantization, context and decoding. Hamaguri took 65.40 s from process launch through exit, including 20.30 s to initialize and 33.29 s from ready to first token. Its output rate after the first token was 6.96 tokens/s. The llama.cpp process finished in 6.46 s, with 0.84 s reported for prompt evaluation and 48.89 tokens/s for decode. Hamaguri currently processes prompt tokens individually and keeps the four-layer command buffers resident during generation.
+On the RX 7900 XTX, both engines generated a one-sentence summary identifying the hardware and the differences in quantization, context and decoding. The measurements below are single runs on the same document.
+
+| Engine | Decode (tokens/s) | Prompt or first-token time | Process launch through exit |
+|---|---:|---:|---:|
+| Hamaguri, fused Vulkan | 41.33 | 6.07 s ready to first token | 17.03 s |
+| llama.cpp Vulkan | 48.89 | 0.84 s prompt evaluation | 6.46 s |
+
+Hamaguri emitted 81 tokens. Its decode rate counts the 80 intervals between first and last emission. Initialization took 8.72 s. The earlier resident implementation took 65.40 s overall and decoded at 6.96 tokens/s. The fused implementation submits the full model once per token, uses packed integer dot products and performs greedy token selection on the GPU. Prompt evaluation still steps through tokens individually.
 
 ## Dense decode on fixed tokens
 
-The first cycle contains three Gated DeltaNet layers and one causal attention layer. The graph retains the convolution history, delta state and Q8_0 K/V cache between tokens. The full-model runner streams four layers at a time through VRAM and applies the final normalization and vocabulary projection. It keeps IQ4_XS, Q8_0, IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S projections packed and expands the remaining dense matrix formats to FP16 at load time. The host gathers input embedding rows from the GGUF.
+The first cycle contains three Gated DeltaNet layers and one causal attention layer. The graph retains the convolution history, delta state and Q8_0 K/V cache between tokens. The full-model runner streams four layers at a time through VRAM and applies the final normalization and vocabulary projection. The tiled projection packs twelve GGUF matrix formats for integer dot products with quantized activations. Run `bin/check-tile-matvec "$dense"` to compare each format with a reference dot product on model weights. The host gathers input embedding rows from the GGUF.
 
 ```sh
 tokens=build/reference/llamacpp-Qwen3.8-27B-UD-IQ3_XXS-tokens.bin
@@ -62,7 +69,7 @@ make build/libbench-matvec.so
 bin/check-projection --bench "$dense" blk.0.attn_qkv.weight
 ```
 
-For the three tokens in “Hamaguri”, the 64-layer run on the RX 7900 XTX matched llama.cpp Vulkan’s top-1 ID and top-20 set at each position. Relative L2 errors were 1.42%, 1.43% and 0.73%. The CPU reference differed from Hamaguri on the first top-1 ID. For the 5120 × 10240 IQ4_XS Q/K/V projection, median submit-to-completion latency was 0.271 ms for Hamaguri and 0.091 ms for GGML Vulkan on the same card.
+For the three tokens in “Hamaguri”, the original 64-layer run on the RX 7900 XTX matched llama.cpp Vulkan’s top-1 ID and top-20 set at each position. Relative L2 errors were 1.42%, 1.43% and 0.73%. The CPU reference differed from Hamaguri on the first top-1 ID. For the 5120 × 10240 IQ4_XS Q/K/V projection, median submit-to-completion latency was 0.271 ms for Hamaguri and 0.091 ms for GGML Vulkan on the same card.
 
 ## Qwen4 expert replay
 

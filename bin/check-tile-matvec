@@ -1,0 +1,56 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/qwen35'
+
+abort "usage: #{$0} QWEN35.gguf" unless ARGV.size == 1
+model = Hamaguri::GGUF.new(ARGV.first)
+build = File.expand_path('../build', __dir__)
+vk = Hamaguri::Compute
+weights = Hamaguri::Weights
+tables = File.binread(File.join(build, 'iq-tables.bin'))
+rng = Random.new(42)
+File.open(model.path, 'rb') do |io|
+  Hamaguri::Qwen35::TILES.each do |type, (format, words)|
+    t = model.tensors.values.find { |v| v.type == type && v.dims.size == 2 && v.dims[0] % 256 == 0 && v.dims[1] >= 4 }
+    abort "missing #{type} test weight" unless t
+    cols = t.dims.first
+    rows = [t.dims.last / 4 * 4, 64].min
+    type_id = Hamaguri::GGUF::TYPES.index(type)
+    stride = weights.row_size(t)
+    raw = io.pread(stride * rows, t.offset)
+    input = Array.new(cols) { rng.rand * 2 - 1 }.pack('e*')
+    x = tables.size/4
+    qx = x + cols
+    w = qx + cols/32*10
+    out = w + rows*cols/32*words
+    vk.open((out+rows)*4, File.join(build,'prepare.spv')) do |ctx, arena|
+      abort 'expected RX 7900 XTX' unless vk.hm_device_name(ctx).to_s.include?('7900 XTX')
+      code = File.binread(File.join(build,'tile_matvec.spv'))
+      vk.check(vk.hm_add_variant(ctx, code, code.size, 2, [format,0].pack('L2')))
+      arena[0,tables.size] = tables
+      arena[x*4,input.size] = input
+      weights.hm_pack_tiles(type_id, raw, arena+w*4, cols, rows)
+      params = [x,0,0,0,0,qx,0]+[0]*9
+      vk.hm_record(ctx,0,params.pack('L16'),cols/32)
+      params = [x,qx,out,cols,w,0,0,0,0]+[0]*7
+      vk.hm_record(ctx,1,params.pack('L16'),rows/4)
+      vk.check(vk.hm_finish(ctx))
+      vk.check(vk.hm_run(ctx))
+      actual = arena[out*4,rows*4].unpack('e*')
+      # The dot product consumes a symmetrically quantized activation.
+      quant = input.unpack('e*').each_slice(32).flat_map do |block|
+        scale = [block.map(&:abs).max / 127].pack('e').unpack1('e')
+        block.map { |v| scale.zero? ? 0 : (v/scale).round(half: :even) * scale }
+      end
+      floats = "\0" * (cols*4)
+      decode = weights.method("dequantize_row_#{type.downcase.sub('_k', '_K')}")
+      expected = rows.times.map do |r|
+        decode.call(raw.byteslice(r*stride,stride),floats,cols)
+        a = floats.unpack('e*')
+        cols.times.sum { |i| a[i]*quant[i] }
+      end
+      error = Math.sqrt(actual.zip(expected).sum { |a,b| (a-b)**2 } / expected.sum { |v| v*v })
+      puts "%-8s relative L2 %.6g" % [type,error]
+      abort "packed projection mismatch" unless error < 0.002
+    end
+  end
+end

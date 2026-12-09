@@ -93,26 +93,22 @@ void cache_write() {
         w[base+1+lane]=bits;
     }
 }
-float cached(uint cache, uint at) {
-    uint base=cache+(at/32)*9;
-    return unpackHalf2x16(w[base]).x*float(bitfieldExtract(int(w[base+1+(at%32)/4]),int(at%4)*8,8));
-}
+// Merge the populated tiles and apply the query gate.
 void attention() {
-    uint dim=p.g, kvheads=p.h, head=row, kvhead=head/p.i;
-    float acc[4]; for(uint z=0;z<4;z++) acc[z]=0;
-    float mx=-1e30, denom=0;
-    for(uint pos=0;pos<=w[p.f];pos++) {
-        uint base=(pos*kvheads+kvhead)*dim;
-        float dotp=0;
-        for(uint t=lane;t<dim;t+=64) dotp+=readf(p.a+head*dim+t)*cached(p.b,base+t);
-        float score=sum64(dotp)*inversesqrt(float(dim));
-        float hi=max(mx,score), old=exp(mx-hi), weight=exp(score-hi);
-        denom=denom*old+weight;
-        for(uint t=lane;t<dim;t+=64) acc[t/64]=acc[t/64]*old+weight*cached(p.c,base+t);
-        mx=hi;
+    uint dim=p.d, tiles=p.f, count=w[p.e]/16+1;
+    uint base=p.a+row*tiles*(dim+2);
+    float mx=readf(base+dim);
+    for(uint i=1;i<count;i++) mx=max(mx,readf(base+i*(dim+2)+dim));
+    for(uint t=lane;t<dim;t+=64) {
+        float sum=0, acc=0;
+        for(uint i=0;i<count;i++) {
+            uint off=base+i*(dim+2);
+            float f=exp(readf(off+dim)-mx);
+            sum+=f*readf(off+dim+1);
+            acc+=f*readf(off+t);
+        }
+        put(p.c+row*dim+t,acc/sum*sigmoid(readf(p.b+(row*2+1)*dim+t)));
     }
-    for(uint t=lane;t<dim;t+=64)
-        put(p.e+head*dim+t,acc[t/64]/denom*sigmoid(readf(p.d+(head*2+1)*dim+t)));
 }
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
@@ -145,6 +141,28 @@ void route() {
     float total=sum64(value);
     if(lane<p.e) put(p.c+lane,value/total);
 }
+// Two passes reduce the vocabulary without transferring logits back to Ruby.
+void argmax() {
+    float best=-1.0/0.0;
+    uint best_id=0xffffffff;
+    for(uint j=lane;j<p.e;j+=64) {
+        uint idx=row*p.e+j;
+        if(idx>=p.d) break;
+        float val=readf(p.a+idx);
+        uint id=p.f==0 ? idx : w[p.f+idx];
+        if(val>best || (val==best && id<best_id)) { best=val; best_id=id; }
+    }
+    candidates[lane]=best; expert_ids[lane]=best_id;
+    barrier();
+    for(uint s=32;s>0;s/=2) {
+        if(lane<s && (candidates[lane+s]>candidates[lane] ||
+                (candidates[lane+s]==candidates[lane] && expert_ids[lane+s]<expert_ids[lane]))) {
+            candidates[lane]=candidates[lane+s]; expert_ids[lane]=expert_ids[lane+s];
+        }
+        barrier();
+    }
+    if(lane==0) { put(p.b+row,candidates[0]); w[p.c+row]=expert_ids[0]; }
+}
 void main() {
     switch(p.op) {
     case 0: norm(); break;
@@ -156,6 +174,14 @@ void main() {
     case 6: cache_write(); break;
     case 7: attention(); break;
     case 8: route(); break;
+    case 12: {
+        float ss=0;
+        for(uint i=lane;i<p.c;i+=64) ss+=readf(p.a+i);
+        float inv=inversesqrt(sum64(ss)/float(p.d)+uintBitsToFloat(p.e));
+        if(lane==0) put(p.b,inv);
+        break;
+    }
+    case 11: argmax(); break;
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
     }
 }

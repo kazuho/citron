@@ -1,0 +1,37 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Sixteen positions per tile. Each cluster of 16 lanes computes one Q.K.
+// The same workgroup produces the tile's weighted value and softmax factors.
+layout(local_size_x=256) in;
+layout(binding=0, std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles; } p;
+shared float scores[16];
+float cached(uint base,uint at) {
+    uint block=base+(at/32)*9;
+    return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
+}
+void main() {
+    uint tile=gl_WorkGroupID.x%p.tiles, head=gl_WorkGroupID.x/p.tiles;
+    uint first=tile*16, last=w[p.pos];
+    if(first>last) return;
+    uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
+    float score=0;
+    if(pos<=last) {
+        uint base=(pos*p.kvheads+kvhead)*p.dim;
+        for(uint i=lane%16;i<p.dim;i+=16)
+            score+=cached(p.k,base+i)*uintBitsToFloat(w[p.q+head*p.dim+i]);
+    }
+    score=subgroupClusteredAdd(score,16)*inversesqrt(float(p.dim));
+    if(lane%16==0) scores[lane/16]=pos<=last ? score : -1.0/0.0;
+    barrier();
+    float mx=scores[0],sum=0,acc=0;
+    uint count=min(16,last-first+1),out_at=p.partial+gl_WorkGroupID.x*(p.dim+2);
+    for(uint i=1;i<count;i++) mx=max(mx,scores[i]);
+    for(uint i=0;i<count;i++) {
+        float factor=exp(scores[i]-mx);
+        if(lane<p.dim) acc+=factor*cached(p.v,((first+i)*p.kvheads+kvhead)*p.dim+lane);
+        sum+=factor;
+    }
+    if(lane<p.dim) w[out_at+lane]=floatBitsToUint(acc);
+    if(lane==0) { w[out_at+p.dim]=floatBitsToUint(mx); w[out_at+p.dim+1]=floatBitsToUint(sum); }
+}

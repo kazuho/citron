@@ -1,0 +1,29 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// One wave prepares a block of 32 input values. A common positive RMS
+// factor commutes with symmetric quantization and can be applied by the
+// consuming projection, after its dot product.
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,addend,residual,weight,weighted,qx,sums; } p;
+void main() {
+    uint block=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,i=32*block+lane;
+    float val=uintBitsToFloat(w[p.x+i]);
+    if(p.addend!=0) {
+        val+=uintBitsToFloat(w[p.addend+i]); w[p.residual+i]=floatBitsToUint(val);
+    }
+    if(p.weight!=0) {
+        float ss=subgroupAdd(val*val);
+        if(lane==0) w[p.sums+block]=floatBitsToUint(ss);
+        val*=uintBitsToFloat(w[p.weight+i]); w[p.weighted+i]=floatBitsToUint(val);
+    }
+    float scale=subgroupMax(abs(val))/127.0;
+    int code=scale==0 ? 0 : int(roundEven(val/scale));
+    int total=subgroupAdd(code);
+    uint dst=p.qx+10*block;
+    if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+    uint bits=uint(code)&255;
+    uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+    if(lane%4==0) w[dst+1+lane/4]=packed;
+}

@@ -34,7 +34,8 @@ end
 def with_groups(groups, active = [], &work)
   return yield(active) if active.size == groups.size
   group = groups.fetch(active.size)
-  group.run(resident: true) do |ctx, arena, device|
+  previous = [active.last[1], active.last[0].output] unless active.empty?
+  group.run(resident: true, previous: previous, readback: active.size == groups.size-1) do |ctx, arena, device|
     warn device if active.empty?
     with_groups(groups, active + [[group, ctx, arena]], &work)
   end
@@ -56,50 +57,52 @@ begin
   abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
   n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
   embedding = model.tensors.fetch('token_embd.weight')
-  logit_bytes = embedding.dims[1] * 4
   graphs = (0...n_layers).step(4).map do |l|
     Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity)
   end
-  graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true)
+  graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true, greedy: true)
   with_groups(graphs) do |active|
     ready = clock
     warn "ready after %.3f s, %d prompt tokens" % [ready-start, ids.size]
+    chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
     generated = 0
-    first = nil
+    first = last_emitted = nil
     STDOUT.binmode
     File.open(path, 'rb') do |io|
       pos = 0
       id = ids.first
       loop do
         hidden = Hamaguri::Weights.embedding(io, embedding, id)
-        active.each_with_index do |(graph, ctx, arena), index|
-          head = index == active.size-1
-          break if head && pos < ids.size-1
-          arena[graph.position * 4, 4] = [pos].pack('L<')
-          arena[graph.input * 4, hidden.bytesize] = hidden
-          Hamaguri::Compute.check(Hamaguri::Compute.hm_run(ctx))
-          hidden = arena[graph.output * 4, head ? logit_bytes : hidden.bytesize]
-        end
+        active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
+        position = [pos].pack('L<')
+        active.each { |graph, _, arena| arena[graph.position * 4, 4] = position }
+        count = pos < ids.size-1 ? active.size-1 : active.size
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, count))
         pos += 1
         if pos < ids.size
           id = ids[pos]
           next
         end
-        logits = hidden.unpack('e*')
-        id = logits.index(logits.max)
+        id = active.last.last[graphs.last.output * 4, 4].unpack1('L<')
         break if Vocab.hm_eog(vocab,id) != 0
         STDOUT.write(Vocab.piece(vocab,id))
         STDOUT.flush
-        first ||= clock
+        last_emitted = clock
+        first ||= last_emitted
         generated += 1
         break if generated == limit
       end
     end
     done = clock
+    if ENV['HAMAGURI_PROFILE']
+      totals = Hash.new(0.0)
+      active.each { |graph, ctx, _| graph.gpu_times(ctx).each { |k,v| totals[k] += v } }
+      totals.sort_by { |_,ms| -ms }.each { |k,ms| warn "last token %-22s %8.3f ms" % [k,ms] }
+    end
     warn "generated %d tokens, elapsed %.3f s from ready, %.3f s including load" % [generated, done-ready, done-start]
     if first
       warn "first token %.3f s from ready, %.3f s including load" % [first-ready, first-start]
-      warn "decode %.3f tokens/s after first token (includes EOS check)" % ((generated-1)/(done-first)) if generated > 1
+      warn "decode %.3f emitted tokens/s after first token" % ((generated-1)/(last_emitted-first)) if generated > 1
     end
   end
 ensure

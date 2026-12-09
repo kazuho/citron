@@ -5,7 +5,8 @@ module Hamaguri
   module Weights
     extend Fiddle::Importer
     llama = ENV.fetch('LLAMA_BUILD', File.expand_path('../../../3p/llama.cpp/build/vulkan', __dir__))
-    dlload File.join(llama, 'bin/libggml-base.so')
+    dlload File.join(llama, 'bin/libggml-base.so'), File.expand_path('../../build/libpack.so', __dir__)
+    extern 'void hm_pack_tiles(int, void *, void *, int, int)'
     extern 'size_t ggml_row_size(int, int64_t)'
     extern 'void ggml_fp32_to_fp16_row(void *, void *, int64_t)'
     GGUF::TYPES.grep(/^(Q[2-68]_K|IQ|Q8_0)/).each do |type|
@@ -22,13 +23,14 @@ module Hamaguri
       data
     end
 
-    def self.load(io, tensor, dest, expand)
+    def self.load(io, tensor, dest, expand, tile_words: nil)
       io.seek(tensor.offset)
       cols, rows = tensor.dims
       rows ||= 1
       stride = row_size(tensor)
       # Bound temporary host allocations while converting bring-up weights.
       chunk = [1, 524288 / cols].max
+      chunk = [4, chunk / 4 * 4].max if tile_words
       if expand
         convert = method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
         floats = Fiddle::Pointer.malloc(chunk * cols * 4, Fiddle::RUBY_FREE)
@@ -36,7 +38,9 @@ module Hamaguri
       (0...rows).step(chunk) do |start|
         count = [chunk, rows - start].min
         data = read_exact(io, count * stride)
-        if expand
+        if tile_words
+          hm_pack_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*cols/32*tile_words*4, cols, count)
+        elsif expand
           convert.call(data, floats, count * cols)
           ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)
         else
