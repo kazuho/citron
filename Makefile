@@ -156,7 +156,13 @@ build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/co
 build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl
 build/decode.spv build/decode_prompt.spv build/decode_qwen4.spv build/decode_qwen4_prompt.spv: shaders/wave_sum64.glsl
 
-all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv
+all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv build/qwen4_router8_prompt.spv build/qwen4_norm_prepare.spv
+
+build/qwen4_router8_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -O -DROUTER_ROWS=8 $< -o $@
+
+build/qwen4_norm_prepare.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv: build/%.spv: shaders/%.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

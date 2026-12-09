@@ -10,16 +10,26 @@ shared float scratch[64];
 #define QWEN4
 #include "wave_sum64.glsl"
 
+#ifndef ROUTER_ROWS
+#define ROUTER_ROWS 1
+#endif
 void main() {
-    uint row=gl_WorkGroupID.x,first=8*gl_WorkGroupID.y;
-    float values[8];
-    [[unroll]] for(uint t=0;t<8;t++) values[t]=0;
+    uint rows=ROUTER_ROWS;
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint row=rows==1 ? gl_WorkGroupID.x : rows*(linear/gl_NumWorkGroups.y);
+    uint first=8*(rows==1 ? gl_WorkGroupID.y : linear%gl_NumWorkGroups.y);
+    float sums[ROUTER_ROWS][8];
+    [[unroll]] for(uint r=0;r<rows;r++) [[unroll]] for(uint t=0;t<8;t++) sums[r][t]=0;
     for(uint i=lane;i<p.cols;i+=64) {
-        float weight=uintBitsToFloat(w[p.weights+row*p.cols+i]);
-        [[unroll]] for(uint t=0;t<8;t++) values[t]+=weight*uintBitsToFloat(w[p.x+(first+t)*p.cols+i]);
+        float weights[ROUTER_ROWS];
+        [[unroll]] for(uint r=0;r<rows;r++) weights[r]=uintBitsToFloat(w[p.weights+(row+r)*p.cols+i]);
+        [[unroll]] for(uint t=0;t<8;t++) {
+            float x=uintBitsToFloat(w[p.x+(first+t)*p.cols+i]);
+            [[unroll]] for(uint r=0;r<rows;r++) sums[r][t]+=weights[r]*x;
+        }
     }
-    [[unroll]] for(uint t=0;t<8;t++) {
-        float v=sum64(values[t]);
-        if(lane==0) w[p.result+(first+t)*p.rows+row]=floatBitsToUint(v);
+    [[unroll]] for(uint r=0;r<rows;r++) [[unroll]] for(uint t=0;t<8;t++) {
+        float value=sum64(sums[r][t]);
+        if(lane==0) w[p.result+(first+t)*p.rows+row+r]=floatBitsToUint(value);
     }
 }

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams; } p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64];
+#define QWEN4
+#include "wave_sum64.glsl"
+
+// One group owns a 2,048-channel residual stream. Keep its RMS factor
+// on chip while producing both inputs to the hyperconnection projections.
+void main() {
+    uint stream=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+    uint first=(token*p.streams+stream)*2048;
+    float ss=0;
+    for(uint i=lane;i<2048;i+=64) {
+        float x=uintBitsToFloat(w[p.x+first+i]);
+        ss+=x*x;
+    }
+    float inverse=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
+    for(uint i=lane;i<2048;i+=64) {
+        float x=uintBitsToFloat(w[p.x+first+i])*inverse*uintBitsToFloat(w[p.weight+stream*2048+i]);
+        w[p.normalized+first+i]=floatBitsToUint(x);
+        float scale=subgroupClusteredMax(abs(x),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(x/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint q=p.qx+(first+i)/32*10;
+        if(lane%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+        uint bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(lane%4==0) w[q+1+lane%32/4]=packed;
+    }
+}

@@ -20,6 +20,7 @@ module Hamaguri
     def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768 or 1024' unless batch.between?(1,32) || [64,128,256,512,768,1024].include?(batch)
       @pool_score_grids = {}
+      @stream_prepares = {}
       @attention_workspaces = {}
       @ffns = []
       @ffn_kernels = {}
@@ -158,9 +159,18 @@ module Hamaguri
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
+      if first.zero? && count >= 64
+        if kernel.zero? && args.first == 36 && (params = @stream_prepares[args[2]])
+          @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
+          return
+        end
+        return if kernel == 2 && @stream_prepares.key?(args[7])
+      end
       if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
         params = [*args[1,4],groups]
-        @prompt_dispatches << [prompt_kernel('qwen4_router_prompt'),params.pack('L*').ljust(64,"\0"),groups,count/8]
+        wide = count >= 64 && (groups % 8).zero?
+        shader = wide ? 'qwen4_router8_prompt' : 'qwen4_router_prompt'
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),wide ? groups/8 : groups,count/8]
         return
       end
       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
@@ -367,7 +377,9 @@ module Hamaguri
       normalized = alloc(input_width)
       blocks = input_width/32
       quantized = @quantized[normalized] = alloc(10*blocks)
-      record(2, blocks, x, 0, 0, weight("#{prefix}_norm.weight").first, normalized,
+      norm = weight("#{prefix}_norm.weight").first
+      @stream_prepares[inverse] = [x,norm,normalized,quantized,@eps,streams] if @emb == 2048
+      record(2, blocks, x, 0, 0, norm, normalized,
              quantized, 0, inverse, @emb)
       down = matrix(head ? "#{prefix}_down" : "#{prefix}_down_inject", normalized)
       rank = meta('hyper_connection.low_rank')
