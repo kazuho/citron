@@ -77,6 +77,13 @@ module Hamaguri
       end
     end
 
+    def extra_transfer_ranges
+      ranges = []
+      ranges << [@tap,@emb*@batch] if @tap
+      ranges << [@raw_logits,@vocab_size] if @raw_logits
+      ranges
+    end
+
     def record_aux_outputs(ctx,width)
       Compute.hm_output(ctx,@tap*4,width*@emb*4) if @tap
     end

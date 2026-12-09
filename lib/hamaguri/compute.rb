@@ -15,6 +15,8 @@ module Hamaguri
     extern 'void hm_record(void *, unsigned int, void *, unsigned int)'
     extern 'void hm_record_grid(void *, unsigned int, void *, unsigned int, unsigned int, unsigned int)'
     extern 'int hm_upload(void *)'
+    extern 'int hm_compact_staging(void *,void *,unsigned int)'
+    extern 'void *hm_transfer_address(void *,unsigned int,unsigned int)'
     extern 'void hm_input(void *, unsigned int, unsigned int)'
     extern 'void hm_output(void *, unsigned int, unsigned int)'
     extern 'int hm_finish(void *)'
@@ -26,6 +28,37 @@ module Hamaguri
     extern 'int hm_run_chain(void *, unsigned int, int)'
     extern 'int hm_last_times(void *, void *, unsigned int)'
     extern 'int hm_run(void *)'
+
+    class TransferArena
+      def initialize(ctx, ranges)
+        @ctx = ctx
+        spans = []
+        ranges.sort.each do |start, length|
+          finish = start + length
+          if spans.empty? || start > spans.last.last
+            spans << [start, finish]
+          else
+            spans.last[1] = [spans.last.last, finish].max
+          end
+        end
+        bytes = spans.map { |start, finish| [4*start, 4*(finish-start)] }
+        Compute.check(Compute.hm_compact_staging(ctx, bytes.flatten.pack('L*'), bytes.size))
+      end
+
+      def [](offset, length) = pointer(offset,length)[0,length]
+
+      def []=(offset, length, value)
+        pointer(offset,length)[0,length] = value
+      end
+
+      private
+
+      def pointer(offset, length)
+        ptr = Compute.hm_transfer_address(@ctx, offset, length)
+        raise RangeError, 'access outside host transfer ranges' if ptr.null?
+        ptr
+      end
+    end
 
     def self.check(status)
       raise "Vulkan returned #{status}" unless status.zero?

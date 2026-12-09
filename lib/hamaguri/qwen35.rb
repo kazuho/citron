@@ -99,6 +99,10 @@ module Hamaguri
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
           Compute.check(Compute.hm_upload(ctx))
+          ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
+          ranges << [@input,input_width*@batch] unless previous
+          ranges << [@output,@output_size*@batch] if readback
+          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges)
           if previous
             Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
           else
@@ -187,6 +191,7 @@ module Hamaguri
     def tile_formats = TILES
     def input_width = @emb
     def extra_inputs = []
+    def extra_transfer_ranges = []
     def decode_shader = 'decode'
     def attention_shader = @grouped_decode ? 'decode_attention' : 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
