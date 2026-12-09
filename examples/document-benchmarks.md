@@ -39,19 +39,25 @@ At the end of the 3,467-token project prompt and its answer, projections still t
 
 The llama.cpp command above uses binary file input and disables escape processing. This preserves the final newline and the literal CR/LF escape sequences printed in the RFC. Runs used the same GPU sequentially. These are single-run observations.
 
-| Document | Input tokens | Previous Hamaguri ready to first token | Hamaguri ready to first token | llama.cpp prompt evaluation | Hamaguri decode (tokens/s) | llama.cpp decode (tokens/s) | Hamaguri wall | llama.cpp wall |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Brief | 264 | 0.79 s | 0.38 s | 0.54 s | 42.18 | 48.46 | 12.51 s | 5.61 s |
-| Plan and README | 3,467 | 12.56 s | 3.61 s | 4.83 s | 40.59 | 47.72 | 18.17 s | 11.95 s |
-| RFC 9113 | 49,299 | 640.53 s | 76.42 s | 82.64 s | 23.60 | 38.96 | 97.12 s | 91.76 s |
+| Document | Input tokens | Hamaguri ready to first token | llama.cpp prompt evaluation | Hamaguri decode (tokens/s) | llama.cpp decode (tokens/s) | Hamaguri wall | llama.cpp wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Brief | 264 | 0.37 s | 0.54 s | 42.18 | 48.46 | 10.77 s | 5.61 s |
+| Plan and README | 3,467 | 3.30 s | 4.83 s | 41.72 | 47.72 | 15.69 s | 11.95 s |
+| RFC 9113 | 49,299 | 73.48 s | 82.64 s | 35.48 | 38.96 | 89.03 s | 91.76 s |
 
-Hamaguri timings use commit `494efa3`. The previous Hamaguri timings and the llama.cpp reference are from the same-input runs recorded in `73add80`. The new runs emitted 81, 183 and 226 tokens, respectively. On the RFC the first 2,048 prompt tokens took 2.1 s and the 2,048 advancing from 47,104 to 49,152 took 4.2 s. Reading the whole prompt averaged 645 tokens/s, including selection and emission of the first output token. Startup took 10.81 s on that run.
+The Hamaguri runs use commit `8624ce7` and emitted 81, 164 and 213 tokens. The llama.cpp reference timings are from `73add80`. On the RFC, Hamaguri spent 9.23 s on initialization and averaged 671 input tokens/s from model readiness to first emission. The RFC answers matched byte for byte after stripping llama.cpp's CLI end marker. Both answers correctly described multiplexing, flow-controlled DATA, the GOAWAY retry boundary and the deprecated RFC 7540 priority scheme. Both omitted the distinction between stream and connection flow-control windows. The prompt SHA-256 is `f36cf7a4fedd09056e4e1bb2d3c521fdd46762ffcadd7f2d1c39bc7ed68eab55`.
 
-Both RFC answers identified frame interleaving, flow-controlled DATA, the GOAWAY retry boundary and the deprecated RFC 7540 priority scheme. Hamaguri's new answer also named the PRIORITY frame and the priority fields in HEADERS. Both omitted the requested distinction between stream and connection flow-control windows. The RFC prompt SHA-256 is `f36cf7a4fedd09056e4e1bb2d3c521fdd46762ffcadd7f2d1c39bc7ed68eab55`.
+At `494efa3`, the same three inputs took 0.38, 3.61 and 76.42 s to first token, and decode ran at 42.18, 40.59 and 23.60 tokens/s. The RFC run took 97.12 s wall and produced 226 tokens. Before matrix prefill, that prompt took 640.53 s to first emission. Greedy runs can differ in length when floating-point reduction order changes.
+
+## Long-context decode
+
+For context allocations of at least 1,024 tokens, the Qwen3.8-27B decode kernel assigns one wave to three query heads and 64 cached positions. Each wave reuses Q8_0 cache reads across the three heads and accumulates in FP32. The previous kernel assigned one workgroup to a single query head and 16 positions. The larger tiles reduce both the number of intermediate results and the work of merging them. The isolated grouped kernel plus merge differed from the previous attention result by a relative L2 of 4.3 × 10⁻⁷ on a deterministic 49,301-position Q8_0 cache.
+
+GPU timestamps on the last decode step of the RFC runs put attention and its merge at 14.79 + 3.74 ms before and 3.74 + 0.80 ms after. Matrix projections took 19.84 and 19.85 ms. The profiled repeat produced the same 213-token answer as the uninstrumented run and took 89.29 s wall.
 
 ## Batched Vulkan prefill
 
-The projection kernels stage quantized weights and activations into FP16 tiles, multiply 64 prompt positions by 32 output rows per wave and accumulate in FP32. The gate and up projections share an activation tile. Full attention stages up to 4,096 prior keys and values at a time from the resident Q8_0 cache, uses cooperative matrix operations for both attention products and merges the softmax contributions across windows. The recurrent kernels parallelize the input convolution and keep each delta-state column in registers while advancing through the batch.
+The projection kernels stage quantized weights and activations into FP16 tiles, multiply 64 prompt positions by 32 output rows per wave and accumulate in FP32. Gate and up share an activation tile. With matrix attention enabled, each staging pass covers up to 2,048 output rows. The split-K reduction reuses the attention buffer when it fits. Full attention stages up to 4,096 prior keys and values at a time from the resident Q8_0 cache, uses cooperative matrix operations for both attention products and merges the softmax contributions across windows. The recurrent kernels parallelize the input convolution and keep each delta-state column in registers while advancing through the batch.
 
 To check that a padded last batch preserves the state used by decode, run `bin/check-prompt-cycle "$dense"`. The check compares the output of a subsequent single-token decode through the first four layers against sequential GPU processing. With 64-token batches the relative L2 errors at positions 64, 130 and 4,101 were 0.221%, 0.201% and 0.174%. FP16 operands and changes in accumulation order can change greedy output.
 

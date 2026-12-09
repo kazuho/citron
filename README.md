@@ -44,9 +44,9 @@ bin/dense-completion "$dense" examples/summary-prompt.txt 96
   -ctk q8_0 -ctv q8_0 --temp 0 --repeat-penalty 1 -n 96 --no-warmup --perf
 ```
 
-On the RX 7900 XTX, Hamaguri read the 264-token prompt in 0.38 s from model readiness to first emitted token. It generated an 81-token summary at 42.18 tokens/s after the first token. Including startup and teardown, the run took 12.51 s. On the same input llama.cpp reported 0.54 s of prompt evaluation, 48.46 tokens/s decode and 5.61 s wall time.
+On the RX 7900 XTX, Hamaguri read the 264-token prompt in 0.37 s from model readiness to first emitted token. It generated an 81-token summary at 42.18 tokens/s after the first token. Including startup and teardown, the run took 10.77 s. On the same input llama.cpp reported 0.54 s of prompt evaluation, 48.46 tokens/s decode and 5.61 s wall time.
 
-For longer documents the runner processes up to 512 prompt positions per batch, masks unused lanes in the final batch and begins decode from the last real position. It read the 49,299-token RFC 9113 prompt in 76.42 s and generated a four-point response. Set `HAMAGURI_PREFILL_BATCH=1` for sequential prefill. Run `bin/check-prompt-cycle "$dense"` to compare batched and sequential GPU state across an attention window boundary. [Document prompts, timings and answer checks](examples/document-benchmarks.md)
+For longer documents the runner processes up to 512 prompt positions per batch, masks unused lanes in the final batch and begins decode from the last real position. It read the 49,299-token RFC 9113 prompt in 73.48 s and generated a 213-token response at 35.48 tokens/s after the first emission. Set `HAMAGURI_PREFILL_BATCH=1` for sequential prefill. Run `bin/check-prompt-cycle "$dense"` to compare batched and sequential GPU state across an attention window boundary. [Document prompts, timings and answer checks](examples/document-benchmarks.md)
 
 ## Dense decode on fixed tokens
 
