@@ -77,7 +77,7 @@ bin/qwen4-completion "$qwen4" examples/summary-prompt.txt 256
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
-The long-document benchmark uses a 262,144-token allocation, Q8_0 K/V and 32-token prefill batches. It includes both an RFC explanation and a C implementation using the supplied H2O header. [Prompts, reproduction commands and measurements](examples/qwen4-benchmarks.md)
+The long-document benchmark uses a 262,144-token allocation, Q8_0 K/V and 32-token prefill batches. At about 53k active tokens, Hamaguri took 69 seconds to first token and decoded the RFC explanation at 92.72 tokens/s and the H2O C function at 93.60–94.35 tokens/s on the RX 7900 XTX. [Prompts, reproduction commands and measurements](examples/qwen4-benchmarks.md)
 
 ```sh
 bin/check-qwen4-selection
