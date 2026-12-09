@@ -38,13 +38,15 @@ module Hamaguri
       @prompt_kernels[[shader, formats]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
     end
 
+    def prompt_operations = @dispatches
+
     def build_prompt_schedule
+      ops = prompt_operations.each
       staging = projection_workspace
       @words = (@words + 15) & ~15
       @prompt_base = @words
       @prompt_params = String.new(encoding: Encoding::BINARY)
       @prompt_dispatches = []
-      ops = @dispatches.each
       loop do
         kernel, groups, args = ops.next
         if kernel == 1

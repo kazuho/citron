@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=288) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint routed_format=4;
+layout(constant_id=1) const uint shared_format=5;
+layout(push_constant) uniform Params {
+    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride;
+} p;
+#include "tile_dot.glsl"
+// Each workgroup owns two output channels. Nine 32-lane teams read the
+// eight selected experts and the shared expert without a device-wide join.
+shared float per_expert[18];
+void main() {
+    uint t=gl_WorkGroupID.y;
+    uint thread=gl_LocalInvocationIndex, slot=thread/32, r=(thread/16)%2;
+    uint row=2*gl_WorkGroupID.x+r, block=thread%16;
+    uint id=slot==8 ? 0 : w[p.ids+8*t+slot];
+    uint weight=slot==8 ? p.shared_down : p.down+id*p.down_stride;
+    uint q=p.mid+((9*t+slot)*16+block)*10, index=row*16+block;
+    float scale=uintBitsToFloat(w[q]);
+    float v=slot==8 ? block_dot(weight,shared_format,row,block*32,index%32,index/32,q,scale) :
+                      block_dot(weight,routed_format,row,block*32,index%32,index/32,q,scale);
+    v=subgroupClusteredAdd(v,16);
+    if(block==0) per_expert[9*r+slot]=v;
+    barrier();
+    if(thread<8) {
+        uint h=thread/2, k=thread%2, col=2*gl_WorkGroupID.x+k;
+        float routed=0;
+        for(uint i=0;i<8;i++) routed+=per_expert[k*9+i]*uintBitsToFloat(w[p.routing+8*t+i]);
+        float shared_gate=1.0/(1.0+exp(-uintBitsToFloat(w[p.shared_logit+257*t])));
+        float branch=routed+shared_gate*per_expert[9*k+8];
+        float mix=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+t*p.inject_stride+h])/4.0)));
+        w[p.dest+(4*t+h)*p.emb+col]=floatBitsToUint(uintBitsToFloat(w[p.residual+(4*t+h)*p.emb+col])+mix*branch);
+    }
+}

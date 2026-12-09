@@ -74,7 +74,7 @@ module Hamaguri
         @variants.each_key do |formats|
           Compute.check(Compute.hm_add_variant(ctx, shader, shader.bytesize, 2, formats.pack('L2')))
         end
-        if @prompt_params
+        unless @prompt_kernels.empty?
           binaries = {}
           @prompt_kernels.each_key do |k, formats|
             code = binaries[k] ||= File.binread(File.expand_path("../../build/#{k}.spv", __dir__))
@@ -87,7 +87,7 @@ module Hamaguri
                      end
             Compute.check(status)
           end
-          arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params
+          arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params if @prompt_params
         end
         upload_extra_parameters(arena)
         File.open(@model.path, 'rb') do |io|
@@ -153,7 +153,7 @@ module Hamaguri
                 elsif kernel == 1 && @grouped_decode
                   'decode_attention'
                 else
-                  KERNELS.fetch(kernel, "projection")
+                  @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
                 end
         sums[label] += ms
       end

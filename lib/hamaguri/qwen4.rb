@@ -4,6 +4,7 @@ module Hamaguri
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Qwen35
     QWEN4_TILES = TILES.merge('Q5_K' => [11,9], 'Q6_K' => [9,9]).freeze
+    FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false)
@@ -11,10 +12,14 @@ module Hamaguri
       Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
-    def initialize(*args, candidates: 0, batch: 1, **kwargs)
+    def initialize(*args, candidates: 0, batch: 1, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 512' unless batch.between?(1,32) || [64,128,256,512].include?(batch)
+      @ffns = []
+      @ffn_kernels = {}
+      @split_ffn = split_ffn
       @candidates = candidates
       super(*args, batch: batch, **kwargs)
+      @dispatches = streamed_ffn_operations unless @split_ffn
     end
 
     private
@@ -42,6 +47,9 @@ module Hamaguri
     def extra_inputs = @ple_input ? [[@ple_input,@emb]] : []
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
+      @ffns.each do |ffn|
+        %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
+      end
     end
 
     def decode_shader = 'decode_qwen4'
@@ -114,7 +122,15 @@ module Hamaguri
       [@variants[[first,second]] ||= KERNELS.size + @variants.size, groups]
     end
 
+    def prompt_operations
+      @batch<=8 && !@split_ffn ? streamed_ffn_operations : super
+    end
+
     def schedule_projection(kernel, groups, args, staging)
+      if @ffn_kernels.key?(kernel)
+        @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
+        return
+      end
       return super unless groups.is_a?(Array)
       if @expert_order
         if args[13].zero?
@@ -207,7 +223,45 @@ module Hamaguri
       branch = meta('attention.recurrent_layers').fetch(layer) == 1 ? recurrent(mixed) : attention(mixed)
       x = combine(x, branch, inject)
       mixed, inject = mix(x, 'hc_ffn')
-      @checkpoints[layer] = combine(x, experts(mixed), inject)
+      first = @dispatches.size
+      output = combine(x, experts(mixed), inject)
+      @ffns << FeedForward.new(layer:layer,first:first,limit:@dispatches.size,input:mixed,residual:x,
+                               injection:inject,output:output,injection_stride:@strides.fetch(inject))
+      @checkpoints[layer] = output
+    end
+
+    # One row for scalar decode and up to eight rows for target verification.
+    # All layers in this arena reuse the same device scratch. Wide prefill has
+    # enough jobs to group tokens by expert and uses its own projection path.
+    def streamed_ffn_operations
+      return @dispatches if @ffns.empty?
+      return @dispatches unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
+      @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
+      logits,ids,routing,input_q,hidden_q = @ffn_scratch
+      ops = @dispatches.dup
+      @ffns.reverse_each do |ffn|
+        fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
+        gate, up, down, sg, su, sd = %w[gate_exps up_exps down_exps gate_shexp up_shexp down_shexp].map(&fetch)
+        next unless gate[1].dims==[@emb,512,256] && up[1].dims==gate[1].dims && down[1].dims==[512,@emb,256]
+        next unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
+        next unless gate[1].type==up[1].type && sg[1].type==su[1].type
+        gf,gw = tile_formats.fetch(gate[1].type)
+        df,dw = tile_formats.fetch(down[1].type)
+        sgf = tile_formats.fetch(sg[1].type).first
+        sdf = tile_formats.fetch(sd[1].type).first
+        input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
+        gates = [input_q,hidden_q,ids,gate.first,up.first,512*(@emb/32)*gw,512*(@emb/32)*gw,sg.first,su.first,@emb,@table_offset,logits,routing]
+        output = [hidden_q,ids,routing,logits+256,down.first,@emb*16*dw,sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
+        ops[ffn.first...ffn.limit] = [
+          [prompt_kernel('qwen4_ffn_input'),257+@emb/64,input],
+          [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates],
+          [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/2,output]
+        ].map do |kernel,groups,args|
+          @ffn_kernels[kernel] = true
+          [kernel,groups,args.fill(0,args.size...16)]
+        end
+      end
+      ops
     end
 
     def recurrent(x)

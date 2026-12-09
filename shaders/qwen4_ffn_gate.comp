@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint routed_format=2;
+layout(constant_id=1) const uint shared_format=5;
+layout(push_constant) uniform Params {
+    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing;
+} p;
+#include "tile_dot.glsl"
+shared float activation[32];
+shared uint chosen;
+
+// A 1 KiB router row is cache-resident. Each gate workgroup derives its
+// selected expert directly. Only the first group publishes the eight weights
+// and IDs for the down projection. No workgroup waits on another here.
+void select_expert(uint slot,uint thread) {
+    uint t=gl_WorkGroupID.y;
+    bool publish=gl_WorkGroupID.x==0;
+    if(thread<32 && slot<8) {
+        float scores[8];
+        for(uint j=0;j<8;j++) scores[j]=uintBitsToFloat(w[p.logits+257*t+32*j+thread]);
+        float peak=0, weight=0;
+        uint count=publish ? 8 : slot+1;
+        for(uint k=0;k<count;k++) {
+            float v=scores[0];
+            for(uint j=1;j<8;j++) v=max(v,scores[j]);
+            float best=subgroupClusteredMax(v,32);
+            uint candidate=0xffffffffu;
+            for(uint j=0;j<8;j++) if(scores[j]==best) candidate=min(candidate,32*j+thread);
+            uint id=subgroupClusteredMin(candidate,32);
+            if(k==slot && thread==0) chosen=id;
+            if(k==0) peak=best;
+            if(publish && thread==k) { w[p.ids+8*t+k]=id; weight=exp(best-peak); }
+            if(thread==id%32) scores[id/32]=-1.0/0.0;
+        }
+        if(publish) {
+            float total=weight;
+            total+=subgroupShuffleXor(total,4);
+            total+=subgroupShuffleXor(total,2);
+            total+=subgroupShuffleXor(total,1);
+            if(thread<8) w[p.routing+8*t+thread]=floatBitsToUint(weight/total);
+        }
+    }
+    barrier();
+}
+void main() {
+    uint slot=gl_WorkGroupID.x%9, chunk=gl_WorkGroupID.x/9;
+    uint thread=gl_LocalInvocationIndex, lane=thread%32;
+    select_expert(slot,thread);
+    uint id=slot==8 ? 0 : chosen;
+    uint gate=slot==8 ? p.shared_gate : p.gate+id*p.gate_stride;
+    uint up=slot==8 ? p.shared_up : p.up+id*p.up_stride;
+    for(uint j=thread/32;j<32;j+=8) {
+        uint row=chunk*32+j;
+        vec2 sum=vec2(0);
+        for(uint block=lane;block<p.cols/32;block+=32) {
+            uint index=row*(p.cols/32)+block, q=p.quantized+10*(gl_WorkGroupID.y*(p.cols/32)+block);
+            float scale=uintBitsToFloat(w[q]);
+            if(slot==8) {
+                sum.x+=block_dot(gate,shared_format,row,32*block,index%32,index/32,q,scale);
+                sum.y+=block_dot(up,shared_format,row,32*block,index%32,index/32,q,scale);
+            } else {
+                sum.x+=block_dot(gate,routed_format,row,32*block,index%32,index/32,q,scale);
+                sum.y+=block_dot(up,routed_format,row,32*block,index%32,index/32,q,scale);
+            }
+        }
+        sum=subgroupClusteredAdd(sum,32);
+        if(lane==0) activation[j]=(sum.x/(1.0+exp(-sum.x)))*sum.y;
+    }
+    barrier();
+    if(thread<32) {
+        float v=activation[lane], scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int q=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(q,32);
+        uint dst=p.mid+((gl_WorkGroupID.y*9+slot)*16+chunk)*10, b=uint(q)&255;
+        uint pack=b|(subgroupShuffleXor(b,1)<<8)|(subgroupShuffleXor(b,2)<<16)|(subgroupShuffleXor(b,3)<<24);
+        if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+        if(lane%4==0) w[dst+1+lane/4]=pack;
+    }
+}
