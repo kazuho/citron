@@ -1,5 +1,6 @@
 // Qwen4's residual is four independently normalized streams.
 shared float pooled_dims[128];
+#include "qwen4_pool.glsl"
 shared uint hist[64], above[64], equal[64], threshold, remaining;
 
 // Keep the last four raw index keys until the pool is complete. Rotate its
@@ -17,20 +18,7 @@ void pool_index_key() {
         float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
         pooled_dims[i]=v; ss+=v*v;
     }
-    float inv=inversesqrt(sum64(ss)/128.0+uintBitsToFloat(p.f));
-    for(uint i=lane;i<128;i+=64) pooled_dims[i]*=inv*readf(p.e+i);
-    barrier();
-    vec2 r;
-    for(uint j=0;j<2;j++) {
-        uint i=2*lane+j;
-        r[j]=pooled_dims[i];
-        if(i<p.g) {
-            uint pair=i%(p.g/2), other=i<p.g/2 ? i+p.g/2 : i-p.g/2;
-            float angle=float(pos-3)*pow(uintBitsToFloat(p.h),-2.0*float(pair)/float(p.g));
-            r[j]=r[j]*cos(angle)+(i<p.g/2 ? -1 : 1)*pooled_dims[other]*sin(angle);
-        }
-    }
-    w[p.c+pos/4*64+lane]=packHalf2x16(r);
+    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
 }
 
 void score_pools() {

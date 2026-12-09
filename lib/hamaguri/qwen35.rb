@@ -88,7 +88,7 @@ module Hamaguri
             code = binaries[k] ||= File.binread(File.expand_path("../../build/#{k}.spv", __dir__))
             status = if formats
                        Compute.hm_add_variant(ctx, code, code.bytesize, 2, formats.pack('L2'))
-                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention].include?(k)
+                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_iq4_matrix_prompt].include?(k)
                        Compute.hm_add_matrix_kernel(ctx, code, code.bytesize, k.start_with?('prompt_gemm') ? 1 : 0)
                      else
                        Compute.hm_add_kernel(ctx, code, code.bytesize)

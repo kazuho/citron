@@ -1,0 +1,92 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#include "tile_dot.glsl"
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+
+// Each workgroup computes 64 output rows by 64 tokens. Stage four adjacent
+// quantization blocks and their four partners 1,024 columns farther along.
+// Each pair corresponds to the two block dots computed by one scalar lane.
+shared uint activations[8*64*8], weights[8*64*8];
+shared float input_scales[8*64], weight_scales[8*64];
+
+// The RDNA3 wave32 accumulator gives lane n columns n%16 and
+// rows 2*e+n/16 for fragment element e. The pipeline requests wave32.
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
+    uint first=gl_WorkGroupID.y*64, row0=gl_WorkGroupID.x*64;
+    float sum2[16],sum4[16],sum8[16],sum16[16],sum32[16];
+    for(uint band=0;band<32;band+=4) {
+        for(uint i=gl_LocalInvocationIndex;i<512;i+=256) {
+            uint row=i/8, stage=i%8, k=band+stage%4+(stage/4)*32;
+            uint dst=stage*64+row;
+            QuantBlock block;
+            load_quant_block(p.a,G_IQ4XS,(row0+row)*64+k,block);
+            weight_scales[dst]=block.d;
+            uint q=p.qx+((first+row)*64+k)*10;
+            input_scales[dst]=uintBitsToFloat(w[q]);
+            [[unroll]] for(uint j=0;j<8;j++) {
+                weights[dst*8+j]=block.codes[j];
+                activations[dst*8+j]=w[q+1+j];
+            }
+        }
+        barrier();
+        for(uint sub=0;sub<4;sub++) {
+            float pair[16];
+            [[unroll]] for(uint part=0;part<2;part++) {
+                uint stage=sub+part*4;
+                uint wr=stage*64+(wave/2)*16, xr=stage*64+(wave%2)*32;
+                MAT(int,gl_MatrixUseAccumulator) left=MAT(int,gl_MatrixUseAccumulator)(0), right=left;
+                [[unroll]] for(uint j=0;j<2;j++) {
+                    MAT(int8_t,gl_MatrixUseA) a;
+                    MAT(int8_t,gl_MatrixUseB) b;
+                    coopMatLoad(a,weights,wr*8+j*4,8,gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b,activations,xr*8+j*4,8,gl_CooperativeMatrixLayoutColumnMajor);
+                    left=coopMatMulAdd(a,b,left);
+                    coopMatLoad(b,activations,(xr+16)*8+j*4,8,gl_CooperativeMatrixLayoutColumnMajor);
+                    right=coopMatMulAdd(a,b,right);
+                }
+                [[unroll]] for(uint side=0;side<2;side++) {
+                    float sx=input_scales[xr+side*16+lane%16];
+                    [[unroll]] for(uint e=0;e<8;e++) {
+                        float sw=weight_scales[wr+2*e+lane/16];
+                        float term=sx*sw*float(side==0 ? left[e] : right[e]);
+                        if(part==0) pair[side*8+e]=term;
+                        else pair[side*8+e]+=term;
+                    }
+                }
+            }
+
+            // Reproduce the 32-lane reduction tree, including its rounding
+            // order. No partial dot products are written to device memory.
+            [[unroll]] for(uint e=0;e<16;e++) {
+                float value=pair[e];
+                if((sub&1)==0) { sum2[e]=value; continue; }
+                value=sum2[e]+value;
+                if((sub&2)==0) { sum4[e]=value; continue; }
+                value=sum4[e]+value;
+                if((band&4)==0) { sum8[e]=value; continue; }
+                value=sum8[e]+value;
+                if((band&8)==0) { sum16[e]=value; continue; }
+                value=sum16[e]+value;
+                if((band&16)==0) { sum32[e]=value; continue; }
+                value=sum32[e]+value;
+
+                uint row=row0+(wave/2)*16+2*(e%8)+lane/16;
+                uint token=first+(wave%2)*32+(e/8)*16+lane%16;
+                uint index=token*p.rows+row;
+                if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token]);
+                if(p.residual!=0) value+=uintBitsToFloat(w[p.residual+index]);
+                w[p.outvec+index]=floatBitsToUint(value);
+            }
+        }
+        barrier();
+    }
+}

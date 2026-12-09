@@ -153,6 +153,11 @@ module Hamaguri
         @prompt_dispatches << [prompt_kernel('qwen4_router_prompt'),params.pack('L*').ljust(64,"\0"),groups,count/8]
         return
       end
+      if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
+        params = args[1,8]+[count]
+        @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
+        return
+      end
       if kernel.zero? && args.first == 30 && @pool_score_grids.key?(args[3])
         # Select the pools for each window before the next window reuses its scores.
         return
@@ -184,7 +189,7 @@ module Hamaguri
     # partial vector for every 16-position tile.
     def schedule_prompt_attention(groups, args, head_groups, merge)
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
-      return super unless @batch >= 32 && @sparse && dim == 256 && tiles <= 132 && merge.first == 13
+      return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
       factors = heads * tiles * 18
       stride = factors + heads * 4 * 257
@@ -192,7 +197,7 @@ module Hamaguri
       (0...@batch).step(slots) do |first|
         count = [slots,@batch-first].min
         params = [q,k,scratch,last,selected,tiles,heads,kvheads,repeats,@strides.fetch(selected),stride,first]
-        @prompt_dispatches << [prompt_kernel('qwen4_sparse_qk'),params.pack('L*').ljust(64,"\0"),[tiles,heads/4],count]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_qk'),params.pack('L*').ljust(64,"\0"),[tiles,heads/8],count]
         params[1] = v
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_value'),params.pack('L*').ljust(64,"\0"),[4,heads/4],count]
         final = [scratch+factors,merge[2],merge[3],stride,first,heads]
@@ -225,6 +230,11 @@ module Hamaguri
       end
       unless groups.is_a?(Array)
         first, second = @variants.key(kernel)
+        if @batch >= 64 && (@batch % 64).zero? && first == QWEN4_TILES.fetch('IQ4_XS').first && second.zero? &&
+           args[3] == 2048 && args[9] >= 8192 && args[9] % 64 == 0
+          @prompt_dispatches << [prompt_kernel('qwen4_iq4_matrix_prompt'),args.pack('L16'),args[9]/64,@batch/64]
+          return
+        end
         # Each pair of output rows shares activations across sixteen prompt positions.
         if @batch >= 64 && (first & 255) >= 32 && second.zero?
           projection = prompt_kernel('qwen4_projection_prompt', [first, second])
@@ -240,11 +250,17 @@ module Hamaguri
         end
         first, second = @variants.key(kernel)
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
+        groups_x = groups.first
+        if @expert_tile == 8 && groups_x.even? && (first & 255) >= 32 &&
+           (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
+          shader = 'qwen4_routed_prompt'
+          groups_x /= 2
+        end
         kernel = prompt_kernel(shader,[first,second])
         args = args.dup
         args[15] = @expert_order
         if @expert_tile > 1
-          @prompt_dispatches << [kernel,args.pack('L16'),groups.first,@ordered_jobs/@expert_tile]
+          @prompt_dispatches << [kernel,args.pack('L16'),groups_x,@ordered_jobs/@expert_tile]
           return
         end
       end

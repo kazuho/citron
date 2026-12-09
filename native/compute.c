@@ -197,7 +197,8 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         v12 = (VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .shaderFloat16 = VK_TRUE, .pNext = &matrix};
+            .shaderFloat16 = VK_TRUE, .shaderInt8 = v12.shaderInt8,
+            .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = &matrix};
         v11 = (VkPhysicalDeviceVulkan11Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
             .storageBuffer16BitAccess = VK_TRUE, .pNext = &v12};
         v13.pNext = cooperative ? &v11 : NULL;

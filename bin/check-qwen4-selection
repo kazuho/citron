@@ -92,3 +92,44 @@ vk.open(vocab*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx
   abort 'GPU sampling candidates differ' unless actual == expected
   puts 'sampling candidates and logits matched the CPU sort'
 end
+
+# A prompt can follow any number of scalar tokens. Its first pool then reads
+# zero to three raw keys from the incoming ring, and its last pool may be partial.
+4.times do |alignment|
+  count = 64
+  start = 128 + alignment
+  last_pos = start + count - 1
+  keys = 0
+  norm = count * 128
+  pos = norm + 128
+  state = pos + count
+  pooled = state + 512
+  stride = pooled + (last_pos / 4 + 1) * 64
+  vk.open(stride*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+    code = File.binread(File.expand_path('../build/qwen4_pool_prompt.spv', __dir__))
+    vk.check(vk.hm_add_kernel(ctx,code,code.bytesize))
+    data = {
+      keys => Array.new(count*128) { rng.rand-0.5 }.pack('e*'),
+      norm => Array.new(128) { rng.rand*1.5 }.pack('e*'),
+      pos => (start..last_pos).to_a.pack('L*'),
+      state => Array.new(512) { rng.rand-0.5 }.pack('e*')
+    }
+    data.each do |addr,bytes|
+      [addr,addr+stride].each { |offset| arena[offset*4,bytes.size] = bytes }
+    end
+    eps, freq = [1e-6,1_000_000.0].pack('e2').unpack('L2')
+    count.times do |i|
+      params = [29,keys+i*128,state,pooled,pos+i,norm,eps,64,freq]
+      vk.hm_record(ctx,0,params.pack('L*').ljust(64,"\0"),1)
+    end
+    params = [keys+stride,state+stride,pooled+stride,pos+stride,norm+stride,eps,64,freq,count]
+    vk.hm_record(ctx,1,params.pack('L*').ljust(64,"\0"),count/4)
+    vk.check(vk.hm_finish(ctx))
+    vk.check(vk.hm_run(ctx))
+    [[state,512],[pooled+start/4*64,count/4*64]].each do |addr,words|
+      abort "parallel pool mismatch at alignment #{alignment}, offset #{addr}" unless
+        arena[addr*4,words*4] == arena[(addr+stride)*4,words*4]
+    end
+  end
+end
+puts 'pooled keys and final raw history matched scalar replay at all four alignments'

@@ -6,41 +6,49 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
     uint q,cache,scratch,last,selected,tiles,heads,kvheads,repeat_heads,selection_stride,scratch_stride,first;
 } p;
-shared vec4 scores[16], peak;
+shared vec4 scores[2][16], peak[2];
 void main() {
-    uint tile=gl_WorkGroupID.x, sub=gl_WorkGroupID.y, head=gl_WorkGroupID.z*4;
+    uint tile=gl_WorkGroupID.x, sub=gl_WorkGroupID.y, head=gl_WorkGroupID.z*8;
     uint token=p.first+sub, last=w[p.last+token], start=tile*16, lane=gl_LocalInvocationIndex;
     if(start>last) return;
     uint pos=start+lane/16;
-    vec4 s=vec4(0);
+    vec4 sums[2]=vec4[2](vec4(0),vec4(0));
     if(pos<=last) {
         uint index=w[p.selected+token*p.selection_stride+pos/4]*4+pos%4;
         uint base=p.cache+(index*p.kvheads+head/p.repeat_heads)*72;
-        for(uint i=lane%16;i<256;i+=16) {
-            uint at=base+i/32*9;
-            float k=unpackHalf2x16(w[at]).x*float(bitfieldExtract(int(w[at+1+i%32/4]),int(i%4)*8,8));
-            for(uint h=0;h<4;h++) s[h]+=k*uintBitsToFloat(w[p.q+((token*p.heads+head+h)*256)+i]);
+        uint column=lane%16;
+        for(uint block=0;block<8;block++) {
+            uint at=base+block*9;
+            float scale=unpackHalf2x16(w[at]).x;
+            for(uint side=0;side<2;side++) {
+                int packed=int(w[at+1+side*4+column/4]);
+                float k=scale*float(bitfieldExtract(packed,int(column%4)*8,8));
+                for(uint g=0;g<2;g++) for(uint h=0;h<4;h++) {
+                    uint qi=p.q+(token*p.heads+head+g*4+h)*256+32*block+side*16+column;
+                    sums[g][h]+=k*uintBitsToFloat(w[qi]);
+                }
+            }
         }
     }
-    vec4 r=subgroupClusteredAdd(s,16)*(1.0/16.0);
-    if(lane%16==0) scores[lane/16]=pos<=last ? r : vec4(-1.0/0.0);
+    for(uint g=0;g<2;g++) {
+        vec4 r=subgroupClusteredAdd(sums[g],16)*(1.0/16.0);
+        if(lane%16==0) scores[g][lane/16]=pos<=last ? r : vec4(-1.0/0.0);
+    }
     barrier();
-    if(lane<16) {
-        r=scores[lane];
-        vec4 mx=subgroupClusteredMax(r,16);
-        scores[lane]=exp(r-mx);
-        if(lane==0) peak=mx;
+    if(lane<32) {
+        uint g=lane/16,j=lane%16;
+        vec4 r=scores[g][j],mx=subgroupClusteredMax(r,16);
+        scores[g][j]=exp(r-mx);
+        if(j==0) peak[g]=mx;
     }
     barrier();
     uint h=lane/32, i=lane%32;
-    if(h<4) {
-        uint at=p.scratch+sub*p.scratch_stride+((head+h)*p.tiles+tile)*18;
-        if(i<16) w[at+i]=floatBitsToUint(scores[i][h]);
-        if(i==16) w[at+16]=floatBitsToUint(peak[h]);
-        if(i==17) {
-            float sum=0;
-            for(uint j=0;j<min(16,last-start+1);j++) sum+=scores[j][h];
-            w[at+17]=floatBitsToUint(sum);
-        }
+    uint at=p.scratch+sub*p.scratch_stride+((head+h)*p.tiles+tile)*18;
+    if(i<16) w[at+i]=floatBitsToUint(scores[h/4][i][h%4]);
+    if(i==16) w[at+16]=floatBitsToUint(peak[h/4][h%4]);
+    if(i==17) {
+        float sum=0;
+        for(uint j=0;j<min(16,last-start+1);j++) sum+=scores[h/4][j][h%4];
+        w[at+17]=floatBitsToUint(sum);
     }
 }

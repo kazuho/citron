@@ -1,0 +1,41 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint input_key,state,output_key,position,norm,eps,rope,freq,count;
+} p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64],pooled_dims[128];
+#define QWEN4
+#include "wave_sum64.glsl"
+float readf(uint at){return uintBitsToFloat(w[at]);}
+#include "qwen4_pool.glsl"
+
+void main() {
+    uint first=w[p.position], start=gl_WorkGroupID.x*4;
+    uint end=start+3-first%4;
+    if(end>=p.count) return;
+    uint pos=w[p.position+end];
+    float ss=0;
+    for(uint i=lane;i<128;i+=64){
+        float a=end>=3 ? readf(p.input_key+(end-3)*128+i) : readf(p.state+i);
+        float b=end>=2 ? readf(p.input_key+(end-2)*128+i) : readf(p.state+128+i);
+        float c=end>=1 ? readf(p.input_key+(end-1)*128+i) : readf(p.state+256+i);
+        float v=0.25*(a+b+c+readf(p.input_key+end*128+i));
+        pooled_dims[i]=v; ss+=v*v;
+    }
+    write_pool(ss,pos,p.output_key,p.norm,p.eps,p.rope,p.freq);
+    // Only group zero ever reads the incoming partial pool. It publishes
+    // the last four raw keys for a later batch or scalar replay.
+    if(gl_WorkGroupID.x==0){
+        memoryBarrierBuffer();
+        barrier();
+        uint last=w[p.position+p.count-1];
+        for(uint i=lane;i<512;i+=64) {
+            uint token=p.count-1-((last-i/128)&3);
+            w[p.state+i]=w[p.input_key+token*128+i%128];
+        }
+    }
+}
