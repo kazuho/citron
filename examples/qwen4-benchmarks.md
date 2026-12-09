@@ -138,8 +138,13 @@ GPU timestamps from the first 32 generated steps of the 264-token project brief 
 | 512 waves, four streams | 0.757 | 438 |
 | 512 waves, eight streams, two runs | 0.769, 0.765 | 431–433 |
 | Fused gate/up and Q8 activation preparation, 256 threads per workgroup | 0.606 | 547 |
+| Fused gate/up and Q8 activation preparation, 512 threads per workgroup, two runs | 0.552, 0.553 | 599–600 |
 
 The fused layout assigns 32 hidden rows to one workgroup so it can quantize all 32 activations locally. Each expert supplies 16 such workgroups. Combining the eight independent routed experts and the shared expert supplies 144 workgroups, with contiguous lane reads within each expert. The 512-wave experiment writes intermediate activations to existing scratch and prepares Q8 in a separate dispatch. Its listed gate/up time excludes that dispatch and top-eight selection.
+
+The fused kernel took 0.775, 0.606, 0.552 and 0.600 ms with 128, 256, 512 and 1,024 threads per workgroup respectively. At 512 threads, sixteen waves can work on the compact weights of a single 32-row block and share the local activation quantization. The previous 256-thread layout used eight waves for those same rows.
+
+On the 53,140-token RFC prose prompt, one and eight streams in the 512-wave kernel delivered 134.49 and 136.55 emitted tok/s. The previous and new fused layouts delivered 141.75 and 142.14 tok/s. All four runs produced the same 1,209-token answer and used 16.486 GiB of device arenas, including 13.060 GiB of weights. The 0.39 tok/s difference between the fused layouts is within ordinary whole-run variation.
 
 ## Same-card comparison with Strata-rdna3
 

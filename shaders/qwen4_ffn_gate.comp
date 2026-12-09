@@ -9,7 +9,12 @@ layout(local_size_x=32) in;
 layout(local_size_x=128) in;
 const uint gate_rows=4;
 #else
+#ifdef EXPERT_GROUP
 layout(local_size_x=256) in;
+#else
+// Sixteen wave32s fetch two rows each, then quantize the 32 results together.
+layout(local_size_x=512) in;
+#endif
 const uint gate_rows=32;
 #endif
 layout(binding=0,std430) buffer Arena { uint w[]; };
