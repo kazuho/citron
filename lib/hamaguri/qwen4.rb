@@ -507,19 +507,18 @@ module Hamaguri
         stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
         if serial_grid
           packed = ENV['HAMAGURI_SERIAL_PACK_HIDDEN']=='1'
-          # Reuse the scalar row and idle verifier rows of FFN scratch.
-          # Alternating buffers let gate/up get one expert ahead of down.
+          # Each expert uses the same addresses in every order. All nine
+          # activation vectors and the running output fit in existing scratch.
           stagger = ENV['HAMAGURI_STAGGER_EXPERTS']=='1'
-          buffers = stagger || ENV['HAMAGURI_EXPERT_OVERLAP']=='1' ? 2 : 1
-          raw = hidden_q+buffers*160
-          accum = raw+buffers*512
+          all_ups = ENV['HAMAGURI_ALL_UPS_FIRST']=='1'
+          raw = hidden_q+9*160
+          accum = raw+9*512
           gate_shader = prompt_kernel('qwen4_expert_gate',[gf,sgf])
           down_shader = prompt_kernel(packed ? 'qwen4_expert_down_packed' : 'qwen4_expert_down',[df,sdf])
           stages << [0,1,[8,logits,ids,routing,256,8]]
           batches = 9.times.map do |slot|
-            buffer = slot%buffers
-            raw_slot = raw+buffer*512
-            packed_slot = hidden_q+buffer*160
+            raw_slot = raw+slot*512
+            packed_slot = hidden_q+slot*160
             gate_args = gates.dup
             gate_args[1] = raw_slot
             down_args = output.dup
@@ -528,7 +527,8 @@ module Hamaguri
             batch << [2,16,[raw_slot,0,0,0,0,packed_slot]] if packed
             batch << [down_shader,serial_grid,down_args+[slot,accum]]
           end
-          stages.concat(schedule_expert_stages(batches,stagger:stagger))
+          # Transpose [expert][stage] into consecutive serial passes.
+          stages.concat(all_ups ? batches.transpose.flatten(1) : schedule_expert_stages(batches,stagger:stagger))
         elsif fused_rows
           mix_op,residual_op = ops[ffn.limit-2,2]
           _,routed,_,shared,branch = mix_op[2]
