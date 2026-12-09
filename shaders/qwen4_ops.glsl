@@ -134,6 +134,25 @@ void top_candidates() {
 }
 
 void qwen4_op() {
+    if(p.op==34) { delta(); return; }
+    if(p.op==33) {
+        uint q=p.a+(row%p.k)*128, k=q+p.k*128;
+        float qs=0, ks=0;
+        for(uint t=lane;t<128;t+=64) {
+            float x=readf(q+t), y=readf(k+t);
+            qs+=x*x; ks+=y*y;
+        }
+        float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(128.0);
+        float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
+        if(lane==0) {
+            float a=readf(p.b+row)+readf(p.d+row);
+            put(p.g+4*row,qscale);
+            put(p.g+4*row+1,kscale);
+            put(p.g+4*row+2,exp(readf(p.e+row)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
+            put(p.g+4*row+3,sigmoid(readf(p.c+row)));
+        }
+        return;
+    }
     if(p.op==32) { top_candidates(); return; }
     if(p.op==29) { pool_index_key(); return; }
     if(p.op==30) { score_pools(); return; }

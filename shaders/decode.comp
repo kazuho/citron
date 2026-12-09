@@ -71,16 +71,28 @@ void commit_convolution() {
 void delta() {
     uint width=p.j, kh=p.k, head=row/width;
     uint q=p.a+(head%kh)*width, key=q+kh*width;
-    float qs=0, ks=0;
-    for(uint t=lane;t<width;t+=64) { float x=readf(q+t), y=readf(key+t); qs+=x*x; ks+=y*y; }
-    float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(float(width));
-    float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
-    float a=readf(p.b+head)+readf(p.d+head);
-    float decay=exp(readf(p.e+head)*(max(a,0.0)+log(1.0+exp(-abs(a)))));
+    float qscale,kscale,decay,beta;
+#ifdef QWEN4
+    if(p.op==34) {
+        qscale=readf(p.h+4*head);
+        kscale=readf(p.h+4*head+1);
+        decay=readf(p.h+4*head+2);
+        beta=readf(p.h+4*head+3);
+    } else
+#endif
+    {
+        float qs=0, ks=0;
+        for(uint t=lane;t<width;t+=64) { float x=readf(q+t), y=readf(key+t); qs+=x*x; ks+=y*y; }
+        qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(float(width));
+        kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
+        float a=readf(p.b+head)+readf(p.d+head);
+        decay=exp(readf(p.e+head)*(max(a,0.0)+log(1.0+exp(-abs(a)))));
+        beta=sigmoid(readf(p.c+head));
+    }
     uint state=p.f+row*width;
     float pred=0;
     for(uint t=lane;t<width;t+=64) pred+=readf(state+t)*decay*readf(key+t)*kscale;
-    float err=(readf(p.a+2*width*kh+row)-sum64(pred))*sigmoid(readf(p.c+head));
+    float err=(readf(p.a+2*width*kh+row)-sum64(pred))*beta;
     float outval=0;
     for(uint t=lane;t<width;t+=64) {
         float next=readf(state+t)*decay+err*readf(key+t)*kscale;

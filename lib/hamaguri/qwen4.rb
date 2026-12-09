@@ -48,14 +48,34 @@ module Hamaguri
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4]
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 33=>[1,2,3,7], 34=>[1,7,8]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
-    def serial_op?(op) = op == 28 || op == 29 || super
+    def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
 
     def view(base, offset)
       @strides[base+offset] = @strides.fetch(base)
       base+offset
+    end
+
+    def projection_workspace
+      stride = 4 * meta('ssm.time_step_rank')
+      @delta_coefficients = reserve(@batch * stride)
+      @strides[@delta_coefficients] = stride
+      super
+    end
+
+    # Hard expert routing amplifies small recurrent errors. Keep the scalar
+    # multiplication and summation order while reusing state across the batch.
+    def schedule_delta(args, groups)
+      vh = groups / 128
+      coefficients = @delta_coefficients
+      prepared = args.dup
+      prepared[0], prepared[7] = 33, coefficients
+      prompt_op(0, vh, prepared, 0, @batch)
+      update = args.dup
+      update[0], update[8] = 34, coefficients
+      prompt_op(0, groups, update, 0, @batch)
     end
 
     def schedule_projection(kernel, groups, args, staging)
