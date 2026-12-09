@@ -1,6 +1,6 @@
 # Hamaguri
 
-Hamaguri is a Ruby-driven Vulkan decoder under development for the Qwen models in the [implementation plan](qwen-vulkan-implementation-plan.md). The dense path generates text with Qwen3.8-27B and can also compute logits for fixed token IDs. The Qwen4 path runs block zero’s feed-forward network, including the router, eight selected experts and the shared expert.
+Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds the Vulkan command buffers for batched prompt processing and autoregressive generation. Both models also support fixed-token logit comparisons with llama.cpp. [Implementation plan](qwen-vulkan-implementation-plan.md)
 
 ## Build and check a projection
 
@@ -66,6 +66,26 @@ bin/check-projection --bench "$dense" blk.0.attn_qkv.weight
 
 For the three tokens in “Hamaguri”, the original 64-layer run on the RX 7900 XTX matched llama.cpp Vulkan’s top-1 ID and top-20 set at each position. Relative L2 errors were 1.42%, 1.43% and 0.73%. The CPU reference differed from Hamaguri on the first top-1 ID. For the 5120 × 10240 IQ4_XS Q/K/V projection, median submit-to-completion latency was 0.271 ms for Hamaguri and 0.091 ms for GGML Vulkan on the same card.
 
+## Generate with Qwen4
+
+Keep both GGUF shards together and pass the first shard to the runner. The following command uses greedy decoding on a short document.
+
+```sh
+qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+bin/qwen4-completion "$qwen4" examples/summary-prompt.txt 256
+```
+
+For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
+
+The long-document benchmark uses a 262,144-token allocation, Q8_0 K/V and 32-token prefill batches. It includes both an RFC explanation and a C implementation using the supplied H2O header. [Prompts, reproduction commands and measurements](examples/qwen4-benchmarks.md)
+
+```sh
+bin/check-qwen4-selection
+bin/check-prompt-cycle "$qwen4"
+bin/check-tile-matvec "$qwen4"
+bin/fixed-logits "$qwen4" "$tokens" > build/qwen4-logits.f32
+```
+
 ## Qwen4 expert replay
 
 ```sh
@@ -83,5 +103,3 @@ Each replay starts with the captured FFN input. The routed-path checks reuse the
 | Routed experts in one group of eight | 0.112 ms | 1.49–2.67% |
 | Routed experts in two groups of four | 0.127 ms | 1.49–2.67% |
 | Router, eight routed experts and shared expert | 0.209 ms | 0.83–1.62% |
-
-Full Qwen4 token generation, Qwen4 batched prefill and the 52k-token throughput benchmark remain open.
