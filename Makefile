@@ -94,10 +94,13 @@ all: build/prompt_projection.spv
 build/prompt_projection.spv: shaders/prompt_projection.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/prompt_gemm.spv
+all: build/prompt_gemm.spv build/prompt_gemm_dual.spv
 
 build/prompt_gemm.spv: shaders/prompt_gemm.comp | build
-	glslc --target-env=vulkan1.3 -O $< -o $@
+	glslc --target-env=vulkan1.3 -O -DDUAL=0 $< -o $@
+
+build/prompt_gemm_dual.spv: shaders/prompt_gemm.comp | build
+	glslc --target-env=vulkan1.3 -O -DDUAL=1 $< -o $@
 
 all: build/prompt_delta.spv
 

@@ -45,6 +45,28 @@ void convolution() {
     w[hist] = w[hist+1]; w[hist+1] = w[hist+2]; put(hist+2,x);
     put(p.d+idx,silu(val));
 }
+#ifdef PROMPT
+// Each output can read older prompt vectors directly. Keep the previous
+// batch's three samples intact until all prompt outputs have been written.
+void prompt_convolution() {
+    if(idx>=p.e) return;
+    uint at=p.a+idx, filter_at=p.b+idx*4;
+    float val=readf(at)*readf(filter_at+3);
+    for(uint i=0;i<3;i++) {
+        float x=token+i<3 ? readf(p.c+idx*3+token+i) : readf(at-(3-i)*p.e);
+        val+=x*readf(filter_at+i);
+    }
+    put(p.d+idx,silu(val));
+}
+#endif
+void commit_convolution() {
+    if(idx>=p.c) return;
+    uint count=w[p.d+p.e-1]-w[p.d]+1, hist=p.b+idx*3;
+    for(uint i=0;i<3;i++) {
+        uint t=count+i;
+        w[hist+i]=t<3 ? w[hist+t] : w[p.a+(t-3)*p.c+idx];
+    }
+}
 // One workgroup owns one value channel and its entire column of recurrent state.
 void delta() {
     uint width=p.j, kh=p.k, head=row/width;
@@ -285,6 +307,10 @@ void execute_token() {
     case 5: rope_norm(); break;
     case 6: cache_write(); break;
     case 7: attention(); break;
+#ifdef PROMPT
+    case 19: prompt_convolution(); break;
+#endif
+    case 20: commit_convolution(); break;
     case 18: delta_prepare(); break;
     case 16: stage_activation(); break;
     case 17: finish_projection(); break;

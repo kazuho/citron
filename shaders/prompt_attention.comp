@@ -2,90 +2,80 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-// One workgroup evaluates 16 consecutive queries against 128 cached keys.
-// Both Q.K and probability.V use the device's 16x16 matrix instructions.
+// Neighboring workgroups apply one tile of 128 keys to several groups of
+// 16 query tokens and to all query heads that share that K/V head.
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer FloatArena { float values[]; };
 layout(binding=0,std430) readonly buffer HalfArena { float16_t cache16[]; };
 layout(push_constant) uniform Params {
     uint q,k,v,outvec,position,heads,kvheads,splits,first_split;
 } p;
-shared float16_t query[16*256], prob[16*128];
-shared float temp[16*256];
-shared float maxima[16], sums[16];
-
-#define MAT(T,U) coopmat<T, gl_ScopeSubgroup, 16,16,U>
+shared float16_t query[16*256], probability[16*128];
+shared float scores[16*128];
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 void main() {
-    uint lid=gl_LocalInvocationIndex, head=gl_WorkGroupID.z, group=gl_WorkGroupID.y*16;
-    uint kvhead=head/(p.heads/p.kvheads), split=p.first_split+gl_WorkGroupID.x, start=split*128;
-    uint basepos=w[p.position]+group, last=basepos+15;
-    if(start>last) return;
-    for(uint i=lid;i<16*256;i+=128)
-        query[i]=float16_t(uintBitsToFloat(w[p.q+((group+i/256)*p.heads+head)*256+i%256]));
-    barrier();
-    uint tile_base=(gl_WorkGroupID.x*8*p.kvheads+kvhead)*4096;
-    for(uint half_tile=0;half_tile<2;half_tile++) {
-        for(uint c=gl_SubgroupID;c<4;c+=gl_NumSubgroups) {
-            MAT(float,gl_MatrixUseAccumulator) score=MAT(float,gl_MatrixUseAccumulator)(0.0);
-            for(uint d=0;d<256;d+=16) {
-                MAT(float16_t,gl_MatrixUseA) a;
-                MAT(float16_t,gl_MatrixUseB) b;
-                coopMatLoad(a,query,d,256,gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b,cache16,2*p.k+tile_base+(half_tile*4+c)*p.kvheads*4096+d*16,16,gl_CooperativeMatrixLayoutColumnMajor);
-                score=coopMatMulAdd(a,b,score);
-            }
-            coopMatStore(score,temp,half_tile*64+c*16,128,gl_CooperativeMatrixLayoutRowMajor);
-        }
-        barrier();
+    uint lid=gl_LocalInvocationIndex, nx=gl_NumWorkGroups.x, ny=gl_NumWorkGroups.y;
+    uint linear=(gl_WorkGroupID.z*ny+gl_WorkGroupID.y)*nx+gl_WorkGroupID.x;
+    uint repeat=p.heads/p.kvheads, group=(linear%ny)*16;
+    uint kvhead=linear/(nx*ny*repeat), head=kvhead*repeat+(linear/ny)%repeat;
+    uint split=(linear/(ny*repeat))%nx, start=(split+p.first_split)*128;
+    uint basepos=w[p.position+group];
+    if(start>basepos+15) return;
+    for(uint i=lid;i<4096;i+=128) {
+        uint r=i/256,d=i%256;
+        query[(d/16)*256+r*16+d%16]=float16_t(uintBitsToFloat(w[p.q+((group+r)*p.heads+head)*256+d]));
     }
-    // Eight lanes cooperate on each query's causal softmax.
+    barrier();
+    uint base=(split*8*p.kvheads+kvhead)*4096;
+    MAT(float,gl_MatrixUseAccumulator) score[4];
+    for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups)
+        score[c/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    for(uint d=0;d<16;d++) {
+        MAT(float16_t,gl_MatrixUseA) a;
+        coopMatLoad(a,query,d*256,16,gl_CooperativeMatrixLayoutRowMajor);
+        for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups) {
+            MAT(float16_t,gl_MatrixUseB) b;
+            coopMatLoad(b,cache16,2*p.k+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutColumnMajor);
+            score[c/gl_NumSubgroups]=coopMatMulAdd(a,b,score[c/gl_NumSubgroups]);
+        }
+    }
+    for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups)
+        coopMatStore(score[c/gl_NumSubgroups],scores,c*256,16,gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
     uint row=lid/8, lane=lid%8;
     float mx=-1.0/0.0;
+    uint pos=w[p.position+group+row];
     for(uint c=lane;c<128;c+=8)
-        if(start+c<=basepos+row) mx=max(mx,temp[row*128+c]*(1.0/16.0));
-    temp[2048+lid]=mx;
-    barrier();
-    mx=temp[2048+row*8];
-    for(uint i=1;i<8;i++) mx=max(mx,temp[2048+row*8+i]);
+        if(start+c<=pos) mx=max(mx,scores[(c/16)*256+row*16+c%16]*(1.0/16.0));
+    mx=subgroupClusteredMax(mx,8);
     float sum=0;
     for(uint c=lane;c<128;c+=8) {
-        float v=start+c<=basepos+row ? exp(temp[row*128+c]*(1.0/16.0)-mx) : 0;
-        prob[row*128+c]=float16_t(v); sum+=v;
+        uint i=(c/16)*256+row*16+c%16;
+        float v=start+c<=pos ? exp(scores[i]*(1.0/16.0)-mx) : 0;
+        probability[i]=float16_t(v);
+        sum+=v;
     }
+    sum=subgroupClusteredAdd(sum,8);
+    uint dst=p.outvec+((group*p.heads+head)*p.splits+split)*258;
+    uint stride=p.heads*p.splits*258;
+    if(lane==0) { values[dst+row*stride+256]=mx; values[dst+row*stride+257]=sum; }
     barrier();
-    temp[2048+lid]=sum;
-    barrier();
-    if(lane==0) {
-        sum=temp[2048+lid];
-        for(uint i=1;i<8;i++) sum+=temp[2048+lid+i];
-        maxima[row]=mx; sums[row]=sum;
-    }
-    // Four subgroup slots per workgroup (wave32), or two (wave64).
-    MAT(float,gl_MatrixUseAccumulator) outmat[8];
+    MAT(float,gl_MatrixUseAccumulator) output_tile[8];
     for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
-        outmat[d/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
-    for(uint half_tile=0;half_tile<2;half_tile++) {
-
-        for(uint c=0;c<4;c++) {
-            MAT(float16_t,gl_MatrixUseA) a;
-            coopMatLoad(a,prob,half_tile*64+c*16,128,gl_CooperativeMatrixLayoutRowMajor);
-            for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups) {
-                MAT(float16_t,gl_MatrixUseB) b;
-                coopMatLoad(b,cache16,2*p.v+tile_base+(half_tile*4+c)*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutRowMajor);
-                outmat[d/gl_NumSubgroups]=coopMatMulAdd(a,b,outmat[d/gl_NumSubgroups]);
-            }
+        output_tile[d/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    for(uint c=0;c<8;c++) {
+        MAT(float16_t,gl_MatrixUseA) a;
+        coopMatLoad(a,probability,c*256,16,gl_CooperativeMatrixLayoutRowMajor);
+        for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups) {
+            MAT(float16_t,gl_MatrixUseB) b;
+            coopMatLoad(b,cache16,2*p.v+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutRowMajor);
+            output_tile[d/gl_NumSubgroups]=coopMatMulAdd(a,b,output_tile[d/gl_NumSubgroups]);
         }
-        barrier();
     }
     for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
-        coopMatStore(outmat[d/gl_NumSubgroups],temp,d*16,256,gl_CooperativeMatrixLayoutRowMajor);
-    barrier();
-    for(uint i=lid;i<4096;i+=128) {
-        uint r=i/256, col=i%256;
-        uint dst=p.outvec+(((group+r)*p.heads+head)*p.splits+gl_WorkGroupID.x)*258;
-        w[dst+col]=floatBitsToUint(temp[i]);
-        if(col==0) { w[dst+256]=floatBitsToUint(maxima[r]); w[dst+257]=floatBitsToUint(sums[r]); }
-    }
+        coopMatStore(output_tile[d/gl_NumSubgroups],values,dst+d*16,stride,gl_CooperativeMatrixLayoutRowMajor);
 }

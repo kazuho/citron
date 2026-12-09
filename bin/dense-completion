@@ -58,12 +58,14 @@ begin
   abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
   n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
   embedding = model.tensors.fetch('token_embd.weight')
-  widths = [8,16,24].select { |width| width <= ids.size }
-  # Balance the number of full-batch submissions against scalar tail tokens.
-  batch = widths.min_by { |width| [ids.size / width + ids.size % width, -width] } || ids.size
-  batch = 512 if ids.size >= 1024
+  # Round to a projection tile. The final batch masks its unused positions.
+  batch = if ids.size >= 64
+            [((ids.size + 63) / 64) * 64, 512].min
+          else
+            [ids.size, 24].min
+          end
   if ENV['HAMAGURI_PREFILL_BATCH']
-    batch = [Integer(ENV['HAMAGURI_PREFILL_BATCH']), ids.size].min.clamp(1, 512)
+    batch = Integer(ENV['HAMAGURI_PREFILL_BATCH']).clamp(1, 512)
   end
   graphs = (0...n_layers).step(4).map do |l|
     Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity, batch: batch)

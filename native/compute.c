@@ -8,7 +8,7 @@
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 typedef struct {
-    int owns_device, profile_prompt;
+    int owns_device, profile_prompt, wave32;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -55,7 +55,7 @@ void hm_free(Compute *c) {
     free(c);
 }
 
-int hm_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
     VkSpecializationMapEntry entries[2] = {{0,0,4},{1,4,4}};
     VkSpecializationInfo spec = {count, entries, count*4, values};
     if (c->pipeline_count == 128 || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
@@ -63,13 +63,25 @@ int hm_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t cou
     VkShaderModule shader;
     VkResult rc = vkCreateShaderModule(c->device, &sm, NULL, &shader);
     if (rc != VK_SUCCESS) return rc;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = 32};
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
+        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
     return rc;
+}
+
+int hm_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    return add_pipeline(c, code, length, count, values, 0);
+}
+
+int hm_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
+    uint32_t size = c->wave32 ? 32 : 64;
+    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
 }
 
 int hm_add_kernel(Compute *c, const uint32_t *code, size_t length) {
@@ -89,6 +101,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     if (parent) {
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
+        c->wave32 = parent->wave32;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timers != VK_NULL_HANDLE;
@@ -127,15 +140,18 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         if (!v13.shaderIntegerDotProduct) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        VkPhysicalDeviceSubgroupSizeControlProperties subgroup = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
+        vkGetPhysicalDeviceProperties2(gpu, &props2);
+        c->wave32 = v13.subgroupSizeControl && subgroup.minSubgroupSize <= 32 && subgroup.maxSubgroupSize >= 32 &&
+                    (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
         v13 = (VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            .shaderIntegerDotProduct = VK_TRUE};
+            .shaderIntegerDotProduct = VK_TRUE, .subgroupSizeControl = c->wave32};
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
-            .cooperativeMatrix = VK_TRUE};
-        VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .shaderFloat16 = VK_TRUE, .pNext = &matrix};
-        VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-            .storageBuffer16BitAccess = VK_TRUE, .pNext = &v12};
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &matrix};
+        VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
         features.pNext = &v11;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
