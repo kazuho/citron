@@ -3,7 +3,9 @@ require_relative 'qwen35'
 module Hamaguri
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Qwen35
-    QWEN4_TILES = TILES.merge('Q5_K' => [11,9], 'Q6_K' => [9,9]).freeze
+    QWEN4_TILES = (TILES.keys + %w[Q5_K Q6_K]).to_h do |type|
+      [type, [32 + GGUF::TYPES.index(type), nil]]
+    end.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
@@ -41,6 +43,12 @@ module Hamaguri
     end
 
     def tile_formats = QWEN4_TILES
+
+    def weight_row_bytes(t, expand)
+      raise "unsupported compact weight format #{t.type} in #{t.name}" if expand && t.type != 'BF16'
+      Weights.row_size(t)
+    end
+
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
@@ -246,13 +254,13 @@ module Hamaguri
         next unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
         next unless gate[1].type==up[1].type && sg[1].type==su[1].type
         next unless [sg,sd].all? { |weight| tile_formats.key?(weight[1].type) }
-        gf,gw = tile_formats.fetch(gate[1].type)
-        df,dw = tile_formats.fetch(down[1].type)
+        gf = tile_formats.fetch(gate[1].type).first
+        df = tile_formats.fetch(down[1].type).first
         sgf = tile_formats.fetch(sg[1].type).first
         sdf = tile_formats.fetch(sd[1].type).first
         input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
-        gates = [input_q,hidden_q,ids,gate.first,up.first,512*(@emb/32)*gw,512*(@emb/32)*gw,sg.first,su.first,@emb,@table_offset,logits,routing]
-        output = [hidden_q,ids,routing,logits+256,down.first,@emb*16*dw,sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
+        gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
+        output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
         ops[ffn.first...ffn.limit] = [
           [prompt_kernel('qwen4_ffn_input'),257+@emb/64,input],
           [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates],
@@ -304,16 +312,21 @@ module Hamaguri
       y
     end
 
+    def expert_stride(tensor)
+      Weights.row_size(tensor) * tensor.dims[1] / 4
+    end
+
     def expert_projection(name, x, ids, used, up: nil, per_slot: false)
       offset, t = weight("#{name}.weight")
       cols, rows, count = t.dims
       raise 'invalid expert matrix' unless count == meta('expert_count')
-      fmt, words = tile_formats.fetch(t.type)
-      other, up_fmt, up_words = 0, 0, 0
+      fmt = tile_formats.fetch(t.type).first
+      other, up_fmt, up_stride = 0, 0, 0
       if up
         other, u = weight("#{up}.weight")
         raise 'incompatible expert projections' unless u.dims == t.dims
-        up_fmt, up_words = tile_formats.fetch(u.type)
+        up_fmt = tile_formats.fetch(u.type).first
+        up_stride = expert_stride(u)
       end
       blocks = cols / 32
       qx = @quantized[x] ||= begin
@@ -325,7 +338,7 @@ module Hamaguri
       kernel, groups = projection_layout(cols, rows, fmt|256, up_fmt)
       y = alloc(rows*used)
       record(kernel, [groups,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
-             rows, ids, rows*blocks*words, rows*blocks*up_words, per_slot ? 1 : 0, used)
+             rows, ids, expert_stride(t), up_stride, per_slot ? 1 : 0, used)
       y
     end
 

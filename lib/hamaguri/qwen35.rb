@@ -223,19 +223,23 @@ module Hamaguri
       offset
     end
 
+    def weight_row_bytes(t, expand)
+      words = tile_formats[t.type]&.last
+      return t.dims.first / 32 * words * 4 if words
+      expand ? t.dims.first * 2 : Weights.row_size(t)
+    end
+
     def weight(name)
       key = @layer ? "blk.#{@layer}.#{name}" : name
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)
         tile = tile_formats[t.type]
-        expand = t.type != 'F32' && !tile
+        expand = !%w[F32 F16].include?(t.type) && !tile
         if tile
           cols, rows = t.dims
           raise "unaligned tile matrix #{name}" unless cols % 256 == 0 && rows % 4 == 0
-          bytes = t.dims.reduce(:*) / 32 * tile.last * 4
-        else
-          bytes = t.dims.reduce(:*) * (expand ? 2 : 4)
         end
+        bytes = weight_row_bytes(t, expand) * t.dims.drop(1).reduce(1, :*)
         [reserve((bytes + 3) / 4), t, expand]
       end
     end

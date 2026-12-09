@@ -150,8 +150,8 @@ build/qwen4_expert_tile4.spv: shaders/tile_matvec.comp | build
 
 all: build/qwen4_ffn_input.spv build/qwen4_ffn_gate.spv build/qwen4_ffn_down.spv
 
-build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/wave_sum64.glsl | build
+build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_tile4.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl
+build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_tile4.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl
 build/decode.spv build/decode_prompt.spv build/decode_qwen4.spv build/decode_qwen4_prompt.spv: shaders/wave_sum64.glsl

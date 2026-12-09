@@ -6,10 +6,8 @@ uint negate_bytes(uint v,uint signs) {
     return (v^(sign*255))+sign;
 }
 
-float grid_dot(uint weight,uint format,uint tile,uint lane,uint q,float scale) {
+float grid_values(uint format,uint header,uint signs,uint lo,uint hi,uint q,float scale) {
     bool iq3=format==IQ3_S || format==IQ3_XXS;
-    uint base=weight+tile*(iq3 ? 128 : 96)+lane;
-    uint header=w[base], signs=w[base+32],lo=w[base+64], hi=iq3 ? w[base+96] : 0;
     int s0=0,s1=0;
     for(uint j=0;j<4;j++) {
         uint extra=(header>>(24+2*j))&3, a,b;
@@ -35,8 +33,18 @@ float grid_dot(uint weight,uint format,uint tile,uint lane,uint q,float scale) {
     return d*0.25*dot(vec2(s0,s1),vec2(sc,(header>>20)&15)+0.5);
 }
 
+float grid_dot(uint weight,uint format,uint tile,uint lane,uint q,float scale) {
+    bool iq3=format==IQ3_S || format==IQ3_XXS;
+    uint base=weight+tile*(iq3 ? 128 : 96)+lane;
+    uint header=w[base], signs=w[base+32],lo=w[base+64], hi=iq3 ? w[base+96] : 0;
+    return grid_values(format,header,signs,lo,hi,q,scale);
+}
+
+#include "compact_dot.glsl"
+
 uint xbase;
 float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,uint q,float scale) {
+    if(format>=32) return compact_dot(weight,format-32,tile*32+lane,q,scale);
     if(format==F16) {
         float sum=0;
         uint base=weight+(row*p.cols+col)/2;

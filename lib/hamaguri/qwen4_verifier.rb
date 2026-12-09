@@ -26,10 +26,7 @@ module Hamaguri
         if t.name.end_with?('_exps.weight')
           rows = rows / t.dims.last * meta('expert_used_count')
         end
-        next Weights.row_size(t)*rows if gguf
-        elements = t.dims.first*rows
-        tile = tile_formats[t.type]
-        tile ? elements / 32 * tile.last * 4 : elements * (expand ? 2 : 4)
+        rows * (gguf ? Weights.row_size(t) : weight_row_bytes(t, expand))
       end
     end
 
