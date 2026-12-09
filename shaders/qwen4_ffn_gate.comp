@@ -25,41 +25,7 @@ layout(push_constant) uniform Params {
 } p;
 #include "tile_dot.glsl"
 shared float activation[32];
-shared uint chosen;
-
-// A 1 KiB router row is cache-resident. Each gate workgroup derives its
-// selected expert directly. Only the first group publishes the eight weights
-// and IDs for the down projection. No workgroup waits on another here.
-void select_expert(uint slot,uint thread) {
-    uint t=gl_WorkGroupID.y;
-    bool publish=gl_WorkGroupID.x==0;
-    if(thread<32 && slot<8) {
-        float scores[8];
-        for(uint j=0;j<8;j++) scores[j]=uintBitsToFloat(w[p.logits+257*t+32*j+thread]);
-        float peak=0, weight=0;
-        uint count=publish ? 8 : slot+1;
-        for(uint k=0;k<count;k++) {
-            float v=scores[0];
-            for(uint j=1;j<8;j++) v=max(v,scores[j]);
-            float best=subgroupClusteredMax(v,32);
-            uint candidate=0xffffffffu;
-            for(uint j=0;j<8;j++) if(scores[j]==best) candidate=min(candidate,32*j+thread);
-            uint id=subgroupClusteredMin(candidate,32);
-            if(k==slot && thread==0) chosen=id;
-            if(k==0) peak=best;
-            if(publish && thread==k) { w[p.ids+8*t+k]=id; weight=exp(best-peak); }
-            if(thread==id%32) scores[id/32]=-1.0/0.0;
-        }
-        if(publish) {
-            float total=weight;
-            total+=subgroupShuffleXor(total,4);
-            total+=subgroupShuffleXor(total,2);
-            total+=subgroupShuffleXor(total,1);
-            if(thread<8) w[p.routing+8*t+thread]=floatBitsToUint(weight/total);
-        }
-    }
-    barrier();
-}
+#include "qwen4_gate_select.glsl"
 uint expert_id(uint slot,uint thread) {
 #ifdef FOUR_ROWS
     return slot==8 ? 0 : w[p.ids+8*gl_WorkGroupID.y+slot];
@@ -71,22 +37,7 @@ uint expert_id(uint slot,uint thread) {
     return slot==8 ? 0 : chosen;
 #endif
 }
-float project_row(uint gate,uint up,uint row,uint lane,bool shared_expert) {
-    vec2 sum=vec2(0);
-    for(uint block=lane;block<64;block+=32) {
-        uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
-        float scale=uintBitsToFloat(w[q]);
-        if(shared_expert) {
-            sum.x+=block_dot(gate,shared_format,row,32*block,index%32,index/32,q,scale);
-            sum.y+=block_dot(up,shared_format,row,32*block,index%32,index/32,q,scale);
-        } else {
-            sum.x+=block_dot(gate,routed_format,row,32*block,index%32,index/32,q,scale);
-            sum.y+=block_dot(up,routed_format,row,32*block,index%32,index/32,q,scale);
-        }
-    }
-    sum=subgroupClusteredAdd(sum,32);
-    return (sum.x/(1.0+exp(-sum.x)))*sum.y;
-}
+#include "qwen4_gate_row.glsl"
 
 #ifdef STREAM_GATE
 // One wave owns eight routed output rows and one shared row. A single

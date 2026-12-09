@@ -1,12 +1,15 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
-layout(local_size_x=64) in;
+#ifndef FETCH_THREADS
+#define FETCH_THREADS 64
+#endif
+layout(local_size_x=FETCH_THREADS) in;
 layout(binding=0,std430) buffer Vectors { uvec4 v[]; };
 layout(binding=0,std430) buffer Words { uint w[]; };
 layout(constant_id=0) const uint streams=1;
-layout(constant_id=1) const uint layout_mode=0; // 0 persistent, 1 tiled, 2 persistent with eager router reads
+layout(constant_id=1) const uint layout_mode=0; // 0 persistent, 1 tiled, 2 eager IDs, 3 one isolated selected expert
 layout(push_constant) uniform Params {
-    uint ids, dest, gate, up, down, stride;
+    uint ids, dest, gate, up, down, stride, selected_slot;
 } p;
 
 // Read the three compact tensors of eight GPU-selected experts. Bases and
@@ -18,15 +21,17 @@ void main() {
     if(layout_mode!=1) {
         // With one stream, every workgroup walks the entire list in order.
         // With N streams, split the grid across N experts at a time.
-        uint step=gl_NumWorkGroups.x/streams*64;
-        uint start=group/streams*64+lane;
+        uint step=gl_NumWorkGroups.x/streams*gl_WorkGroupSize.x;
+        uint start=group/streams*gl_WorkGroupSize.x+lane;
         uvec4 first,second;
-        if(layout_mode==2) {
+        if(layout_mode>=2) {
             first=v[p.ids/4];
             second=v[p.ids/4+1];
         }
-        for(uint slot=group%streams;slot<8;slot+=streams) {
-            uint id=layout_mode==2 ? (slot<4 ? first[slot] : second[slot-4]) : w[p.ids+slot];
+        uint first_slot=layout_mode==3 ? p.selected_slot : 0;
+        uint limit=layout_mode==3 ? first_slot+1 : 8;
+        for(uint slot=first_slot+group%streams;slot<limit;slot+=streams) {
+            uint id=layout_mode>=2 ? (slot<4 ? first[slot] : second[slot-4]) : w[p.ids+slot];
             uint expert=id*p.stride;
             for(uint tensor=0;tensor<3;tensor++) {
                 uint base=bases[tensor]+expert;
@@ -40,7 +45,7 @@ void main() {
         uint tile=(group/streams)%(3*tiles);
         uint slot=(group/(streams*3*tiles))*streams+group%streams;
         uint base=bases[tile/tiles]+w[p.ids+slot]*p.stride+(tile%tiles)*256;
-        for(uint i=lane;i<256;i+=64) sum+=v[base+i];
+        for(uint i=lane;i<256;i+=gl_WorkGroupSize.x) sum+=v[base+i];
     }
     uint check=subgroupAdd(sum.x+sum.y+sum.z+sum.w);
     if(subgroupElect()) w[p.dest+group*gl_NumSubgroups+gl_SubgroupID]=check;

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint routed,routing,shared_out,dest,emb,shared_logit,partials,residual,inject,streams;
+} p;
+float reduce_tile_sums(float value) {
+    if(p.partials==2) return subgroupClusteredAdd(value,2);
+    if(p.partials==4) return subgroupClusteredAdd(value,4);
+    if(p.partials==8) return subgroupClusteredAdd(value,8);
+    if(p.partials==16) return subgroupClusteredAdd(value,16);
+    return value;
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x,row=i/p.partials;
+    float sum=0;
+    for(uint slot=0;slot<8;slot++) {
+        float v=uintBitsToFloat(w[p.routed+slot*p.emb*p.partials+i]);
+        v=reduce_tile_sums(v);
+        sum+=v*uintBitsToFloat(w[p.routing+slot]);
+    }
+    float shared_value=uintBitsToFloat(w[p.shared_out+i]);
+    shared_value=reduce_tile_sums(shared_value);
+    if(i%p.partials==0) {
+        float coefficient=1.0/(1.0+exp(-uintBitsToFloat(w[p.shared_logit])));
+        float branch=sum+coefficient*shared_value;
+        if(p.streams==0) w[p.dest+row]=floatBitsToUint(branch);
+        for(uint s=0;s<p.streams;s++) {
+            float mix=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+s])/4.0)));
+            uint at=s*p.emb+row;
+            w[p.dest+at]=floatBitsToUint(uintBitsToFloat(w[p.residual+at])+mix*branch);
+        }
+    }
+}

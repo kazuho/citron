@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=512) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint gate_formats=0x3535;
+layout(constant_id=1) const uint down_formats=(64u<<16)|0x3535u;
+const uint hidden_rows=down_formats>>16;
+const uint routed_format=gate_formats&255u, shared_format=gate_formats>>8;
+layout(push_constant) uniform Params {
+    uint quantized,ids,gate,up,gate_stride,shared_gate,shared_up,down,down_stride,shared_down;
+    uint cols,tables,routed_out,shared_out;
+#ifdef ORDERED_EXPERTS
+    uint first_slot,end_slot;
+#else
+    uint logits,routing;
+#endif
+} p;
+#include "tile_dot.glsl"
+#include "qwen4_gate_row.glsl"
+#ifndef ORDERED_EXPERTS
+#include "qwen4_gate_select.glsl"
+#endif
+
+shared float hidden[hidden_rows];
+shared uint q8[hidden_rows/32*10];
+
+float local_dot(uint base,uint fmt,uint index,uint q) {
+    QuantBlock weights;
+    load_quant_block(base,fmt,index,weights);
+    ivec2 sums=ivec2(0), xsums=ivec2(0);
+    [[unroll]] for(uint h=0;h<2;h++) {
+        [[unroll]] for(uint j=0;j<4;j++) {
+            int x=int(q8[q+1+4*h+j]);
+            sums[h]+=dotPacked4x8EXT(int(weights.codes[4*h+j]),x);
+            if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,x);
+        }
+    }
+    return finish_quant_dot(weights,fmt,uintBitsToFloat(q8[q]),sums,xsums,int(q8[q+9]));
+}
+
+void project_expert(uint slot,uint tile,uint id) {
+    uint thread=gl_LocalInvocationIndex, lane=thread%32;
+    uint tiles=512/hidden_rows, first=tile*hidden_rows;
+    uint gate=slot==8 ? p.shared_gate : p.gate+id*p.gate_stride;
+    uint up=slot==8 ? p.shared_up : p.up+id*p.gate_stride;
+    uint down=slot==8 ? p.shared_down : p.down+id*p.down_stride;
+    for(uint j=thread/32;j<hidden_rows;j+=16) {
+        float v=project_row(gate,up,first+j,lane,slot==8);
+        if(lane==0) hidden[j]=v;
+    }
+    barrier();
+    if(thread<hidden_rows) {
+        float v=hidden[thread], scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint q=(thread/32)*10, b=uint(code)&255;
+        uint pack=b|(subgroupShuffleXor(b,1)<<8)|(subgroupShuffleXor(b,2)<<16)|(subgroupShuffleXor(b,3)<<24);
+        if(lane==0) { q8[q]=floatBitsToUint(scale); q8[q+9]=uint(total); }
+        if(lane%4==0) q8[q+1+lane/4]=pack;
+    }
+    barrier();
+
+    // Each 32-column contribution uses the Q8 values just produced by this
+    // workgroup. Emit one subtotal per tile and output row.
+    uint blocks=hidden_rows/32;
+    uint base=slot==8 ? p.shared_out : p.routed_out+slot*2048*tiles;
+    for(uint i=thread;i<2048*blocks;i+=512) {
+        uint row=i/blocks, block=i%blocks, index=row*16+first/32+block;
+        float v;
+        if(slot==8) v=local_dot(down,((down_formats>>8)&255u)-32,index,block*10);
+        else v=local_dot(down,(down_formats&255u)-32,index,block*10);
+        if(blocks==2) v=subgroupClusteredAdd(v,2);
+        if(blocks==4) v=subgroupClusteredAdd(v,4);
+        if(blocks==8) v=subgroupClusteredAdd(v,8);
+        if(blocks==16) v=subgroupClusteredAdd(v,16);
+        if(block==0) w[base+row*tiles+first/hidden_rows]=floatBitsToUint(v);
+    }
+}
+
+void main() {
+#ifdef ORDERED_EXPERTS
+    uvec4 lo=uvec4(w[p.ids],w[p.ids+1],w[p.ids+2],w[p.ids+3]);
+    uvec4 hi=uvec4(w[p.ids+4],w[p.ids+5],w[p.ids+6],w[p.ids+7]);
+    for(uint slot=p.first_slot;slot<p.end_slot;slot++) {
+        uint id=slot<4 ? lo[slot&3] : hi[slot&3];
+        project_expert(slot,gl_WorkGroupID.x,id);
+    }
+#else
+    uint tiles=512/hidden_rows, slot=gl_WorkGroupID.x/tiles;
+    select_expert(slot,gl_LocalInvocationIndex);
+    project_expert(slot,gl_WorkGroupID.x%tiles,slot==8 ? 0 : chosen);
+#endif
+}

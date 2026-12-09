@@ -91,7 +91,7 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream].include?(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial].include?(shader)
       super
     end
 
@@ -484,6 +484,9 @@ module Hamaguri
       expert_major = scalar && ENV['HAMAGURI_GATE_ORDER']=='expert'
       gate_streams = Integer(ENV['HAMAGURI_GATE_STREAMS']) if scalar && ENV['HAMAGURI_GATE_STREAMS']
       raise ArgumentError, 'gate streams must be 1, 2, 4 or 8' if gate_streams && ![1,2,4,8].include?(gate_streams)
+      fused_rows = Integer(ENV['HAMAGURI_FUSED_EXPERT_ROWS']) if scalar && ENV['HAMAGURI_FUSED_EXPERT_ROWS']
+      raise ArgumentError, 'fused expert rows must be 32, 64, 128, 256 or 512' if fused_rows && ![32,64,128,256,512].include?(fused_rows)
+      raise ArgumentError, 'fused expert tile count exceeds available prompt scratch rows' if fused_rows && 512/fused_rows>@batch
       ops = @dispatches.dup
       @ffns.reverse_each do |ffn|
         fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
@@ -500,7 +503,37 @@ module Hamaguri
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
         stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
-        if gate_streams
+        if fused_rows
+          mix_op,residual_op = ops[ffn.limit-2,2]
+          _,routed,_,shared,branch = mix_op[2]
+          partials = 512/fused_rows
+          # Use idle rows of the original projection buffers. If the arena
+          # planner placed the residual output over a partial, combine into
+          # the original branch buffer before updating the residual streams.
+          routed += (@batch-partials)*8*@emb
+          shared += (@batch-partials)*@emb
+          overlap = [[routed,8],[shared,1]].any? do |start,slots|
+            start < ffn.output+4*@emb && ffn.output < start+slots*partials*@emb
+          end
+          formats = [gf|(sgf<<8),df|(sdf<<8)|(fused_rows<<16)]
+          args = [input_q,ids,gate.first,up.first,expert_stride(gate[1]),sg.first,su.first,
+                  down.first,expert_stride(down[1]),sd.first,@emb,@table_offset,routed,shared]
+          case ENV.fetch('HAMAGURI_FUSED_EXPERT_ORDER','concurrent')
+          when 'concurrent'
+            stages << [prompt_kernel('qwen4_expert_fused',formats),9*partials,args+[logits,routing]]
+          when 'serial','strict'
+            stages << [0,1,[8,logits,ids,routing,256,8]]
+            shader = prompt_kernel('qwen4_expert_serial',formats)
+            slots = ENV['HAMAGURI_FUSED_EXPERT_ORDER']=='strict' ? 1 : 9
+            (0...9).step(slots) { |i| stages << [shader,partials,args+[i,i+slots]] }
+          else
+            raise ArgumentError, 'unknown fused expert order'
+          end
+          merge = [routed,routing,shared,overlap ? branch : ffn.output,@emb,logits+256,partials,
+                   ffn.residual,ffn.injection,overlap ? 0 : 4]
+          stages << [prompt_kernel('qwen4_expert_merge'),@emb*partials/128,merge]
+          stages << residual_op if overlap
+        elsif gate_streams
           raw = hidden_q+9*16*10
           gates[1] = raw
           stages << [0,1,[8,logits,ids,routing,256,8]]

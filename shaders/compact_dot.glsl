@@ -184,6 +184,20 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
     if(fmt==G_Q2) block.mins=half_round(mins);
 }
 
+float finish_quant_dot(QuantBlock block,uint fmt,float scale,ivec2 sums,ivec2 xsums,int activation_sum) {
+    int total=sums.x+sums.y;
+    if(fmt==G_Q8 || fmt==G_IQ4XS) return scale*block.d*float(total);
+    if(fmt==G_Q4 || fmt==G_Q5) return scale*dot(block.factors,vec2(total,activation_sum));
+    if(fmt==G_IQ3S) return block.d*scale*block.factors.x*float(total);
+    if(fmt==G_IQ3XXS) return block.d*scale*block.factors.x*0.5*float(total);
+    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
+        return block.d*scale*0.25*dot(vec2(sums),block.factors);
+    if(fmt==G_Q2)
+        return scale*(dot(vec2(block.factors.x,block.mins.x),vec2(sums.x,xsums.x))+
+                      dot(vec2(block.factors.y,block.mins.y),vec2(sums.y,xsums.y)));
+    return scale*dot(block.factors,vec2(sums));
+}
+
 float quant_dot(QuantBlock block,uint fmt,uint q,float scale) {
     ivec2 sums=ivec2(0),xsums=ivec2(0);
     [[unroll]] for(uint h=0;h<2;h++) {
@@ -193,17 +207,7 @@ float quant_dot(QuantBlock block,uint fmt,uint q,float scale) {
             if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,x);
         }
     }
-    int total=sums.x+sums.y;
-    if(fmt==G_Q8 || fmt==G_IQ4XS) return scale*block.d*float(total);
-    if(fmt==G_Q4 || fmt==G_Q5) return scale*dot(block.factors,vec2(total,int(w[q+9])));
-    if(fmt==G_IQ3S) return block.d*scale*block.factors.x*float(total);
-    if(fmt==G_IQ3XXS) return block.d*scale*block.factors.x*0.5*float(total);
-    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
-        return block.d*scale*0.25*dot(vec2(sums),block.factors);
-    if(fmt==G_Q2)
-        return scale*(dot(vec2(block.factors.x,block.mins.x),vec2(sums.x,xsums.x))+
-                      dot(vec2(block.factors.y,block.mins.y),vec2(sums.y,xsums.y)));
-    return scale*dot(block.factors,vec2(sums));
+    return finish_quant_dot(block,fmt,scale,sums,xsums,(fmt==G_Q4 || fmt==G_Q5) ? int(w[q+9]) : 0);
 }
 
 float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
