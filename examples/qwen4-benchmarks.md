@@ -2,6 +2,29 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
+## Compact integer matrix prefill on the RX 7900 XTX
+
+Both RFC prompts use the IQ3_XXS checkpoint, Q8 K/V, a 262,144-token context, temperature 1 and seed 42. Strata's frozen English and Python trial-zero prompts use greedy generation at a 65,536-token allocation. Ordinary times run from model readiness to first emitted token. The llama.cpp Vulkan baseline uses its default 2,048 logical batch and reports prompt evaluation.
+
+| Runner and prompt | Input tokens | Seconds | Input tokens/s | Emitted tokens/s after first |
+|---|---:|---:|---:|---:|
+| Hamaguri ordinary, RFC code | 53,145 | 24.979 / 24.915 | 2,128 / 2,133 | 138.47 / 139.38 |
+| Hamaguri ordinary, RFC prose | 53,140 | 25.017 | 2,124 | 139.55 |
+| Hamaguri ordinary, Strata English 0 | 65,024 | 28.591 | 2,274 | 141.82 |
+| Hamaguri ordinary, Strata Python 0 | 65,024 | 28.869 | 2,252 | 137.83 |
+| Hamaguri DFlash2, RFC code | 53,145 | 29.448 | 1,805 | 181.07 |
+| llama.cpp Vulkan, RFC code | 53,145 | 28.340 | 1,875 | 82.18 |
+
+The RFC C and prose answers matched the earlier 302- and 1,209-token answers byte for byte. The generated C function passed all nine window-accounting cases, including a request of `SIZE_MAX`. The English and Python continuations (256 tokens each) and the 368-token DFlash2 C answer also matched their respective controls. At 262,144-token capacity the ordinary target arenas totaled 16.695 GiB, down from 17.471 GiB, with 13.060 GiB of resident weights. The 65,536-token allocation used 14.468 GiB. The English prefill result is 32.9% of Strata-rdna3's published 6,916 input tokens/s aggregate at approximately 64k on UD-Q4_K_M. [Strata benchmark and quantization](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+
+For large 2,048-column IQ4_XS projections, a 256-invocation workgroup unpacks a tile of compact GGUF weights into shared memory, stages the matching Q8 inputs there, and computes 64 output channels for 64 prompt positions. Eight wave32 subgroups use integer matrix instructions. The kernel applies each 32-column block's float32 scale and reproduces the packed-dot reduction order. The routed gate/up and down projections group eight token assignments by expert and reuse their Q8 inputs for pairs of output channels. These shapes use the 7900 fork's on-chip weight reuse and the 5090 branch's token-indexed grouping. [Integer matrix shader](../shaders/qwen4_iq4_matrix_prompt.comp) · [Routed projection](../shaders/qwen4_routed_prompt.comp) · [Strata source comparison](../qwen-vulkan-implementation-plan.md#strata-prefill-on-the-7900-xtx-and-rtx-5090)
+
+Sparse attention unpacks a selected Q8 key once for eight query heads. Each 16-position tile writes its softmax factors, maximum and denominator. The value stage combines four ordered sums per output channel. Limiting the number of live score rows lets the next window reuse the same storage. Independent workgroups normalize and rotate each completed pool of four index keys. Only the first group reads the preceding batch's raw keys and writes the final four-key history. A GPU regression test compares both history and pooled keys with scalar replay for all four possible starting offsets. [Query and key shader](../shaders/qwen4_sparse_qk.comp) · [Value accumulation](../shaders/qwen4_sparse_value.comp) · [Index key pooling](../shaders/qwen4_pool_prompt.comp) · [GPU checks](../bin/check-qwen4-selection)
+
+The Gated DeltaNet workgroup advances two adjacent state columns through the prompt together. They share the key, query and coefficients, while each column retains the scalar 64-lane reduction and contraction points. A 48-position GPU comparison checked all 12,288 output and 32,768 final state words. In a late 512-token batch, the recurrent kernel went from 15.75 to 12.45 ms. The sparse Q/K pass went from 25.3 to 10.9 ms, and pooling from 6.13 to 0.044 ms. The largest remaining stages were routed projections at 53.5 ms and backbone/shared projections at 79.6 ms combined. Together these exceed the entire 86.8 ms batch budget for 5,900 input tokens/s. [Recurrent shader](../shaders/qwen4_delta_prompt.comp)
+
+An FP16 matrix trial reached 2,052 input tokens/s on the RFC code prompt. Its generated function failed the `SIZE_MAX` case. At 20 fixed next-token positions across five RFC depths, its top prediction matched the packed-dot control at 12 positions. The production integer matrix tile matches the control's float32 projection output bit for bit in the isolated IQ4_XS replay. A separate integer matrix trial for routed IQ3_S gate/up also matched all 33.6 million reference outputs, but took 25.22 ms for 512-token routing batches against 13.10 ms with the paired packed-dot shader. At 8,192 tokens the two 16-assignment kernels took 18.05 ms with matrix instructions and 11.06 ms with packed dots. [Matrix regression](../bin/check-tile-matvec) · [Routed replay](../bin/bench-qwen4-expert-prefill)
+
 ## Compact prefill compared with llama.cpp
 
 On one RX 7900 XTX, both runners processed the same 53,145-token RFC 9113 and H2O C prompt using the same IQ3_XXS shards, Q8 K/V, a 262,144-token allocation, temperature 1 and seed 42. Hamaguri measures from model readiness to the first emitted token. The llama.cpp Vulkan build at `7258196bf` reports prompt evaluation. All rows exclude model loading.
@@ -30,7 +53,7 @@ Ordinary generation groups up to eight layers in one Vulkan arena so they reuse 
 | RFC and H2O prose prompt | 53,140 | 31.956 | 1,663 | 1,209 tokens, byte-identical |
 | Strata frozen English trial zero | 65,024 | 37.032 | 1,756 | 256 tokens, byte-identical |
 
-The English trial used greedy decoding and a 65,536-token allocation. Its device arenas measured 14.774 GiB. The previous 256-token implementation read this prompt at 1,549 tokens/s. The new rate is 25.4% of the fork’s published 6,916 input tokens/s aggregate at approximately 64k with UD-Q4_K_M. The two RFC runs used temperature 1 and seed 42. All three checks compare the complete text with the matching previous Hamaguri output. A separate DFlash2 regression run reproduced its own 368-token C answer. To run the current defaults with the reproduction commands below, unset `HAMAGURI_PREFILL_BATCH` after the exports. [RDNA3 configuration and benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+The English trial used greedy decoding and a 65,536-token allocation. Its device arenas measured 14.774 GiB. The previous 256-token implementation read this prompt at 1,549 tokens/s. The new rate is 25.4% of the fork’s published 6,916 input tokens/s aggregate at approximately 64k with UD-Q4_K_M. The two RFC runs used temperature 1 and seed 42. All three checks compare the complete text with the matching previous Hamaguri output. A separate DFlash2 regression run reproduced its own 368-token C answer. The reproduction commands use the current batch defaults. [RDNA3 configuration and benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
 
 In a timestamped 512-token batch near position 53k, the two dense and shared-expert projection kernels totaled 91.65 ms. Routed projections took 59.28 ms, sparse attention took 48.83 ms, index scoring took 21.84 ms and attention merge took 14.54 ms. The 5,900 input tokens/s target allows 86.78 ms per 512 tokens. The fork’s 6,916 rate allows 74.03 ms. Dense and shared projections alone exceed both budgets. Sparse attention, index scoring and merge together take another 85.22 ms. These stage timings describe one late batch. The throughput table measures the full prompt.
 
@@ -226,14 +249,15 @@ mkdir -p build/qwen4
 curl -fsSL https://www.rfc-editor.org/rfc/rfc9113.txt -o build/qwen4/rfc9113.txt
 git -C ../h2o show 18a1f0f0d08eafc648af9373b088a364ed29e61b:include/h2o/http2_common.h > build/qwen4/http2_common.h
 export MESA_VK_DEVICE_SELECT='1002:744c!'
-export HAMAGURI_CONTEXT=262144 HAMAGURI_PREFILL_BATCH=32
+export HAMAGURI_CONTEXT=262144
+unset HAMAGURI_PREFILL_BATCH
 export HAMAGURI_TEMP=1 HAMAGURI_TOP_K=20 HAMAGURI_TOP_P=0.95 HAMAGURI_SEED=42
 model=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 llama=../3p/llama.cpp/build/vulkan/bin/llama-completion
 for task in prose code; do
     prompt=build/qwen4/$task.prompt
     examples/qwen4-reading-prompt build/qwen4/rfc9113.txt build/qwen4/http2_common.h "$task" > "$prompt"
-    limit=1024
+    limit=512
     if [ "$task" = prose ]; then limit=2048; fi
     bin/qwen4-completion "$model" "$prompt" "$limit"
     "$llama" -m "$model" -bf "$prompt" --no-escape -no-cnv --no-display-prompt --simple-io --color off \
