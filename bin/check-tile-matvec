@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/hamaguri/qwen35'
+require_relative '../lib/hamaguri/qwen4'
 
 abort "usage: #{$0} QWEN35.gguf" unless ARGV.size == 1
 model = Hamaguri::GGUF.new(ARGV.first)
@@ -9,11 +9,17 @@ weights = Hamaguri::Weights
 tables = File.binread(File.join(build, 'iq-tables.bin'))
 rng = Random.new(42)
 File.open(model.path, 'rb') do |io|
-  Hamaguri::Qwen35::TILES.each do |type, (format, words)|
+  qwen4 = model.metadata['general.architecture'] == 'qwen4exp'
+  formats = qwen4 ? Hamaguri::Qwen4::QWEN4_TILES : Hamaguri::Qwen35::TILES
+  formats.each do |type, (format, words)|
     t = model.tensors.values.find { |v| v.type == type && v.dims.size == 2 && v.dims[0] % 256 == 0 && v.dims[1] >= 4 }
+    if !t && qwen4
+      t = model.tensors.values.find { |v| v.type == type && v.dims.size == 3 }
+      next unless t
+    end
     abort "missing #{type} test weight" unless t
     cols = t.dims.first
-    rows = [t.dims.last / 4 * 4, 64].min
+    rows = [t.dims[1] / 4 * 4, 64].min
     type_id = Hamaguri::GGUF::TYPES.index(type)
     stride = weights.row_size(t)
     raw = io.pread(stride * rows, t.offset)

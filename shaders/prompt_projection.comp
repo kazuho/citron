@@ -13,7 +13,7 @@ uint signed_bytes(uint v,uint signs) {
     return (v^(sign*255))+sign;
 }
 vec4 unpack_group(uint address,uint fmt,uint block,uint j) {
-    uint stride=fmt==5 || fmt==9 ? 9 : fmt==6 ? 5 : fmt==3 || fmt==4 || fmt==10 ? 4 : 3;
+    uint stride=fmt==5 || fmt==9 || fmt==11 ? 9 : fmt==6 ? 5 : fmt==3 || fmt==4 || fmt==10 ? 4 : 3;
     uint base=address+(block/32)*(32*stride)+block%32;
     uint h=w[base], code;
     float scale, bias=0;
@@ -21,9 +21,10 @@ vec4 unpack_group(uint address,uint fmt,uint block,uint j) {
         uint halfbase=address+block*16+j*2;
         return vec4(unpackHalf2x16(w[halfbase]),unpackHalf2x16(w[halfbase+1]));
     }
-    if(fmt==5 || fmt==9) {
+    if(fmt==5 || fmt==9 || fmt==11) {
         code=w[base+32*(1+j)];
-        scale=fmt==5 ? uintBitsToFloat(h) : unpackHalf2x16(h)[j/4];
+        scale=fmt==5 ? uintBitsToFloat(h) : unpackHalf2x16(h)[fmt==11 ? 0 : j/4];
+        if(fmt==11) bias=unpackHalf2x16(h).y;
     } else if(fmt==6) {
         code=(w[base+32*(1+j/2)]>>(4*(j%2)))&0x0f0f0f0fu;
         vec2 sm=unpackHalf2x16(h);

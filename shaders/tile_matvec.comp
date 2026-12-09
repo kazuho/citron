@@ -7,7 +7,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used; } p;
-const uint IQ1_Q3=9, Q2=10;
+const uint IQ1_Q3=9, Q2=10, Q5=11;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
 uint negate_bytes(uint v,uint signs) {
@@ -68,7 +68,7 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
         }
         return result*scale;
     }
-    if(format!=Q4 && format!=I8 && format!=IQ1_Q3) return grid_dot(weight,format,tile,lane,q,scale);
+    if(format!=Q4 && format!=I8 && format!=IQ1_Q3 && format!=Q5) return grid_dot(weight,format,tile,lane,q,scale);
     uint stride=format!=Q4 ? 9 : 5;
     uint base=weight+tile*(32*stride)+lane;
     uint header=w[base];
@@ -88,7 +88,7 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
     }
 
     if(format==IQ1_Q3) return scale*dot(unpackHalf2x16(header),vec2(s0,s1));
-    if(format==Q4) return scale*dot(unpackHalf2x16(header),vec2(s0+s1,int(w[q+9])));
+    if(format==Q4 || format==Q5) return scale*dot(unpackHalf2x16(header),vec2(s0+s1,int(w[q+9])));
     return scale*uintBitsToFloat(header)*float(s0+s1);
 }
 

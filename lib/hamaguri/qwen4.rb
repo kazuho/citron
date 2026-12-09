@@ -3,11 +3,13 @@ require_relative 'qwen35'
 module Hamaguri
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Qwen35
+    QWEN4_TILES = TILES.merge('Q5_K' => [11,9], 'Q6_K' => [9,9]).freeze
     attr_reader :ple_input
 
-    def initialize(*args, candidates: 0, **kwargs)
+    def initialize(*args, candidates: 0, batch: 1, **kwargs)
+      raise ArgumentError, 'batch must be between 1 and 32' unless batch.between?(1,32)
       @candidates = candidates
-      super(*args, **kwargs)
+      super(*args, batch: batch, **kwargs)
     end
 
     private
@@ -28,6 +30,7 @@ module Hamaguri
       @output_size = @candidates*2
     end
 
+    def tile_formats = QWEN4_TILES
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
@@ -164,12 +167,12 @@ module Hamaguri
       offset, t = weight("#{name}.weight")
       cols, rows, count = t.dims
       raise 'invalid expert matrix' unless count == meta('expert_count')
-      fmt, words = TILES.fetch(t.type)
+      fmt, words = tile_formats.fetch(t.type)
       other, up_fmt, up_words = 0, 0, 0
       if up
         other, u = weight("#{up}.weight")
         raise 'incompatible expert projections' unless u.dims == t.dims
-        up_fmt, up_words = TILES.fetch(u.type)
+        up_fmt, up_words = tile_formats.fetch(u.type)
       end
       blocks = cols / 32
       qx = @quantized[x] ||= begin
@@ -207,14 +210,17 @@ module Hamaguri
     def initialize(model)
       @embedding = model.tensors.fetch('token_embd.weight')
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
-      @main = File.open(model.path, 'rb')
       shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
       shard = GGUF.new(shard_path)
       raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
       @table = shard.tensors.fetch('per_layer_token_embd.weight')
-      @shard = File.open(shard_path, 'rb')
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
       @history = Array.new(@multipliers.size-1, @eos)
+      @main = File.open(model.path, 'rb')
+      @shard = File.open(shard_path, 'rb')
+    rescue StandardError
+      @main&.close
+      raise
     end
 
     def next_token(id)

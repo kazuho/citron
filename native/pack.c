@@ -30,6 +30,7 @@ void hm_pack_tiles(int type, const uint8_t *src, uint32_t *dst, int cols, int ro
     if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS) stride = 9;
     if (type == GGML_TYPE_Q4_K) stride = 5;
     if (type == GGML_TYPE_Q2_K) stride = 4;
+    if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K) stride = 9;
     if (type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) stride = 9;
     if (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S) stride = 4;
     // Interleaved stores go to ordinary cacheable memory. Copy each completed
@@ -70,6 +71,22 @@ void hm_pack_tiles(int type, const uint8_t *src, uint32_t *dst, int cols, int ro
                             out[32*(2+2*j)]=load32(v+4);
                         }
                         out[0]=pack_halves(scale[0],scale[1]);
+                        continue;
+                    }
+                    if (type == GGML_TYPE_Q6_K) {
+                        const block_q6_K *b = (const block_q6_K *)raw;
+                        float d = ggml_fp16_to_fp32(b->d);
+                        out[0] = pack_halves(d*b->scales[2*g], d*b->scales[2*g+1]);
+                        for (int j=0;j<8;j++) {
+                            uint8_t bytes[4];
+                            for (int i=0;i<4;i++) {
+                                int pos=4*j+i;
+                                unsigned lo=b->ql[(g/4)*64+(g%2)*32+pos] >> (4*((g/2)%2));
+                                unsigned hi=b->qh[(g/4)*32+pos] >> (2*(g%4));
+                                bytes[i]=(uint8_t)((int)((lo&15)|((hi&3)<<4))-32);
+                            }
+                            out[32*(j+1)]=load32(bytes);
+                        }
                         continue;
                     }
                     if (type == GGML_TYPE_Q3_K) {
@@ -126,13 +143,24 @@ void hm_pack_tiles(int type, const uint8_t *src, uint32_t *dst, int cols, int ro
                         }
                         continue;
                     }
-                    if (type == GGML_TYPE_Q4_K) {
-                        const block_q4_K *b = (const block_q4_K *)raw;
+                    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+                        const block_q4_K *b=(const block_q4_K *)raw;
+                        const block_q5_K *b5=(const block_q5_K *)raw;
+                        const uint8_t *scales = type == GGML_TYPE_Q4_K ? b->scales : b5->scales;
                         unsigned sc, m;
-                        if (g<4) { sc=b->scales[g]&63; m=b->scales[4+g]&63; }
+                        if (g<4) { sc=scales[g]&63; m=scales[4+g]&63; }
                         else {
-                            sc=(b->scales[g+4]&15)|((b->scales[g-4]>>6)<<4);
-                            m=(b->scales[g+4]>>4)|((b->scales[g]>>6)<<4);
+                            sc=(scales[g+4]&15)|((scales[g-4]>>6)<<4);
+                            m=(scales[g+4]>>4)|((scales[g]>>6)<<4);
+                        }
+                        if (type == GGML_TYPE_Q5_K) {
+                            out[0]=pack_halves(ggml_fp16_to_fp32(b5->d)*sc, -ggml_fp16_to_fp32(b5->dmin)*m);
+                            for (int j=0;j<8;j++) {
+                                uint32_t lo=(load32(b5->qs+(g/2)*32+4*j)>>(4*(g%2)))&0x0f0f0f0fu;
+                                uint32_t hi=(load32(b5->qh+4*j)>>g)&0x01010101u;
+                                out[32*(j+1)]=lo|(hi<<4);
+                            }
+                            continue;
                         }
                         out[0]=pack_halves(ggml_fp16_to_fp32(b->d)*sc, -ggml_fp16_to_fp32(b->dmin)*m);
                         for (int j=0;j<4;++j) {

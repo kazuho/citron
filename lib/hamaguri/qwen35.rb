@@ -91,7 +91,7 @@ module Hamaguri
         end
         File.open(@model.path, 'rb') do |io|
           @weights.each_value do |offset, t, expand|
-            Weights.load(io, t, arena + offset * 4, expand, tile_words: TILES[t.type]&.last)
+            Weights.load(io, t, arena + offset * 4, expand, tile_words: tile_formats[t.type]&.last)
           end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
@@ -173,6 +173,7 @@ module Hamaguri
       @output_size = 1
     end
 
+    def tile_formats = TILES
     def input_width = @emb
     def extra_inputs = []
     def decode_shader = 'decode'
@@ -215,7 +216,7 @@ module Hamaguri
       key = @layer ? "blk.#{@layer}.#{name}" : name
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)
-        tile = TILES[t.type]
+        tile = tile_formats[t.type]
         expand = t.type != 'F32' && !tile
         if tile
           cols, rows = t.dims
@@ -238,11 +239,11 @@ module Hamaguri
         dest
       end
       other = 0
-      formats = [TILES.fetch(t.type, [1]).first, 0]
+      formats = [tile_formats.fetch(t.type, [1]).first, 0]
       if second
         other, u = second
         raise 'incompatible gate and up projections' unless t.dims == u.dims
-        formats[1] = TILES.fetch(u.type, [1]).first
+        formats[1] = tile_formats.fetch(u.type, [1]).first
       end
       kernel = @variants[formats] ||= KERNELS.size + @variants.size
       y = alloc(rows)
