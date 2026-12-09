@@ -154,6 +154,11 @@ module Hamaguri
                 else
                   @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
                 end
+        if label == 'projection' && ENV['HAMAGURI_PROFILE_WEIGHTS']=='1'
+          @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')] }
+          names = params[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset) }
+          label = "projection #{names.join('+')}"
+        end
         label = "#{label}_replay" if i.positive? && @dispatches[i].equal?(@dispatches[i-1])
         sums[label] += ms
       end

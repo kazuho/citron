@@ -68,7 +68,8 @@ parser = OptionParser.new do |o|
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
-  o.on('--profile MODE', %w[full last decode gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
+  o.on('--profile MODE', %w[full last decode weights gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -87,6 +88,9 @@ abort '--fused-order requires --fused-expert-rows' if options[:fused_order] && !
 abort '--all-ups-first requires --serial-grid without stagger or overlap' if options[:all_ups] && (!options[:serial_grid] || options[:stagger] || options[:overlap])
 abort '--stagger-experts requires --serial-grid without --overlap-experts' if options[:stagger] && (!options[:serial_grid] || options[:overlap])
 abort '--pack-hidden requires --serial-grid' if options[:pack_hidden] && !options[:serial_grid]
+if options[:dispatch_control] && (mode!='ordinary' || %i[gate_rows gate_order gate_streams expert_group fused_rows serial_grid overlap].any? { |k| options[k] })
+  abort '--dispatch-control requires ordinary production decode'
+end
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
@@ -104,6 +108,7 @@ prompt = case name
          else File.expand_path(name)
          end
 env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
+env['HAMAGURI_DISPATCH_CONTROL'] = '1' if options[:dispatch_control]
 env['HAMAGURI_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 defaults = frozen ? [65536,0] : [262144,1]
 %w[CONTEXT TEMP SEED TOP_K TOP_P].zip([*defaults,42,20,0.95]).each do |key,value|
@@ -131,7 +136,8 @@ end
 if (profile = options[:profile])
   if mode == 'ordinary' && %w[full last].include?(profile)
     env['HAMAGURI_PROFILE_PROMPT'] = profile
-  elsif mode == 'ordinary' && %w[decode gate-replay].include?(profile)
+  elsif mode == 'ordinary' && %w[decode weights gate-replay].include?(profile)
+    env['HAMAGURI_PROFILE_WEIGHTS'] = '1' if profile == 'weights'
     if profile == 'gate-replay'
       abort 'gate-replay requires the fused gate or --gate-streams' if %i[gate_rows expert_group overlap fused_rows serial_grid].any? { |k| options[k] }
       env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
@@ -140,7 +146,7 @@ if (profile = options[:profile])
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
-    abort 'Choose full, last, decode or gate-replay for ordinary, or a window width for verify'
+    abort 'Choose full, last, decode, weights or gate-replay for ordinary, or a window width for verify'
   end
 end
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]

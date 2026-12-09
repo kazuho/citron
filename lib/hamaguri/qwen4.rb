@@ -91,7 +91,7 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed].include?(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -568,6 +568,14 @@ module Hamaguri
           stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
         elsif group_size==8 && !four_rows
           shader = expert_major ? 'qwen4_ffn_gate_expert_major' : 'qwen4_ffn_gate'
+          if scalar && ENV['HAMAGURI_DISPATCH_CONTROL']=='1'
+            # Match the extra eight pairs of joined, 128-group dispatches in
+            # serial decode. Use idle verifier scratch for observable stores.
+            idle = %w[gate down].map { |k| prompt_kernel("qwen4_control_#{k}",[0,0]) }
+            8.times do |i|
+              idle.each { |k| stages << [k,128,[hidden_q+9*160,i]] }
+            end
+          end
           stages << [prompt_kernel(shader,[gf,sgf]),16*9,gates]
           stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
         else

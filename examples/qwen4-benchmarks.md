@@ -217,6 +217,30 @@ bin/bench-qwen4 ordinary --serial-grid 128 --overlap-experts --prompt rfc-prose 
 bin/bench-qwen4 verify --serial-grid 128 --prompt rfc-code --label spread-logits
 ```
 
+#### Where production ordinary decode spends time
+
+On the 53,140-token RFC prose prompt, production emitted the reference 1,209 tokens at 143.81 tok/s, or 6.95 ms/token. A separate `--profile weights` run splits the generic projection label by tensor name. The first 32 generated steps averaged 7.23 ms/token in summed GPU timestamps. The table groups those timestamps without double-counting.
+
+| Production stages | Timed ms/token |
+|---|---:|
+| Four-stream residual normalization, mixing projections, activation, mix and separate residual adds | 1.740 |
+| Recurrent QKV/gate, beta/alpha and output projections, convolution and state update | 1.690 |
+| Routed and shared expert gate/up and down, including expert selection and the fused residual update | 0.859 |
+| Router logits and FFN input preparation | 0.443 |
+| Vocabulary projection | 0.460 |
+| Remaining stages including sparse attention, other projections, normalization, preparation and output selection | 2.038 |
+
+Expert gate/up processed 331.22 MB of compact weights in 0.548 ms, and down processed 180.88 MB in 0.311 ms. This gives 596 GB/s combined in useful weight bytes. The recurrent QKV/gate projection processed 460.85 MB in 0.660 ms, while the narrow beta/alpha projection processed 7.86 MB in 0.184 ms. The four-stream mixer includes 0.614 ms in RMS normalization and Q8 preparation, 0.728 ms in projections and 0.398 ms in gating, mixing and separate residual adds. Its normalization kernel computes the same 2,048-channel RMS in each of the 16 workgroups assigned to a stream. These timings cover all memory and arithmetic in each dispatch.
+
+During ordinary generation, 76 samples of the RX 7900 XTX's amdgpu sysfs sensors, taken at 100 ms intervals after the first output, had medians of 96% GPU busy and 38% VRAM busy. These are aggregate firmware activity indicators. Per-kernel DRAM bytes and stall cycles were not collected. [Linux kernel documentation for the busy indicators](https://docs.kernel.org/gpu/amdgpu/thermal.html#busy-percent)
+
+As a scheduling control, `--dispatch-control` adds eight pairs of joined dispatches before the production expert projections in every layer. Each launches 128 groups with the corresponding gate or down workgroup size, reads zero weights and writes one scratch word per group. This adds the 640 projection dispatches per token that distinguish the two-stage serial grid from production, while retaining production arithmetic. Two uninstrumented runs reached 132.66 and 132.26 tok/s. Their extra cost was 0.58 and 0.61 ms/token. All runs matched the RFC answer byte for byte. This measures the cost of the added grids and their barriers together.
+
+```sh
+bin/bench-qwen4 ordinary --profile weights --prompt rfc-prose --label production-weights
+bin/bench-qwen4 ordinary --dispatch-control --prompt rfc-prose --label dispatch-cost --expect build/iterate/production-weights.txt
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
