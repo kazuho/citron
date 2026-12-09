@@ -508,18 +508,27 @@ module Hamaguri
         if serial_grid
           packed = ENV['HAMAGURI_SERIAL_PACK_HIDDEN']=='1'
           # Reuse the scalar row and idle verifier rows of FFN scratch.
-          raw = hidden_q+160
-          accum = raw+512
+          # Alternating buffers let gate/up get one expert ahead of down.
+          stagger = ENV['HAMAGURI_STAGGER_EXPERTS']=='1'
+          buffers = stagger || ENV['HAMAGURI_EXPERT_OVERLAP']=='1' ? 2 : 1
+          raw = hidden_q+buffers*160
+          accum = raw+buffers*512
           gate_shader = prompt_kernel('qwen4_expert_gate',[gf,sgf])
           down_shader = prompt_kernel(packed ? 'qwen4_expert_down_packed' : 'qwen4_expert_down',[df,sdf])
           stages << [0,1,[8,logits,ids,routing,256,8]]
-          gates[1] = raw
-          output[0] = packed ? hidden_q : raw
-          9.times do |slot|
-            stages << [gate_shader,serial_grid,gates+[slot]]
-            stages << [2,16,[raw,0,0,0,0,hidden_q]] if packed
-            stages << [down_shader,serial_grid,output+[slot,accum]]
+          batches = 9.times.map do |slot|
+            buffer = slot%buffers
+            raw_slot = raw+buffer*512
+            packed_slot = hidden_q+buffer*160
+            gate_args = gates.dup
+            gate_args[1] = raw_slot
+            down_args = output.dup
+            down_args[0] = packed ? packed_slot : raw_slot
+            batch = [[gate_shader,serial_grid,gate_args+[slot]]]
+            batch << [2,16,[raw_slot,0,0,0,0,packed_slot]] if packed
+            batch << [down_shader,serial_grid,down_args+[slot,accum]]
           end
+          stages.concat(schedule_expert_stages(batches,stagger:stagger))
         elsif fused_rows
           mix_op,residual_op = ops[ffn.limit-2,2]
           _,routed,_,shared,branch = mix_op[2]
@@ -592,7 +601,13 @@ module Hamaguri
         ops << [2,16*count,[raw+slot*512,0,0,0,0,hidden+slot*16*10]] if four_rows
         ops << [down,@emb/8,output+[slot,size]]
       end
-      return stages+batches.flatten(1) unless ENV['HAMAGURI_EXPERT_OVERLAP']=='1'
+      stages+schedule_expert_stages(batches)
+    end
+
+    def schedule_expert_stages(batches,stagger: false)
+      overlap = ENV['HAMAGURI_EXPERT_OVERLAP']=='1'
+      return batches.flatten(1) unless stagger || overlap
+      stages = []
       # Each diagonal reads only earlier diagonals' results. Gate the next
       # batch while reducing the previous one, then join at the last dispatch.
       depth = batches.first.size
@@ -601,7 +616,7 @@ module Hamaguri
           batch = tick-stage
           batches[batch][stage] if batch.between?(0,batches.size-1)
         end
-        ready[0...-1].each { |op| op << :independent }
+        ready[0...-1].each { |op| op << :independent } if overlap
         stages.concat(ready)
       end
       stages
