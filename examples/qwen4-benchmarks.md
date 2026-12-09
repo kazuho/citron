@@ -2,6 +2,30 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
+## Wider prefill on the RX 7900 XTX
+
+Ordinary Qwen4 prefill uses 768 input tokens per batch for long prompts. Each layer groups its actual top-eight expert assignments on the GPU. Each nonempty segment contains at most 64 assignments to one expert, and every assignment carries its original slot. Gate/up and down reuse the same ordering. A workgroup unpacks two output channels’ compact weights into registers once per segment and consumes the corresponding Q8 inputs four assignments at a time. The output goes directly to each original slot for the eight-expert reduction. [Expert grouping](../shaders/qwen4_ops.glsl) · [Routed projection](../shaders/qwen4_segment_prompt.comp)
+
+For dense and shared-expert projections, each lane holds its assigned quantized blocks across 32 or 64 prompt positions. Panel dimensions depend on the input width. In a 256-position GPU replay with actual model weights, the 2,048 × 12,288 Q5_K projection fell from 0.425 to 0.312 ms and the 4,096 × 2,048 IQ4_XS projection from 0.420 to 0.281 ms. The existing wave32 integer matrix kernel still handles the large 2,048-column IQ4_XS projections. [Panel shader](../shaders/qwen4_panel_prompt.comp) · [Shape selection](../lib/hamaguri/qwen4.rb)
+
+| Runner and prompt | Input tokens | Seconds to first token | Input tokens/s | Emitted tokens/s after first |
+|---|---:|---:|---:|---:|
+| Ordinary, RFC code (two runs) | 53,145 | 21.719 / 21.799 | 2,447 / 2,438 | 141.25 / 140.08 |
+| Ordinary, RFC prose | 53,140 | 21.617 | 2,458 | 141.26 |
+| Ordinary, Strata English 0 | 65,024 | 25.939 | 2,507 | 141.06 |
+| Ordinary, Strata Python 0 | 65,024 | 25.477 | 2,552 | 137.56 |
+| DFlash2, RFC code | 53,145 | 29.030 | 1,831 | 181.25 |
+
+Hamaguri measures from model readiness to first emitted token. The English and Python prompts use the frozen 65,024-token inputs with greedy decoding and a 65,536-token context. The RFC runs use temperature 1, seed 42 and a 262,144-token context. The ordinary runs reproduced the four previous continuations byte for byte, including all 1,209 tokens of the prose response. The generated C function passed nine H2O window-accounting tests. The DFlash2 run reproduced its own 368-token C answer. At the larger context, target arenas fell from 16.695 to 16.650 GiB with 13.060 GiB of packed weights and host transfer buffers grew from 20.01 to 30.01 MiB. At 65,536 tokens the target arenas fell from 14.468 to 14.422 GiB.
+
+The previous ordinary runner reached 2,128–2,133 input tokens/s on the RFC code prompt. The same IQ3_XXS checkpoint in llama.cpp measured 1,875 tokens/s for prompt evaluation. On the frozen English input, Hamaguri now reaches 36.3% of Strata-rdna3’s published 6,916 tokens/s aggregate near 64k. The fork used UD-Q4_K_M. [Strata configuration and results](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+
+A layer-7 replay evaluated all 65,536 real expert assignments from the first 8,192 RFC tokens. With 768-token batches, the paired 16-assignment projection took 11.02 ms and the 64-assignment segments took 9.08 ms. The 64-assignment segments averaged 28.0 real assignments each at this batch width. They used 67,878 order words including descriptors, down from 82,544 including padding. All 33,554,432 float32 outputs matched bit for bit. These GPU times exclude order construction and transfers. [Reproduce the replay](../bin/bench-qwen4-expert-prefill)
+
+In the last full 768-token RFC batch, GPU timestamps totaled 56.5 ms for the routed projections and 102.8 ms for the dense and shared-expert projections. The latter included 25.5 ms on the checkpoint’s BF16 projections. Pool scoring, cutoff selection and sparse attention took another 75.4 ms. Reaching 5,900 input tokens/s allows 130.2 ms for the entire batch. The routed and dense projections together already exceed that budget.
+
+Reusing sparse-attention scratch across layers and allocating larger overlapping intermediates first made room for the wider batch. With the initial paired projection kernels alone, a batch-width sweep over the 53,145-token RFC took 23.905, 23.086 and 25.317 s at 512, 768 and 1,024 tokens respectively. The corresponding target device arenas measured 16.503, 16.650 and 16.832 GiB. Every width reproduced the reference answer. [Arena allocation](../lib/hamaguri/qwen4_completion.rb)
+
 ## Compact integer matrix prefill on the RX 7900 XTX
 
 Both RFC prompts use the IQ3_XXS checkpoint, Q8 K/V, a 262,144-token context, temperature 1 and seed 42. Strata's frozen English and Python trial-zero prompts use greedy generation at a 65,536-token allocation. Ordinary times run from model readiness to first emitted token. The llama.cpp Vulkan baseline uses its default 2,048 logical batch and reports prompt evaluation.
