@@ -17,6 +17,7 @@ module Hamaguri
       @words = 0
       @batch = batch
       @strides = {}
+      @partial_slots = {}
       @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
       @table_offset = reserve(@tables.bytesize / 4)
       @variants = {}
@@ -214,31 +215,50 @@ module Hamaguri
       @prompt_base = @words
       @prompt_params = String.new(encoding: Encoding::BINARY)
       @prompt_dispatches = []
-      @dispatches.each do |kernel, groups, args|
-        if kernel >= KERNELS.size
+      ops = @dispatches.each
+      loop do
+        kernel, groups, args = ops.next
+        if kernel == 1
+          merge_kernel, heads, merge = ops.next
+          raise 'expected tiled attention merge' unless merge_kernel.zero? && merge.first == 7
+          slots = @partial_slots.fetch(args[3])
+          (0...@batch).step(slots) do |first|
+            count = [slots, @batch-first].min
+            prompt_op(kernel, groups, args, first, count)
+            prompt_op(merge_kernel, heads, merge, first, count)
+          end
+        elsif kernel >= KERNELS.size
           params = args.dup
           params[9] = groups * 4
           tile = @batch % 8 == 0 ? 8 : 1
           kernel += @variants.size + KERNELS.size if tile == 8
           @prompt_dispatches << [kernel, params.pack('L16'), groups, @batch / tile]
-          next
-        end
-        fields = case kernel
-                 when 0 then TOKEN_ARGS.fetch(args.first)
-                 when 1 then [0,3,4]
-                 when 2 then [0,1,2,4,5,6]
-                 end
-        start = (@prompt_base + @prompt_params.bytesize / 4) / 16
-        serial = kernel.zero? && [1,2].include?(args.first)
-        schedule = [start, serial ? @batch : 0].pack('L2').ljust(64, "\0")
-        @prompt_dispatches << [KERNELS.size + @variants.size + kernel, schedule, groups, serial ? 1 : @batch]
-        @batch.times do |token|
-          params = args.dup
-          fields.each { |i| params[i] += token * @strides.fetch(args[i]) unless args[i].zero? }
-          @prompt_params << params.pack('L16')
+        else
+          prompt_op(kernel, groups, args, 0, @batch)
         end
       end
       reserve(@prompt_params.bytesize / 4)
+    end
+
+    def prompt_op(kernel, groups, args, first, count)
+      fields = case kernel
+               when 0 then TOKEN_ARGS.fetch(args.first)
+               when 1 then [0,3,4]
+               when 2 then [0,1,2,4,5,6]
+               end
+      start = (@prompt_base + @prompt_params.bytesize / 4) / 16
+      serial = kernel.zero? && [1,2].include?(args.first)
+      schedule = [start, serial ? count : 0].pack('L2').ljust(64, "\0")
+      @prompt_dispatches << [KERNELS.size + @variants.size + kernel, schedule, groups, serial ? 1 : count]
+      (first...first+count).each do |token|
+        params = args.dup
+        fields.each do |i|
+          next if args[i].zero?
+          lane = @partial_slots.key?(args[i]) ? token - first : token
+          params[i] += lane * @strides.fetch(args[i])
+        end
+        @prompt_params << params.pack('L16')
+      end
     end
 
     def norm(x, name, dim, heads = 1)
@@ -309,7 +329,13 @@ module Hamaguri
       end
       out = alloc(dim * heads)
       tiles = (@capacity + 15) / 16
-      partial = alloc(heads * tiles * (dim + 2))
+      # Reuse the partials after each tile-and-merge pair. Long contexts can
+      # shrink the attention batch without shrinking the matrix multiply batch.
+      stride = heads * tiles * (dim + 2)
+      slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
+      partial = reserve(stride * slots)
+      @strides[partial] = stride
+      @partial_slots[partial] = slots
       record(1, heads * tiles, qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
       record(0, heads, 7, partial, qg, out, dim, @position, tiles)
       matrix('attn_output', out)

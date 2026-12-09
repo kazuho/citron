@@ -58,14 +58,9 @@ begin
   abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
   n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
   embedding = model.tensors.fetch('token_embd.weight')
-  # The attention partials grow with both context and batch. Bound their
-  # replicated scratch to 32 MiB per attention layer when selecting a batch.
-  tiles = (capacity + 15) / 16
-  partial_bytes = 4 * tiles * model.metadata.fetch('qwen35.attention.head_count') *
-                  (model.metadata.fetch('qwen35.attention.key_length') + 2)
-  max_batch = [24, ids.size, [32 * 1024**2 / partial_bytes, 1].max].min
-  widths = [8,16,24].select { |width| width <= max_batch }
-  batch = widths.min_by { |width| [ids.size % width, -width] } || max_batch
+  widths = [8,16,24].select { |width| width <= ids.size }
+  # Balance the number of full-batch submissions against scalar tail tokens.
+  batch = widths.min_by { |width| [ids.size / width + ids.size % width, -width] } || ids.size
   if ENV['HAMAGURI_PREFILL_BATCH']
     batch = [Integer(ENV['HAMAGURI_PREFILL_BATCH']), ids.size].min.clamp(1, 32)
   end

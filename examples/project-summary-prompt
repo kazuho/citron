@@ -1,0 +1,9 @@
+#!/usr/bin/env ruby
+# Redirect to a file so both engines receive identical prompt bytes.
+root = File.expand_path('..', __dir__)
+puts '<|im_start|>user'
+puts 'Summarize these two project documents in three sentences. State the target workload, the measured dense-model result, and the remaining work for Qwen4.'
+puts
+documents = %w[qwen-vulkan-implementation-plan.md README.md]
+print documents.map { |name| File.binread(File.join(root, name)) }.join("\n\n")
+print "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
