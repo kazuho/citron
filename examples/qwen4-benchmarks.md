@@ -17,13 +17,39 @@ The wide prefill runs a recurrent column through the batch in registers, with th
 | Strata English | 1,163 | 1,420 | 109.58 | 136.89 |
 | Strata Python | 1,168 | 1,416 | 108.66 | 140.49 |
 
-The 53k-token RFC and H2O tasks use prefill batch 256 for ordinary runs, 128 for DFlash2, temperature 1, seed 42 and a 262,144-token allocation. Both generated answers matched the previous ordinary runner byte for byte. The unedited C function passed all nine window-accounting tests. On the two frozen Strata trial-zero prompts, both ordinary runners used the same 65,024 input IDs, greedy sampling, a 65,536-token allocation and a 256-token output limit. Each continuation matched its previous run. The published Strata emitted rates are 227.5 and 269.8 tokens/s respectively, with DFlash2 and another weight quantization. The prefill target is 5,900 input tokens/s. [Strata workload details and sources](#earlier-three-dispatch-ffn-with-expanded-tiles)
+The 53k-token RFC and H2O tasks use prefill batch 256 for ordinary runs, 128 for DFlash2, temperature 1, seed 42 and a 262,144-token allocation. Both generated answers matched the previous ordinary runner byte for byte. The unedited C function passed all nine window-accounting tests. On the two frozen Strata trial-zero prompts, both ordinary runners used the same 65,024 input IDs, greedy sampling, a 65,536-token allocation and a 256-token output limit. Each continuation matched its previous run. The prefill target is 5,900 input tokens/s. The six-prompt comparison below measures ordinary and speculative decode on this compact build. [DFlash2 comparison](#compact-dflash2-on-stratas-frozen-prompts)
 
 At 53,145 active positions a median ordinary verifier step took 6.961 ms. The active weights total 2.292 GB per token, including the eight selected experts per layer. Dividing by step time gives 329.3 GB/s, or 48.5% of the card's measured 678.5 GB/s sequential bandwidth. This counts one read per active weight and excludes K/V, activations and physical cache effects. Using the same 2.292 GB numerator, the previous 8.771 ms step delivered 261.4 GB/s.
 
 In a separate instrumented 256-token batch near the end of the RFC, backbone and shared-expert projections took 59.0 ms and routed projections took 41.0 ms. Sparse attention took 25.1 ms, the recurrent update 7.7 ms and router projections 3.3 ms. The prefill target allows 43.4 ms for the entire batch.
 
 All eleven quantized projection formats in the checkpoint passed the GPU comparison with GGML dequantization. Three full-vocabulary output vectors on fixed inputs matched the previous runner bit for bit. All thirteen long-context acceptance and rollback cases reproduced the sequential candidate rows and the full next-token logits. A separate integration run with DFlash2 read the C prompt at 1,397.3 input tokens/s and reproduced its previous 368-token answer at 181.98 emitted tokens/s. The device arena figures above cover ordinary inference. Host-cached feature buffers kept commit and injection at 1.025 ms per round. [Reproduction commands](#reproduction)
+
+## Compact DFlash2 on Strata’s frozen prompts
+
+Hamaguri ran all three English and all three Python prompts from Strata’s 65,024-token context sweep on one RX 7900 XTX. For each prompt, the source text and token IDs matched the two published SHA-256 hashes. Each run started with an empty prompt cache, a 65,536-token allocation, greedy sampling, seed 42, thinking off and a 256-token output limit. Hamaguri measures decode from the first token onward, counting the subsequent emitted tokens. [Frozen prompts](https://github.com/nicejunjie/Strata-rdna3/tree/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4)
+
+| Median emitted tokens/s across three prompts | Hamaguri ordinary | Hamaguri DFlash2 | Change with DFlash2 | Strata DFlash2 (published) |
+|---|---:|---:|---:|---:|
+| English guide | 104.07 | 76.10 | −26.9% | 227.5 |
+| Python module | 132.15 | 152.59 | +15.5% | 269.8 |
+
+| Frozen trial | Ordinary tokens/s | DFlash2 tokens/s | Draft tokens accepted / proposed | Emitted tokens/round | Wall ms/round | Verify ms/round |
+|---|---:|---:|---:|---:|---:|---:|
+| English 0 | 136.89 | 105.30 | 130 / 400 | 2.04 | 19.37 | 13.49 |
+| English 1 | 104.07 | 75.60 | 148 / 405 | 2.34 | 30.95 | 24.23 |
+| English 2 | 102.36 | 76.10 | 153 / 405 | 2.50 | 32.85 | 25.96 |
+| Python 0 | 140.49 | 181.89 | 195 / 371 | 4.11 | 22.61 | 16.62 |
+| Python 1 | 131.94 | 132.22 | 195 / 391 | 3.92 | 29.67 | 23.28 |
+| Python 2 | 132.15 | 152.59 | 195 / 368 | 3.98 | 26.11 | 19.96 |
+
+All six pairs emitted 256 tokens and matched byte for byte. Five continuations returned all three hidden codes. On English trial zero both modes declined to list them and started writing the guide.
+
+At each trial’s measured round time and ordinary decode rate, English needed 2.65–3.36 emitted tokens per round to break even and delivered 2.04–2.50. Python delivered 3.92–4.11 and broke even or gained speed on every prompt. Acceptance and round cost both matter. Python trials zero and one accepted 195 proposals each, but mean verification time rose from 16.62 to 23.28 ms per round.
+
+At Hamaguri’s median yields of 2.34 English and 3.98 Python tokens per round, matching Strata’s rates would require whole rounds of about 10.3 and 14.8 ms respectively. Hamaguri’s verification stage alone took a median 24.2 and 20.0 ms per round. This stage includes target verification and checking the proposed tokens. Drafting added 5.6 and 5.0 ms respectively, with about 1.1 ms in both cases to commit accepted positions and inject their features.
+
+Hamaguri uses the compact IQ3_XXS target and a BF16 drafter through llama.cpp’s Vulkan backend. Strata’s published single-card runs use a UD-Q4_K_M target, a Q8_0 drafter and fused HIP kernels. Both use a draft confidence cutoff of 0.35. Strata gives decode rates for these prompts and reports time per window on a separate set of 46 short prompts. [Strata configuration and results](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
 
 ## Earlier three-dispatch FFN with expanded tiles
 
