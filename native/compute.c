@@ -96,7 +96,7 @@ int hm_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -106,15 +106,17 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
     VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           (mem.memoryTypes[i].propertyFlags & flags) != flags)) ++i;
-    for (uint32_t j = i; j < mem.memoryTypeCount; ++j) {
-        if ((req.memoryTypeBits & (1u << j)) && (mem.memoryTypes[j].propertyFlags &
-                (flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (flags | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-            i = j;
-            break;
-        }
+    uint32_t i=mem.memoryTypeCount;
+    int best=-1;
+    for (uint32_t j=0;j<mem.memoryTypeCount;j++) {
+        VkMemoryPropertyFlags properties=mem.memoryTypes[j].propertyFlags;
+        if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
+        int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
+        int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
+        // The resident buffer handles GPU arithmetic. Readback spans also
+        // carry tens of KiB of features per accepted token back to the CPU.
+        int score=transfer ? 2*cached + !local : local;
+        if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -208,7 +210,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes));
+    CHECK(create_mapped_buffer(c,bytes,0));
     VkDescriptorSetLayoutBinding binding = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
     VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -356,7 +358,7 @@ int hm_compact_staging(Compute *c,const uint32_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes);
+    VkResult rc=create_mapped_buffer(c,bytes,1);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
