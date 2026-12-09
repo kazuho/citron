@@ -105,6 +105,11 @@ module Hamaguri
       prepared = args.dup
       prepared[0], prepared[7] = 33, coefficients
       prompt_op(0, vh, prepared, 0, @batch)
+      if @batch >= 32
+        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
+        @prompt_dispatches << [prompt_kernel('qwen4_delta_prompt'),params.pack('L*').ljust(64,"\0"),groups,1]
+        return
+      end
       update = args.dup
       update[0], update[8] = 34, coefficients
       prompt_op(0, groups, update, 0, @batch)
@@ -114,6 +119,11 @@ module Hamaguri
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
+      if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
+        params = [*args[1,4],groups]
+        @prompt_dispatches << [prompt_kernel('qwen4_router_prompt'),params.pack('L*').ljust(64,"\0"),groups,count/8]
+        return
+      end
       super
     end
 

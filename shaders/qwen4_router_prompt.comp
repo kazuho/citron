@@ -1,0 +1,25 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint weights,x,result,cols,rows; } p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64];
+#define QWEN4
+#include "wave_sum64.glsl"
+
+void main() {
+    uint row=gl_WorkGroupID.x,first=8*gl_WorkGroupID.y;
+    float values[8];
+    [[unroll]] for(uint t=0;t<8;t++) values[t]=0;
+    for(uint i=lane;i<p.cols;i+=64) {
+        float weight=uintBitsToFloat(w[p.weights+row*p.cols+i]);
+        [[unroll]] for(uint t=0;t<8;t++) values[t]+=weight*uintBitsToFloat(w[p.x+(first+t)*p.cols+i]);
+    }
+    [[unroll]] for(uint t=0;t<8;t++) {
+        float v=sum64(values[t]);
+        if(lane==0) w[p.result+(first+t)*p.rows+row]=floatBitsToUint(v);
+    }
+}

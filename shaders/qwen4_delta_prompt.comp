@@ -1,0 +1,38 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position; } p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64];
+#define QWEN4
+#include "wave_sum64.glsl"
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+
+// A column of the recurrent matrix belongs to one workgroup for the batch.
+// Keep its two values per lane across positions and reproduce the scalar
+// two-term sums before the 64-lane reduction. Explicit FMAs fix the
+// contraction points of the scalar RADV kernel across loop iterations.
+void main() {
+    uint row=gl_WorkGroupID.x, head=row/128, state=p.state+row*128+lane;
+    precise vec2 s=vec2(readf(state),readf(state+64));
+    for(uint t=0;t<p.batch;t++) {
+        if(t>0 && w[p.position+t]==w[p.position+t-1]) break;
+        uint base=p.x+t*128*(2*p.kh+p.vh), q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
+        uint c=p.coefficients+4*(t*p.vh+head);
+        float qs=readf(c),ks=readf(c+1),decay=readf(c+2),beta=readf(c+3);
+        vec2 key=vec2(readf(k),readf(k+64)),query=vec2(readf(q),readf(q+64));
+        precise vec2 decayed=s*decay;
+        precise float pred=decayed.x*key.x*ks;
+        pred=fma(decayed.y*key.y,ks,pred);
+        float err=(readf(base+2*128*p.kh+row)-sum64(pred))*beta;
+        s=fma(err*key,vec2(ks),decayed);
+        precise float outval=s.x*query.x*qs;
+        outval=fma(s.y*query.y,qs,outval);
+        float total=sum64(outval);
+        if(lane==0) w[p.result+t*128*p.vh+row]=floatBitsToUint(total);
+    }
+    w[state]=floatBitsToUint(s.x);
+    w[state+64]=floatBitsToUint(s.y);
+}
