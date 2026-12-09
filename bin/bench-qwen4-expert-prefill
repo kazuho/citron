@@ -152,7 +152,7 @@ def fetch_experts(model, ids, shader, threads)
   tiles = 8*3*bytes/4096
   grids = [32,64,96,192,384,440,768,880]
   configs = grids.product([0,2],[1,2,4,8]) + [tiles].product([1],[1,2,4,8])
-  configs = [1,2,4,8,16,32,55,64,96,128,256,440].product([2,3],[1]) if threads==512
+  configs = [1,2,4,8,16,32,55,64,96,128,256,440].product([2,3,4],[1]) if threads==512
   check_bytes = threads/32*4
   cases = configs.product((0...rows.size).to_a).shuffle(random:random)
   dest = output
@@ -197,6 +197,7 @@ def fetch_experts(model, ids, shader, threads)
         if round==0 || round==10
           actual = mem[at,groups*check_bytes].unpack('L<*').sum & 0xffffffff
           reference = mode==3 ? sums.fetch(rows[row][row%8]) & 0xffffffff : expected[row]
+          reference = 0 if mode==4
           raise "wrong fetch checksum for #{groups} groups, mode #{mode}, #{streams} streams, row #{row}" unless actual==reference
         end
       end
@@ -204,6 +205,10 @@ def fetch_experts(model, ids, shader, threads)
     puts "fetch #{rows.size} router rows, #{8*3*bytes} compact bytes per eight experts, #{3*bytes} per isolated expert, #{threads} threads per workgroup, 256 MiB eviction before each dispatch"
     samples.each do |(groups,mode,streams),ms|
       ms.sort!
+      if mode==4
+        puts 'fetch %4d groups, checksum-only timing control %6.2f us, checksum verified' % [groups,ms[ms.size/2]*1000]
+        next
+      end
       payload = (mode==3 ? 1 : 8)*3*bytes
       rate = ->(q) { payload/ms.fetch((ms.size*q).floor)/1e6 }
       puts 'fetch %4d groups, %-10s %d streams, %6.1f GB/s (quartiles %.1f, %.1f), checksum verified' %

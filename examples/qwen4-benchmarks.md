@@ -148,6 +148,36 @@ On the 53,140-token RFC prose prompt, one and eight streams in the 512-wave kern
 
 `bin/bench-qwen4 ordinary --prompt examples/summary-prompt.txt --limit 96 --profile gate-replay` records each scalar gate/up dispatch twice in succession. The second dispatch reads the same compact weights, inputs and tables and overwrites the same output. The new fused kernel took 0.551 and 0.555 ms on its first pass in two runs, and 0.376 and 0.384 ms on immediate replay. With `--gate-streams 1` the first pass and replay took 0.750 and 0.535 ms, and with eight streams they took 0.768 and 0.536 ms. All runs matched the 96-token control. These timings show sensitivity to data reuse. They include the arithmetic, synchronization and cache effects, and provide no individual DRAM stall counters. At RFC depth the new fused kernel also passed all 29 rollback and next-token logit checks.
 
+#### Fusing gate/up and down for one expert at a time
+
+`--fused-expert-rows N` gives each 512-thread workgroup a tile of N of the expert's 512 hidden values. It evaluates both projections, applies SwiGLU, quantizes in groups of 32, and uses those Q8 values directly from workgroup shared memory for down. It writes one partial sum per output row and hidden tile. A final dispatch sums the tiles and weights the expert outputs in router order. The partials use idle prompt scratch. The original residual dispatch is retained if its output overlaps the partials. The default inference layout remains the separate gate/up and down kernels.
+
+In `--fused-order serial` the GPU selects the top eight once per layer. Each workgroup walks those slots in order followed by the shared expert in a single dispatch. Workgroups can advance independently. `strict` enforces device-wide ordering with nine recorded dispatches. `concurrent` makes separate workgroups available for all nine experts and derives each group's expert ID in the projection dispatch. The table uses the 264-token project brief, the first 32 decode steps, and the ordered single dispatch. Times sum the fused projections over the 40 layers and exclude router selection, the final merge and other model stages. GB/s counts the 512.10 MB of useful compact gate, up and down weights per token.
+
+| Hidden values per workgroup | Workgroups in the ordered dispatch | Fused projection ms/token | Useful weight GB/s |
+|---:|---:|---:|---:|
+| 32 | 16 | 2.764 | 185 |
+| 64 | 8 | 4.325 | 118 |
+| 128 | 4 | 8.215 | 62 |
+| 256 | 2 | 16.103 | 32 |
+| 512 | 1 | 31.819 | 16 |
+
+At 64 hidden values per group, making all nine experts available gave 72 groups and 0.982 ms for the fused kernel, plus 0.232 ms for the merge. Enforcing device-wide serial execution gave 6.954 ms in the nine timestamped projection dispatches combined. The production control took 0.553 ms for gate/up and 0.313 ms for down including the residual update. An initial fused prototype used a separate top-eight dispatch and wrote all 16 down contributions per row, reaching 0.993 ms for the 64-value tile before the merge. Holding the first down block in registers ahead of gate/up also matched the output, with no improvement over loading it on consumption in that test.
+
+Increasing the tile from 64 to 128 halves the number of independently scheduled groups per expert. All waves in a workgroup that share local data run on one workgroup processor. The RX 7900 XTX has 48 such processors. Eight groups can occupy at most eight of them, irrespective of the number of active weights across a whole token. [AMD GPUOpen on RDNA workgroup placement](https://gpuopen.com/learn/occupancy-explained/)
+
+The 512-thread fetch control distributes the same contiguous compact bytes across a variable number of groups. It samples 16 block-7 router rows, with a separate 256 MiB eviction before each measurement. The eight-slot loop reads 10,813,440 bytes with no barrier between experts. Each group visits the IDs in order and may advance independently. A second control reads all three tensors of a single selected expert (1,351,680 bytes) per timed dispatch. Every result is checked against the CPU. At eight groups, the eight-slot loop sustained about 239 GB/s. It reached 395 GB/s at 16, 686 GB/s at 32 and about 800 GB/s at 55. A design that locally owns a complete 32-value Q8 block can expose at most 16 groups from one expert along the hidden dimension alone. Spreading one expert further requires partitioning another dimension or exchanging partial results across groups.
+
+In the isolated single-expert control, eight groups and above took about 10.12 µs, equivalent to 134 GB/s including dispatch timing. A checksum-only dispatch reading zero weight bytes took the same 10.12 µs. This places the isolated measurement at the floor of this harness. The eight-slot result measures sustained useful reads and allows different workgroups to cross an expert boundary at different times.
+
+On the 53,140-token RFC prose prompt, ordinary decode produced the same 1,209-token answer at 143.78 tok/s with the production kernels, 136.00 with the concurrent 64-value fused kernel, 92.27 with the ordered single dispatch and 73.07 with strict device-wide ordering. These runs used no per-stage timestamps. The 64-value ordered path also passed all 29 reference prefix and next-token logit checks on the 53,145-token RFC code prompt.
+
+```sh
+bin/bench-qwen4 routes --fetch --fetch-threads 512 --prompt english --label serial-fetch
+bin/bench-qwen4 ordinary --fused-expert-rows 64 --fused-order serial --prompt rfc-prose --label serial-rfc
+bin/bench-qwen4 verify --fused-expert-rows 64 --fused-order serial --prompt rfc-code --label serial-logits
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)

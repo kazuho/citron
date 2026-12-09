@@ -7,7 +7,7 @@ layout(local_size_x=FETCH_THREADS) in;
 layout(binding=0,std430) buffer Vectors { uvec4 v[]; };
 layout(binding=0,std430) buffer Words { uint w[]; };
 layout(constant_id=0) const uint streams=1;
-layout(constant_id=1) const uint layout_mode=0; // 0 persistent, 1 tiled, 2 eager IDs, 3 one isolated selected expert
+layout(constant_id=1) const uint layout_mode=0; // 0 persistent, 1 tiled, 2 eager IDs, 3 isolated, 4 timing control
 layout(push_constant) uniform Params {
     uint ids, dest, gate, up, down, stride, selected_slot;
 } p;
@@ -18,7 +18,7 @@ void main() {
     uint group=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
     uint bases[3]=uint[3](p.gate,p.up,p.down);
     uvec4 sum=uvec4(0);
-    if(layout_mode!=1) {
+    if(layout_mode!=1 && layout_mode!=4) {
         // With one stream, every workgroup walks the entire list in order.
         // With N streams, split the grid across N experts at a time.
         uint step=gl_NumWorkGroups.x/streams*gl_WorkGroupSize.x;
@@ -38,7 +38,7 @@ void main() {
                 for(uint i=start;i<p.stride;i+=step) sum+=v[base+i];
             }
         }
-    } else {
+    } else if(layout_mode==1) {
         // Each workgroup consumes one 4 KiB tile. Adjacent workgroup IDs
         // stay in one expert or rotate between N experts, as requested.
         uint tiles=p.stride/256;
