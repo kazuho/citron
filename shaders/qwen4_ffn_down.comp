@@ -7,7 +7,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=4;
 layout(constant_id=1) const uint shared_format=5;
 layout(push_constant) uniform Params {
-    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride;
+    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride,first_slot,slot_count;
 } p;
 #include "tile_dot.glsl"
 // A wave reads two contiguous rows of one expert's compact weights. Each
@@ -16,13 +16,24 @@ void main() {
     uint t=gl_WorkGroupID.y, thread=gl_LocalInvocationIndex;
     uint row=gl_WorkGroupID.x*8+thread/16, block=thread%16;
     uint index=row*16+block;
-    float routed=0;
-    for(uint slot=0;slot<8;slot++) {
+    uint first=0,limit=8;
+#ifdef EXPERT_GROUP
+    first=p.first_slot;
+    limit=first+p.slot_count;
+#endif
+    float routed=first==0 ? 0 : uintBitsToFloat(w[p.dest+4*t*p.emb+row]);
+    for(uint slot=first;slot<limit;slot++) {
         uint weight=p.down+w[p.ids+8*t+slot]*p.down_stride;
         uint q=p.mid+((9*t+slot)*16+block)*10;
         float v=block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
         routed+=subgroupClusteredAdd(v,16)*uintBitsToFloat(w[p.routing+8*t+slot]);
     }
+#ifdef EXPERT_GROUP
+    if(limit<8) {
+        if(block==0) w[p.dest+4*t*p.emb+row]=floatBitsToUint(routed);
+        return;
+    }
+#endif
     uint q=p.mid+((9*t+8)*16+block)*10;
     float v=block_dot(p.shared_down,shared_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
     v=subgroupClusteredAdd(v,16);

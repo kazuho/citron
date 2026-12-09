@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Vectors { uvec4 v[]; };
+layout(binding=0,std430) buffer Words { uint w[]; };
+layout(constant_id=0) const uint streams=1;
+layout(constant_id=1) const uint layout_mode=0; // 0 persistent, 1 tiled, 2 persistent with eager router reads
+layout(push_constant) uniform Params {
+    uint ids, dest, gate, up, down, stride;
+} p;
+
+// Read the three compact tensors of eight GPU-selected experts. Bases and
+// stride count 16-byte vectors. Only the distribution of the reads changes.
+void main() {
+    uint group=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
+    uint bases[3]=uint[3](p.gate,p.up,p.down);
+    uvec4 sum=uvec4(0);
+    if(layout_mode!=1) {
+        // With one stream, every workgroup walks the entire list in order.
+        // With N streams, split the grid across N experts at a time.
+        uint step=gl_NumWorkGroups.x/streams*64;
+        uint start=group/streams*64+lane;
+        uvec4 first,second;
+        if(layout_mode==2) {
+            first=v[p.ids/4];
+            second=v[p.ids/4+1];
+        }
+        for(uint slot=group%streams;slot<8;slot+=streams) {
+            uint id=layout_mode==2 ? (slot<4 ? first[slot] : second[slot-4]) : w[p.ids+slot];
+            uint expert=id*p.stride;
+            for(uint tensor=0;tensor<3;tensor++) {
+                uint base=bases[tensor]+expert;
+                for(uint i=start;i<p.stride;i+=step) sum+=v[base+i];
+            }
+        }
+    } else {
+        // Each workgroup consumes one 4 KiB tile. Adjacent workgroup IDs
+        // stay in one expert or rotate between N experts, as requested.
+        uint tiles=p.stride/256;
+        uint tile=(group/streams)%(3*tiles);
+        uint slot=(group/(streams*3*tiles))*streams+group%streams;
+        uint base=bases[tile/tiles]+w[p.ids+slot]*p.stride+(tile%tiles)*256;
+        for(uint i=lane;i<256;i+=64) sum+=v[base+i];
+    }
+    uint check=subgroupAdd(sum.x+sum.y+sum.z+sum.w);
+    if(subgroupElect()) w[p.dest+group*gl_NumSubgroups+gl_SubgroupID]=check;
+}

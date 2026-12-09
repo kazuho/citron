@@ -119,9 +119,7 @@ module Hamaguri
           Compute.hm_input(ctx, @position * 4, 4)
           extra_inputs.each { |addr, words| Compute.hm_input(ctx, addr * 4, words * 4) }
         end
-        @dispatches.each do |kernel, groups, params|
-          record_grid(ctx, kernel, params.pack('L16'), groups, 1)
-        end
+        record_scalar_grids(ctx)
         record_aux_outputs(ctx,1) if resident
         Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.hm_finish(ctx))
@@ -134,9 +132,7 @@ module Hamaguri
         if last_prompt_lane
           Compute.check(Compute.hm_begin_prompt(ctx))
           Compute.hm_link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, input_width * 4)
-          @dispatches.each do |kernel, groups, params|
-            record_grid(ctx, kernel, params.pack('L16'), groups, 1)
-          end
+          record_scalar_grids(ctx)
           Compute.hm_output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.hm_finish(ctx))
         end
@@ -164,6 +160,16 @@ module Hamaguri
     end
 
     private
+
+    def record_scalar_grids(ctx)
+      @dispatches.each do |kernel,groups,params,independent|
+        if independent
+          Compute.hm_record_grid_unjoined(ctx,kernel,params.pack('L16'),groups,1,1)
+        else
+          record_grid(ctx,kernel,params.pack('L16'),groups,1)
+        end
+      end
+    end
 
     def record_prompt_rows(ctx, previous, width, dispatches)
       if previous

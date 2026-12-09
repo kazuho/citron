@@ -15,6 +15,7 @@ module Hamaguri
     extern 'int hm_add_kernel(void *, void *, size_t)'
     extern 'void hm_record(void *, unsigned int, void *, unsigned int)'
     extern 'void hm_record_grid(void *, unsigned int, void *, unsigned int, unsigned int, unsigned int)'
+    extern 'void hm_record_grid_unjoined(void *, unsigned int, void *, unsigned int, unsigned int, unsigned int)'
     extern 'int hm_upload(void *)'
     extern 'int hm_compact_staging(void *,void *,unsigned int)'
     extern 'void *hm_transfer_address(void *,unsigned int,unsigned int)'

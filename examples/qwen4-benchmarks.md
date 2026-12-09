@@ -58,6 +58,71 @@ bin/bench-qwen4 llama-dflash --prompt english --trial 0 --label llama-dflash-eng
 bin/bench-qwen4 dflash --prompt english --trial 0 --label hamaguri-dflash-english
 ```
 
+## Lane and stride measurements on the RX 7900 XTX
+
+`bin/bench-qwen4 memory` reads a 512 MiB device-local buffer filled with seeded random words. Each layout consumes every input word once and returns one checksum per 64 KiB of input. Timing covers submission through checksum readback. The driver shuffles the order on each round and reports the median and quartiles from 36 rounds after five warm-ups. It checks sums against the CPU and reads back the subgroup size from every workgroup. GB/s counts useful input bytes.
+
+| Access pattern | Default wave64, GB/s | Requested wave32, GB/s |
+|---|---:|---:|
+| Contiguous scalar reads | 767 | 748 |
+| Eight 64 MiB regions, consecutive lanes rotate between regions | 639 | 673 |
+| Eight regions, 16 adjacent lanes read each region | 683 | 747 |
+| Eight regions, 32 adjacent lanes read each region | 717 | 744 |
+| Four active lanes per wave, adjacent words | 212 | 212 |
+| Sixteen active lanes per wave, adjacent words | 545 | 561 |
+
+The region tests keep all lanes active. The active-lane tests mask part of each wave and give those lanes more iterations to cover the same bytes. Adjacent requests can share a memory transaction. How soon another lane or instruction consumes the remaining words also affects effective bandwidth. [AMD memory coalescing guidance](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/performance_optimization.html#memory-coalescing-theory)
+
+On wave32, a 64-byte lane stride delivered 704 GB/s when the next instructions consumed the intermediate words. Deferring those words until the next pass across 512 MiB reduced throughput to 56 GB/s. At 256-byte stride the corresponding rates were 662 and 25 GB/s. Both layouts used the same number of dispatches at each stride. Each read exactly 512 MiB of useful data. These figures include cache reuse and instruction costs. Physical DRAM transactions were not counted.
+
+On the 65,024-token English prompt, forcing wave32 on the wide quantized projections increased time to first output from 21.399 to 24.350 seconds. GPU timestamps on the first 64,512 tokens put routed projections at 4.547 versus 5.902 seconds. A separate block-7 replay compared 33,554,432 IQ3_S gate/up outputs across layouts. At the production workgroup size of 128 threads, the original subgroup size took 8.62 ms and wave32 took 11.00 ms. Both reproduced the reference digest. All wide prompt projections retain their original subgroup selection.
+
+Scalar decode has fewer token rows. The new down projection keeps each wave32 on two neighboring output channels and visits all eight selected experts in routing order. Each workgroup computes eight channels. Across 32 actual decode steps the down stage fell from 0.349 to 0.321 ms and gate/up from 0.639 to 0.602 ms. Running one 32-lane team on the old two-channel workgroup raised down time to 0.437 ms. The new path also fuses residual-stream RMS and Q8 preparation for short windows. At RFC depth the median scalar step took 6.789 ms, or 337.7 GB/s for one useful read of the 2.292 GB of active weights. All 29 rollback checks passed. In alternating cold RFC prose runs, `ed17b19` emitted 139.90 and 141.27 tok/s and the new build emitted 142.41 and 143.03 tok/s. All four produced the same 1,209-token answer and used 16.486 GiB of target arenas.
+
+```sh
+bin/bench-qwen4 memory
+bin/bench-qwen4 memory --wave32 --defer-neighbors
+bin/bench-qwen4 routes --prompt english --label expert-read-sweep
+bin/bench-qwen4 ordinary --prompt rfc-code --profile decode --label decode-stages
+```
+
+### How many experts should run together during decode?
+
+The following ordinary decode runs used the same 53,140-token RFC prose prompt, compact weights, 262,144-token context and RX 7900 XTX. Each produced the same 1,209-token answer through EOS and used 16.486 GiB of device arenas. Rates exclude the first token. Each row is one uninstrumented run.
+
+| Routed experts per group | Gate rows per workgroup | Execution | Emitted tok/s |
+|---:|---:|---|---:|
+| 1 | 4 | Finish one expert before starting the next | 116.29 |
+| 1 | 4 | Overlap the next gate with earlier quantization and down | 130.37 |
+| 4 | 4 | Overlap groups | 138.13 |
+| 8 | 4 | All experts in one group | 137.17 |
+| 8 | 32 | Default, fused gate/up and activation quantization | 143.59 |
+
+The four-row gate exposes 128 workgroups per expert. All four-row cases select the top eight once per layer. The shared expert runs with the last group. Ruby records the entire graph before generation, so every layout has the same one queue submission per token. Overlapping removes barriers between independent stages. Smaller groups issue more GPU dispatches and store partial down sums between groups. In the default, different gate workgroups can process different experts concurrently. Each down wave reads two neighboring output channels and walks all eight expert IDs in order, keeping its running sum in registers.
+
+With the four-row gate held fixed, GPU timestamps across the first 32 generated steps of the 264-token project brief gave 1.430 ms for gate/up and 1.362 ms for down with strict groups of one, versus 0.552 and 0.450 ms with eight. Counting the selected compact gate/up weights and the shared branch once gives 331.22 MB per token, and down accounts for 180.88 MB. Useful throughput was therefore 232 vs 600 GB/s for gate/up and 133 vs 402 GB/s for down. The timestamps include dispatch synchronization and instrumentation. They do not measure physical DRAM traffic or hardware prefetch activity.
+
+The one-expert pipeline also passed all 29 accepted-prefix and rollback checks against independent sequential logits at 53,145 tokens. A separate down-projection experiment kept the default single dispatch and unpacked two or four compact expert blocks into registers before consuming them in routing order. The same 32 decode steps averaged 0.325 ms with one block, 0.332 ms with two and 0.328 ms with four. All three produced the same 96 output tokens.
+
+#### Reading one expert after another in one dispatch
+
+`bin/bench-qwen4 routes --fetch --prompt english` samples 16 real top-eight router rows from the first 8,192 tokens of the frozen English prompt. Each timed dispatch reads the eight IDs on device and all 10,813,440 bytes of their block-7 IQ3_S gate, up and down tensors in the same compact layout as inference. A separate dispatch streams through a disjoint 256 MiB buffer before each timed fetch. The driver shuffles the configurations and rows together, collects nine timed rounds after two warm-ups, and checks the output against a CPU sum of the selected tensor bytes. The table gives median useful GB/s with eager reads of all eight IDs.
+
+| 64-thread workgroups | One expert at a time | Eight streams |
+|---:|---:|---:|
+| 192 | 505.3 | 624.3 |
+| 384 | 602.1 | 779.1 |
+| 440 | 809.4 | 799.8 |
+| 768 | 802.2 | 809.4 |
+
+Every lane reads adjacent 16-byte values with its neighbors. In the one-stream case each workgroup walks the eight experts in router order without any inter-expert barrier. With eight streams each workgroup owns a slice of one expert. Independent workgroups may progress at different rates in both cases. At 440 groups, one pass across all lanes exactly covers one 450,560-byte projection per expert. Loading each ID only when needed reduced the one-stream result there to 779.1 GB/s. A second layout assigned 4 KiB contiguous tiles to workgroups and ordered the workgroup IDs by expert or round-robin across eight experts. These reached 687.9 and 693.2 GB/s respectively. The fetch kernels omit router score computation, activation loads, dequantization, matrix products and residual writes.
+
+```sh
+bin/bench-qwen4 ordinary --prompt rfc-prose --label all-eight
+bin/bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --label serial --expect build/iterate/all-eight.txt
+bin/bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --overlap-experts --label pipelined --expect build/iterate/all-eight.txt
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)

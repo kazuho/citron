@@ -78,6 +78,8 @@ begin
     end
     id = ids[pos]
     first = last = nil
+    decode_times = Hash.new(0.0) if ENV['HAMAGURI_PROFILE'] == 'decode'
+    profiled_steps = 0
     loop do
       embedding.write_inputs(active,[id])
       position = [pos].pack('L<')
@@ -89,6 +91,10 @@ begin
       if pos < ids.size
         id = ids[pos]
         next
+      end
+      if decode_times && generated.between?(1,32)
+        collect_gpu_times(active, :gpu_times, decode_times)
+        profiled_steps += 1
       end
       addr = graphs.last.output*4
       if temp.zero?
@@ -111,7 +117,11 @@ begin
       generated += 1
       break if generated == limit
     end
-    report_gpu_times(collect_gpu_times(active, :gpu_times), 'last token') if ENV['HAMAGURI_PROFILE'] && !ENV['HAMAGURI_PROFILE_PROMPT']
+    if profiled_steps.positive?
+      report_gpu_times(decode_times.transform_values { |total| total/profiled_steps }, "mean of #{profiled_steps} decode steps")
+    elsif ENV['HAMAGURI_PROFILE'] && !ENV['HAMAGURI_PROFILE_PROMPT']
+      report_gpu_times(collect_gpu_times(active, :gpu_times), 'last token')
+    end
     warn 'generated %d tokens' % generated
     warn 'first token %.3f s from ready' % (first-ready) if first
     warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1

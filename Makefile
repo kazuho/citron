@@ -160,6 +160,18 @@ all: build/qwen4_norm_decode.spv
 build/qwen4_norm_decode.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O -DSTREAM_TILES=16 $< -o $@
 
+all: build/qwen4_ffn_gate_rows4.spv
+build/qwen4_ffn_gate_rows4.spv: shaders/qwen4_ffn_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DEXPERT_GROUP -DFOUR_ROWS $< -o $@
+
+all: build/qwen4_ffn_gate_expert_major.spv
+build/qwen4_ffn_gate_expert_major.spv: shaders/qwen4_ffn_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DEXPERT_MAJOR $< -o $@
+
+all: build/qwen4_ffn_gate_grouped.spv build/qwen4_ffn_down_grouped.spv
+build/qwen4_ffn_%_grouped.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DEXPERT_GROUP $< -o $@
+
 all: build/qwen4_ffn_input.spv build/qwen4_ffn_gate.spv build/qwen4_ffn_down.spv
 
 build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wave_sum64.glsl | build

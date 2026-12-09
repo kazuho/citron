@@ -28,9 +28,9 @@ module Hamaguri
       @candidates = candidates
       @keep_checkpoints = checkpoints
       super(*args, batch: batch, **kwargs)
-      @dispatches = short_operations unless @split_ffn
+      @dispatches = short_operations(scalar: true) unless @split_ffn
       @dispatches.each do |op|
-        op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op.last.first == 31
+        op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op[2].first == 31
       end
     end
 
@@ -83,7 +83,7 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down].include?(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major].include?(shader)
       super
     end
 
@@ -441,16 +441,16 @@ module Hamaguri
       output
     end
 
-    def short_operations
-      ops = streamed_ffn_operations
+    def short_operations(scalar: false)
+      ops = streamed_ffn_operations(scalar)
       return ops unless @emb == 2048
       # The scalar and short verification schedules share this kernel. Sixteen
       # groups per stream keep more waves busy when only a few tokens are live.
       ops.each_with_object([]) do |op,result|
         kernel,_,args = op
         previous = result.last
-        if kernel==2 && previous && previous.first.zero? && previous.last.first==36 &&
-           previous.last[1]==args[0] && previous.last[2]==args[7]
+        if kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
+           previous[2][1]==args[0] && previous[2][2]==args[7]
           _,streams,norm = result.pop
           shader = prompt_kernel('qwen4_norm_decode')
           @short_kernels[shader] = true
@@ -465,11 +465,15 @@ module Hamaguri
     # One row for scalar decode and up to eight rows for target verification.
     # All layers in this arena reuse the same device scratch. Wide prefill has
     # enough jobs to group tokens by expert and uses its own projection path.
-    def streamed_ffn_operations
+    def streamed_ffn_operations(scalar)
       return @dispatches if @ffns.empty?
       return @dispatches unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
       @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
       logits,ids,routing,input_q,hidden_q = @ffn_scratch
+      group_size = scalar ? Integer(ENV.fetch('HAMAGURI_EXPERT_GROUP',8)) : 8
+      raise ArgumentError, 'expert group must be 1, 2, 4 or 8' unless [1,2,4,8].include?(group_size)
+      four_rows = scalar && ENV['HAMAGURI_GATE_ROWS']=='4'
+      expert_major = scalar && ENV['HAMAGURI_GATE_ORDER']=='expert'
       ops = @dispatches.dup
       @ffns.reverse_each do |ffn|
         fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
@@ -485,16 +489,55 @@ module Hamaguri
         input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
-        ops[ffn.first...ffn.limit] = [
-          [prompt_kernel('qwen4_ffn_input'),257+@emb/64,input],
-          [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates],
-          [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
-        ].map do |kernel,groups,args|
-          @short_kernels[kernel] = true
-          [kernel,groups,args.fill(0,args.size...16)]
+        stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
+        if group_size==8 && !four_rows
+          shader = expert_major ? 'qwen4_ffn_gate_expert_major' : 'qwen4_ffn_gate'
+          stages << [prompt_kernel(shader,[gf,sgf]),16*9,gates]
+          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
+        else
+          stages.concat(grouped_expert_stages(gates,output,[gf,sgf],[df,sdf],group_size,four_rows,expert_major))
+        end
+        ops[ffn.first...ffn.limit] = stages.map do |kernel,groups,args,*ordering|
+          @short_kernels[kernel] = true if kernel >= KERNELS.size
+          [kernel,groups,args.fill(0,args.size...16),*ordering]
         end
       end
       ops
+    end
+
+    def grouped_expert_stages(gates,output,gate_formats,down_formats,size,four_rows,expert_major)
+      gate = prompt_kernel(four_rows ? 'qwen4_ffn_gate_rows4' : 'qwen4_ffn_gate_grouped',gate_formats)
+      down = prompt_kernel('qwen4_ffn_down_grouped',down_formats)
+      stages = []
+      chunks = four_rows ? 128 : 16
+      if four_rows
+        # Only scalar decode uses this schedule. The other seven verifier rows
+        # of hidden scratch are idle and can hold the unquantized gate output.
+        hidden = gates[1]
+        raw = hidden+9*16*10
+        gates = gates.dup
+        gates[1] = raw
+        stages << [0,1,[8,gates[11],gates[2],gates[12],256,8]]
+      end
+      batches = (0...8).step(size).map do |slot|
+        count = size+(slot+size==8 ? 1 : 0)
+        ops = [[gate,chunks*count,gates+[slot,count,expert_major ? chunks : 1]]]
+        ops << [2,16*count,[raw+slot*512,0,0,0,0,hidden+slot*16*10]] if four_rows
+        ops << [down,@emb/8,output+[slot,size]]
+      end
+      return stages+batches.flatten(1) unless ENV['HAMAGURI_EXPERT_OVERLAP']=='1'
+      # Each diagonal reads only earlier diagonals' results. Gate the next
+      # batch while reducing the previous one, then join at the last dispatch.
+      depth = batches.first.size
+      (batches.size+depth-1).times do |tick|
+        ready = depth.times.filter_map do |stage|
+          batch = tick-stage
+          batches[batch][stage] if batch.between?(0,batches.size-1)
+        end
+        ready[0...-1].each { |op| op << :independent }
+        stages.concat(ready)
+      end
+      stages
     end
 
     def recurrent(x)

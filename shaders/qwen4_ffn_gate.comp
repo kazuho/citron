@@ -3,12 +3,18 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef FOUR_ROWS
+layout(local_size_x=128) in;
+const uint gate_rows=4;
+#else
 layout(local_size_x=256) in;
+const uint gate_rows=32;
+#endif
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint routed_format=2;
 layout(constant_id=1) const uint shared_format=5;
 layout(push_constant) uniform Params {
-    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing;
+    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits,routing,first_slot,gate_slots,chunk_run;
 } p;
 #include "tile_dot.glsl"
 shared float activation[32];
@@ -47,15 +53,33 @@ void select_expert(uint slot,uint thread) {
     }
     barrier();
 }
-void main() {
-    uint slot=gl_WorkGroupID.x%9, chunk=gl_WorkGroupID.x/9;
-    uint thread=gl_LocalInvocationIndex, lane=thread%32;
+uint expert_id(uint slot,uint thread) {
+#ifdef FOUR_ROWS
+    return slot==8 ? 0 : w[p.ids+8*gl_WorkGroupID.y+slot];
+#else
+#ifdef EXPERT_GROUP
+    if(p.first_slot!=0) return slot==8 ? 0 : w[p.ids+8*gl_WorkGroupID.y+slot];
+#endif
     select_expert(slot,thread);
-    uint id=slot==8 ? 0 : chosen;
+    return slot==8 ? 0 : chosen;
+#endif
+}
+void main() {
+#ifdef EXPERT_MAJOR
+    uint slot=gl_WorkGroupID.x/16, chunk=gl_WorkGroupID.x%16;
+#elif defined(EXPERT_GROUP)
+    uint group=gl_WorkGroupID.x, run=p.chunk_run;
+    uint slot=p.first_slot+(group/run)%p.gate_slots;
+    uint chunk=(group/(run*p.gate_slots))*run+group%run;
+#else
+    uint slot=gl_WorkGroupID.x%9, chunk=gl_WorkGroupID.x/9;
+#endif
+    uint thread=gl_LocalInvocationIndex, lane=thread%32;
+    uint id=expert_id(slot,thread);
     uint gate=slot==8 ? p.shared_gate : p.gate+id*p.gate_stride;
     uint up=slot==8 ? p.shared_up : p.up+id*p.up_stride;
-    for(uint j=thread/32;j<32;j+=8) {
-        uint row=chunk*32+j;
+    for(uint j=thread/32;j<gate_rows;j+=gl_WorkGroupSize.x/32) {
+        uint row=chunk*gate_rows+j;
         vec2 sum=vec2(0);
         for(uint block=lane;block<64;block+=32) {
             uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
@@ -69,8 +93,14 @@ void main() {
             }
         }
         sum=subgroupClusteredAdd(sum,32);
-        if(lane==0) activation[j]=(sum.x/(1.0+exp(-sum.x)))*sum.y;
+        float hidden=(sum.x/(1.0+exp(-sum.x)))*sum.y;
+#ifdef FOUR_ROWS
+        if(lane==0) w[p.mid+512*slot+row]=floatBitsToUint(hidden);
+#else
+        if(lane==0) activation[j]=hidden;
+#endif
     }
+#ifndef FOUR_ROWS
     barrier();
     if(thread<32) {
         float v=activation[lane], scale=subgroupClusteredMax(abs(v),32)/127.0;
@@ -81,4 +111,5 @@ void main() {
         if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
         if(lane%4==0) w[dst+1+lane/4]=pack;
     }
+#endif
 }

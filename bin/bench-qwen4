@@ -5,6 +5,10 @@ require 'json'
 require 'open3'
 require 'tmpdir'
 
+if ARGV.first == 'memory'
+  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.join(__dir__,'bench-read-bandwidth'),'--sweep',*ARGV.drop(1))
+end
+
 # Run one cold completion through llama.cpp's DFlash2 server implementation.
 def llama_dflash(env, cmd, request, out, log)
   Dir.mktmpdir('hamaguri-llama') do |dir|
@@ -43,14 +47,20 @@ root = File.expand_path('..', __dir__)
 options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
-  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|verify [options]'
+  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|verify|routes [options], or bin/bench-qwen4 memory [--wave32] [--defer-neighbors]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
+  o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
+  o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
+  o.on('--gate-order ORDER', %w[interleaved expert], 'Order gate workgroup IDs by expert or interleave slots') { |v| options[:gate_order] = v }
+  o.on('--gate-rows N', %w[4 32], 'Output rows per scalar expert gate workgroup (default 32)') { |v| options[:gate_rows] = v }
+  o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
+  o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
   o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
   o.on('--draft FILE', 'Prepared DFlash2 GGUF') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
-  o.on('--profile MODE', %w[full last] + ('2'..'8').to_a, 'Ordinary prefill: full or last. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--profile MODE', %w[full last decode] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, or decode. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -62,15 +72,16 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 mode = ARGV.shift
-abort parser.to_s unless %w[ordinary llama dflash llama-dflash verify].include?(mode) && ARGV.empty?
+abort parser.to_s unless %w[ordinary llama dflash llama-dflash verify routes].include?(mode) && ARGV.empty?
+abort '--fetch requires routes' if options[:fetch] && mode != 'routes'
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
 abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
-abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || mode == 'verify')
+abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || %w[verify routes].include?(mode))
 abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
-abort '--limit applies to generation commands' if options[:limit] && mode == 'verify'
+abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
 prompt = case name
          when 'english','python'
            suffix = options[:trial].zero? ? '' : "-r#{options[:trial]}"
@@ -85,13 +96,23 @@ defaults = frozen ? [65536,0] : [262144,1]
   var = "HAMAGURI_#{key}"
   env[var] = ENV.fetch(var,value.to_s)
 end
+if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order]
+  abort 'Expert grouping applies to Hamaguri inference' unless %w[ordinary verify dflash].include?(mode)
+  abort '--overlap-experts requires --expert-group 1, 2 or 4' if options[:overlap] && !%w[1 2 4].include?(options[:expert_group])
+  env['HAMAGURI_GATE_ORDER'] = options[:gate_order]
+  env['HAMAGURI_GATE_ROWS'] = options[:gate_rows]
+  env['HAMAGURI_EXPERT_GROUP'] = options[:expert_group]
+  env['HAMAGURI_EXPERT_OVERLAP'] = options[:overlap] ? '1' : '0'
+end
 if (profile = options[:profile])
   if mode == 'ordinary' && %w[full last].include?(profile)
     env['HAMAGURI_PROFILE_PROMPT'] = profile
+  elsif mode == 'ordinary' && profile == 'decode'
+    env['HAMAGURI_PROFILE'] = 'decode'
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
-    abort 'Choose full or last for ordinary, or a window width for verify'
+    abort 'Choose full, last or decode for ordinary, or a window width for verify'
   end
 end
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
@@ -108,6 +129,7 @@ args = case mode
                 '--repeat-penalty','1','--seed',env.fetch('HAMAGURI_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
+       when 'routes' then ['bin/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
        when 'verify' then ['bin/bench-qwen4-verifier', options[:model], prompt]
        when 'llama-dflash'
          cmd = [File.join(root,'../3p/llama.cpp/build/vulkan/bin/llama-server'),'-m',options[:model],'-md',draft,
@@ -152,5 +174,5 @@ if options[:expect]
   abort "Output differs from #{options[:expect]}" unless FileUtils.compare_file(base+'.txt',options[:expect])
   puts "Output matches #{options[:expect]}"
 end
-log = mode == 'verify' ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings') || line.include?('eval time =') || line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
+File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
