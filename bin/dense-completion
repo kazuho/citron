@@ -61,14 +61,15 @@ begin
   widths = [8,16,24].select { |width| width <= ids.size }
   # Balance the number of full-batch submissions against scalar tail tokens.
   batch = widths.min_by { |width| [ids.size / width + ids.size % width, -width] } || ids.size
+  batch = 512 if ids.size >= 1024
   if ENV['HAMAGURI_PREFILL_BATCH']
-    batch = [Integer(ENV['HAMAGURI_PREFILL_BATCH']), ids.size].min.clamp(1, 32)
+    batch = [Integer(ENV['HAMAGURI_PREFILL_BATCH']), ids.size].min.clamp(1, 512)
   end
   graphs = (0...n_layers).step(4).map do |l|
     Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity, batch: batch)
   end
   graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true, greedy: true)
-  last_prompt_lane = batch - 1 if batch > 1 && ids.size % batch == 0
+  last_prompt_lane = (ids.size-1) % batch if batch > 1
   with_groups(graphs, last_prompt_lane) do |active|
     ready = clock
     warn "ready after %.3f s, %d prompt tokens, prefill batch %d" % [ready-start, ids.size, batch]
@@ -78,16 +79,24 @@ begin
     STDOUT.binmode
     File.open(path, 'rb') do |io|
       pos = 0
-      while batch > 1 && pos + batch <= ids.size
+      while batch > 1 && pos < ids.size
+        count = [batch, ids.size-pos].min
         hidden = ids.slice(pos, batch).map { |id| Hamaguri::Weights.embedding(io, embedding, id) }.join
+        hidden << "\0" * ((batch-count)*embedding.dims.first*4)
         active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
-        positions = (pos...pos+batch).to_a.pack('L<*')
+        # Duplicate positions mark inactive lanes in the final batch.
+        positions = ((pos...pos+count).to_a + [pos+count-1]*(batch-count)).pack('L<*')
         active[0...-1].each { |graph, _, arena| arena[graph.position * 4, positions.bytesize] = positions }
-        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos + batch == ids.size ? active.size : active.size-1, 1))
-        pos += batch
-        if ENV['HAMAGURI_PROGRESS'] && pos / 2048 != (pos-batch) / 2048
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos + count == ids.size ? active.size : active.size-1, 1))
+        pos += count
+        if ENV['HAMAGURI_PROGRESS'] && pos / 2048 != (pos-count) / 2048
           warn "prefill %d/%d, %.1f s" % [pos, ids.size, clock-ready]
         end
+      end
+      if ENV['HAMAGURI_PROFILE_PROMPT'] && pos > 0
+        totals = Hash.new(0.0)
+        active[0...-1].each { |graph, ctx, _| graph.prompt_times(ctx).each { |k,v| totals[k] += v } }
+        totals.sort_by { |_,ms| -ms }.each { |k,ms| warn "last batch %-24s %8.3f ms" % [k,ms] }
       end
       id = ids[pos]
       loop do

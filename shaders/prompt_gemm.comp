@@ -1,0 +1,42 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer HalfArena { float16_t hf[]; };
+layout(binding=0,std430) buffer FloatArena { float f[]; };
+layout(push_constant) uniform Params {uint acts,weights,up,outvec,cols,rows,splits;} p;
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+void main() {
+    if(gl_SubgroupID!=0) return;
+    // Neighboring waves reuse the same weight tile across two token tiles.
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint xt=(linear/gl_NumWorkGroups.y)*2, yt=(linear%gl_NumWorkGroups.y)*2;
+    uint tiles=p.cols/16, part=gl_WorkGroupID.z;
+    uint first=part*tiles/p.splits, end=(part+1)*tiles/p.splits;
+    MAT(float,gl_MatrixUseAccumulator) acc[4], up[4];
+    for(uint i=0;i<4;i++) {
+        acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        up[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    }
+    for(uint k=first;k<end;k++) {
+        MAT(float16_t,gl_MatrixUseA) x[2];
+        for(uint i=0;i<2;i++)
+            coopMatLoad(x[i],hf,2*p.acts+((yt+i)*tiles+k)*256,16,gl_CooperativeMatrixLayoutRowMajor);
+        for(uint j=0;j<2;j++) {
+            MAT(float16_t,gl_MatrixUseB) b;
+            coopMatLoad(b,hf,2*p.weights+((xt+j)*tiles+k)*256,16,gl_CooperativeMatrixLayoutColumnMajor);
+            for(uint i=0;i<2;i++) acc[i*2+j]=coopMatMulAdd(x[i],b,acc[i*2+j]);
+            if(p.up!=0) {
+                coopMatLoad(b,hf,2*p.up+((xt+j)*tiles+k)*256,16,gl_CooperativeMatrixLayoutColumnMajor);
+                for(uint i=0;i<2;i++) up[i*2+j]=coopMatMulAdd(x[i],b,up[i*2+j]);
+            }
+        }
+    }
+    for(uint i=0;i<2;i++) for(uint j=0;j<2;j++) {
+        uint base=p.outvec+(((yt+i)*(p.rows/16)+xt+j)*p.splits+part)*(p.up==0?256:512);
+        coopMatStore(acc[i*2+j],f,base,16,gl_CooperativeMatrixLayoutRowMajor);
+        if(p.up!=0) coopMatStore(up[i*2+j],f,base+256,16,gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

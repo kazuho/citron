@@ -83,3 +83,23 @@ build/tile_prompt.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -O $< -o $@
 
 build/decode.spv build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl
+
+all: build/prompt_attention.spv
+
+build/prompt_attention.spv: shaders/prompt_attention.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/prompt_projection.spv
+
+build/prompt_projection.spv: shaders/prompt_projection.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/prompt_gemm.spv
+
+build/prompt_gemm.spv: shaders/prompt_gemm.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/prompt_delta.spv
+
+build/prompt_delta.spv: shaders/prompt_delta.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

@@ -1,0 +1,66 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=1;
+layout(constant_id=1) const uint second_format=0;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,row0,nrows,staged,other,acts,batch; } p;
+uint signed_bytes(uint v,uint signs) {
+    uint sign=((signs&15)*0x00204081u)&0x01010101u;
+    return (v^(sign*255))+sign;
+}
+vec4 unpack_group(uint address,uint fmt,uint block,uint j) {
+    uint stride=fmt==5 || fmt==9 ? 9 : fmt==6 ? 5 : fmt==3 || fmt==4 || fmt==10 ? 4 : 3;
+    uint base=address+(block/32)*(32*stride)+block%32;
+    uint h=w[base], code;
+    float scale, bias=0;
+    if(fmt==1) {
+        uint halfbase=address+block*16+j*2;
+        return vec4(unpackHalf2x16(w[halfbase]),unpackHalf2x16(w[halfbase+1]));
+    }
+    if(fmt==5 || fmt==9) {
+        code=w[base+32*(1+j)];
+        scale=fmt==5 ? uintBitsToFloat(h) : unpackHalf2x16(h)[j/4];
+    } else if(fmt==6) {
+        code=(w[base+32*(1+j/2)]>>(4*(j%2)))&0x0f0f0f0fu;
+        vec2 sm=unpackHalf2x16(h);
+        scale=sm.x; bias=sm.y;
+    } else if(fmt==10) {
+        code=(w[base+32*(2+j/4)]>>(2*(j%4)))&0x03030303u;
+        vec2 sm=unpackHalf2x16(w[base+32*(j/4)]);
+        scale=sm.x; bias=sm.y;
+    } else {
+        uint pair=j/2, extra=(h>>(24+2*pair))&3;
+        uint lo=w[base+64],sgn=w[base+32]>>(4*j);
+        if(fmt==3 || fmt==4) {
+            uint codes=pair<2 ? lo : w[base+96];
+            uint index=((codes>>(8*(j%4)))&255)|(((extra>>(j%2))&1)<<8);
+            code=w[p.tables+(fmt==4 ? 512 : 1024)+index];
+        } else {
+            uint index=((lo>>(8*pair))&255)|(extra<<8);
+            code=w[p.tables+(fmt==7 ? 3328 : fmt==8 ? 1280 : 0)+2*index+j%2];
+        }
+        code=signed_bytes(code,sgn);
+        scale=unpackHalf2x16(h).x;
+        uint sc=(h>>16)&15;
+        if(fmt==4) scale*=float(1+2*sc);
+        else if(fmt==3) scale*=(0.5+float(sc))*0.5;
+        else scale*=0.25*(float((h>>(16+4*(j/4)))&15)+0.5);
+    }
+    return scale*vec4(bitfieldExtract(int(code),0,8),bitfieldExtract(int(code),8,8),
+                      bitfieldExtract(int(code),16,8),bitfieldExtract(int(code),24,8))+bias;
+}
+
+void main() {
+    // A workgroup writes a 16x32 piece of a matrix, as two 16x16 tiles.
+    uint row=gl_WorkGroupID.y*16+gl_LocalInvocationIndex/8, j=gl_LocalInvocationIndex%8;
+    uint k=gl_WorkGroupID.x, pass=gl_WorkGroupID.z;
+    uint block=(row+p.row0)*(p.cols/32)+k;
+    uint dest=(pass==0 ? p.staged : p.other)+
+        ((row/16)*(p.cols/16)+2*k+j/4)*128 + (row%16)*8 + (j%4)*2;
+    vec4 v=unpack_group(pass==0?p.a:p.b,pass==0?first_format:second_format,block,j);
+    w[dest]=packHalf2x16(v.xy); w[dest+1]=packHalf2x16(v.zw);
+}

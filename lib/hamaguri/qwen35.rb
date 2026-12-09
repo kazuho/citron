@@ -17,10 +17,14 @@ module Hamaguri
       @words = 0
       @batch = batch
       @strides = {}
+      @temporary = {}
+      @next_temporary = TEMP_BASE
       @partial_slots = {}
+      @matrix_partials = {}
       @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
       @table_offset = reserve(@tables.bytesize / 4)
       @variants = {}
+      @matrix_projections = {}
       @quantized = {}
       @normalizer = {}
       @weights = {}
@@ -48,6 +52,7 @@ module Hamaguri
         end
       end
       build_prompt_schedule if @batch > 1
+      place_temporaries unless @temporary.empty?
     end
 
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
@@ -71,6 +76,20 @@ module Hamaguri
           if @batch % 8 == 0
             code = File.binread(File.expand_path('../../build/tile_prompt.spv', __dir__))
             @variants.each_key do |formats|
+              Compute.check(Compute.hm_add_variant(ctx, code, code.bytesize, 2, formats.pack('L2')))
+            end
+          end
+          delta = File.binread(File.expand_path('../../build/prompt_delta.spv', __dir__))
+          Compute.check(Compute.hm_add_kernel(ctx, delta, delta.bytesize))
+          unless @matrix_partials.empty?
+            code = File.binread(File.expand_path('../../build/prompt_attention.spv', __dir__))
+            Compute.check(Compute.hm_add_kernel(ctx, code, code.bytesize))
+          end
+          unless @matrix_projections.empty?
+            gemm = File.binread(File.expand_path('../../build/prompt_gemm.spv', __dir__))
+            Compute.check(Compute.hm_add_kernel(ctx, gemm, gemm.bytesize))
+            code = File.binread(File.expand_path('../../build/prompt_projection.spv', __dir__))
+            @matrix_projections.each_key do |formats|
               Compute.check(Compute.hm_add_variant(ctx, code, code.bytesize, 2, formats.pack('L2')))
             end
           end
@@ -123,6 +142,39 @@ module Hamaguri
       end
     end
 
+    def prompt_times(ctx)
+      return {} unless @prompt_dispatches
+      n = @prompt_dispatches.size
+      buf = "\0" * (8*n)
+      count = Compute.hm_last_times(ctx, buf, n)
+      sums = Hash.new(0.0)
+      buf.unpack('d*').first(count).each_with_index do |ms, i|
+        kernel, params = @prompt_dispatches[i]
+        label = if kernel.zero?
+                  {14=>'cache staging',16=>'activation staging',17=>'projection reduction'}.fetch(params.unpack1('L'),'other')
+                elsif kernel == KERNELS.size + @variants.size
+                  op = @prompt_params.unpack1('L', offset: (params.unpack1('L') - @prompt_base/16)*64)
+                  "prompt op #{op}"
+                elsif kernel == KERNELS.size + @variants.size + 2
+                  'activation preparation'
+                elsif kernel == delta_kernel
+                  'recurrent update'
+                elsif !@matrix_partials.empty? && kernel == 1+2*(KERNELS.size+@variants.size)
+                  'matrix attention'
+                else
+                  if @matrix_projections.value?(kernel)
+                    'weight staging'
+                  elsif !@matrix_projections.empty? && kernel == @matrix_projections.values.min-1
+                    'matrix projections'
+                  else
+                    'dot projections / other'
+                  end
+                end
+        sums[label] += ms
+      end
+      sums
+    end
+
     def gpu_times(ctx)
       buf = "\0" * (8 * @dispatches.size)
       count = Compute.hm_last_times(ctx, buf, @dispatches.size)
@@ -151,10 +203,66 @@ module Hamaguri
       offset
     end
 
+    # Addresses above the Vulkan arena limit identify batch-local scratch until
+    # both command schedules have been built, including per-token offsets.
+    TEMP_BASE = 1 << 31
     def alloc(words)
-      offset = reserve(words * @batch)
+      if @batch >= 64
+        offset = @next_temporary
+        @temporary[offset] = words * @batch
+        @next_temporary += words * @batch
+        raise RangeError, 'temporary layout exceeds uint32' if @next_temporary >= 2**32
+      else
+        offset = reserve(words * @batch)
+      end
       @strides[offset] = words
       offset
+    end
+
+    def place_temporaries
+      spans = {}
+      @dispatches.each_with_index do |(_, _, args), index|
+        args.each do |arg|
+          next unless @temporary.key?(arg)
+          (spans[arg] ||= [index,index])[1] = index
+        end
+        if @matrix_partials.key?(args[3])
+          combined = @matrix_partials.fetch(args[3]).last
+          spans[combined] = [index,index+1] if @temporary.key?(combined)
+        end
+      end
+      locations = {}
+      [@position,@input,@output,*@checkpoints.values].uniq.each do |addr|
+        locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
+      end
+      base = @words
+      active = []
+      spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
+        next if locations.key?(addr)
+        active.reject! { |x| x[2] < first }
+        start = base
+        size = @temporary.fetch(addr)
+        active.each do |used, length, _|
+          break if start+size <= used
+          start = [start, used+length].max
+        end
+        active << [start,size,last]
+        active.sort_by!(&:first)
+        locations[addr] = start
+        @words = [@words,start+size].max
+      end
+      ends = @temporary.map { |addr,size| addr+size }
+      addrs = @temporary.keys
+      resolve = lambda do |word|
+        next word unless word >= TEMP_BASE && word < @next_temporary
+        addr = addrs.fetch(ends.bsearch_index { |e| word < e })
+        locations.fetch(addr) + word-addr
+      end
+      @position,@input,@output = [@position,@input,@output].map(&resolve)
+      @checkpoints.transform_values!(&resolve)
+      @dispatches.each { |_,_,args| args.map!(&resolve) }
+      @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
     end
 
     def state(words)
@@ -213,9 +321,25 @@ module Hamaguri
     # Address operands that refer to token-local scratch. Weights, causal state
     # and the K/V cache are shared. Recurrent updates replay in token order.
     TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
-                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 13 => [1,2,3,5], 12 => [1,2] }.freeze
+                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 18 => [1,2,3], 13 => [1,2,3,5], 15 => [1,3,5], 12 => [1,2] }.freeze
+
+    def delta_kernel
+      KERNELS.size*2 + @variants.size*(@batch % 8 == 0 ? 2 : 1)
+    end
 
     def build_prompt_schedule
+      chunk = 1024
+      splits_k = 8
+      if @batch >= 64 && @batch % 32 == 0
+        mats = @dispatches.select { |k,_,_| k >= KERNELS.size }
+        cols = mats.map { |_,_,args| args[3] }.max
+        if cols
+          @words = (@words+15) & ~15
+          stage_x = reserve(@batch*cols/2)
+          stage_w = reserve(mats.map { |_,g,args| [g*4,chunk].min*args[3]*(args[5].zero? ? 1 : 2)/2 }.max)
+          stage_y = reserve(@batch*chunk*2*splits_k)
+        end
+      end
       @words = (@words + 15) & ~15
       @prompt_base = @words
       @prompt_params = String.new(encoding: Encoding::BINARY)
@@ -226,15 +350,71 @@ module Hamaguri
         if kernel == 1
           merge_kernel, heads, merge = ops.next
           raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
+          if @matrix_partials.key?(args[3])
+            dest, splits, window, keys, values, merged = @matrix_partials.fetch(args[3])
+            q, k, v, _, pos, dim, kvheads, repeats = args
+            nh = kvheads * repeats
+            matrix_kernel = 1 + 2 * (KERNELS.size + @variants.size)
+            windows = (splits+window-1)/window
+            (0...splits).step(window) do |first_split|
+              n = [window, splits-first_split].min
+              stage = [14,k,v,keys,values,pos+@batch-1,kvheads,first_split*128]
+              @prompt_dispatches << [0, stage.pack('L*').ljust(64, "\0"), n*128*kvheads, 1]
+              (0...@batch).step(16) do |first|
+                params = [q+first*dim*nh,keys,values,dest,pos+first,nh,kvheads,window,first_split]
+                @prompt_dispatches << [matrix_kernel, params.pack('L*').ljust(64, "\0"), [n,nh], 1]
+                if windows > 1
+                  collect = [15,dest,0,merged,dim,pos,window,128,first_split*128,windows,first_split/window] + [0]*5
+                  prompt_op(0, nh*(dim/16), collect, first, 16)
+                else
+                  collect = [13,dest,merge[2],merge[3],dim,pos,splits,128] + [0]*8
+                  prompt_op(0, nh*(dim/16), collect, first, 16)
+                end
+              end
+            end
+            if windows > 1
+              collect = [13,merged,merge[2],merge[3],dim,pos,windows,128*window] + [0]*8
+              prompt_op(0, nh*(dim/16), collect, 0, @batch)
+            end
+            next
+          end
           slots = @partial_slots.fetch(args[3])
           (0...@batch).step(slots) do |first|
             count = [slots, @batch-first].min
             prompt_op(kernel, groups, args, first, count)
             prompt_op(merge_kernel, heads, merge, first, count)
           end
+        elsif kernel.zero? && args[0] == 2 && args[10] == 128 && @capacity >= 1024
+          prepared = args.dup
+          prepared[0] = 18
+          vh = groups / 128
+          prompt_op(0, vh, prepared, 0, @batch)
+          update = [args[1],args[2],args[3],args[6],args[7],args[11],vh,@batch,@position]
+          @prompt_dispatches << [delta_kernel, update.pack('L*').ljust(64, "\0"), groups/4, 1]
         elsif kernel >= KERNELS.size
           params = args.dup
           params[9] = groups * 4
+          formats = @variants.key(kernel)
+          if stage_x && params[9] % 32 == 0 && !formats.include?(1) && params[9] >= 256
+            gemm = 1 + 2*(KERNELS.size+@variants.size) + (@matrix_partials.empty? ? 0 : 1)
+            index = @matrix_projections[formats] ||= gemm + 1 + @matrix_projections.size
+            cols = params[3]
+            rows = params[9]
+            act = [16,params[1],stage_x,cols]
+            @prompt_dispatches << [0, act.pack('L*').ljust(64, "\0"), cols/128, @batch]
+            (0...rows).step(chunk) do |row|
+              n = [rows-row,chunk].min
+              dual = !params[5].zero?
+              other = dual ? stage_w+n*cols/2 : 0
+              params[10,6] = [row,n,stage_w,other,stage_x,@batch]
+              @prompt_dispatches << [index, params.pack('L16'), [cols/32,dual ? 2 : 1], n/16]
+              args_gemm = [stage_x,stage_w,other,stage_y,cols,n,splits_k]
+              @prompt_dispatches << [gemm, args_gemm.pack('L*').ljust(64, "\0"), [n/32,splits_k], @batch/32]
+              reduce = [17,stage_y,params[2],rows,n,other,splits_k,params[6],params[7],row]
+              @prompt_dispatches << [0, reduce.pack('L*').ljust(64, "\0"), (n+63)/64, @batch]
+            end
+            next
+          end
           tile = @batch % 8 == 0 ? 8 : 1
           kernel += @variants.size + KERNELS.size if tile == 8
           @prompt_dispatches << [kernel, params.pack('L16'), groups, @batch / tile]
@@ -257,6 +437,7 @@ module Hamaguri
       @prompt_dispatches << [KERNELS.size + @variants.size + kernel, schedule, groups, serial ? 1 : count]
       (first...first+count).each do |token|
         params = args.dup
+        params[15] = @position + token if serial
         fields.each do |i|
           next if args[i].zero?
           lane = @partial_slots.key?(args[i]) ? token - first : token
@@ -341,6 +522,18 @@ module Hamaguri
       partial = reserve(stride * slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots
+      if dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+        splits = (@capacity + 127) / 128
+        window = [32, splits].min
+        stride = heads * window * (dim+2)
+        dest = reserve(stride * 16)
+        @strides[dest] = stride
+        @partial_slots[dest] = 16
+        merged = alloc(heads * ((splits+window-1)/window) * (dim+2)) if window < splits
+        @words = (@words+15) & ~15
+        cache_words = window * 128 * kvheads * dim / 2
+        @matrix_partials[partial] = [dest, splits, window, reserve(cache_words), reserve(cache_words), merged]
+      end
       record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
       if tiles >= 64
         record(0, heads * (dim/16), 13, partial, qg, out, dim, @position, tiles)
