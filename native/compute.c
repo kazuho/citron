@@ -24,7 +24,7 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd;
+    VkCommandBuffer cmd, decode_cmd, prompt_cmd;
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -218,7 +218,7 @@ void hm_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
 }
 
 void hm_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups) {
-    int timed = c->timers && c->timed_dispatches < 512;
+    int timed = !c->prompt_cmd && c->timers && c->timed_dispatches < 512;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
@@ -325,10 +325,22 @@ void hm_link(Compute *dst, Compute *src, uint32_t input, uint32_t output, uint32
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
-int hm_run_chain(Compute **groups, uint32_t count) {
+// Record a second schedule against the same resident weights and recurrent state.
+int hm_begin_prompt(Compute *c) {
+    c->decode_cmd = c->cmd;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->prompt_cmd);
+    if (rc != VK_SUCCESS) return rc;
+    c->cmd = c->prompt_cmd;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    return vkBeginCommandBuffer(c->cmd, &begin);
+}
+
+int hm_run_chain(Compute **groups, uint32_t count, int prompt) {
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[count];
-    for (uint32_t i = 0; i < count; ++i) cmds[i] = groups[i]->cmd;
+    for (uint32_t i = 0; i < count; ++i) cmds[i] = prompt ? groups[i]->prompt_cmd : (groups[i]->decode_cmd ? groups[i]->decode_cmd : groups[i]->cmd);
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
     VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;

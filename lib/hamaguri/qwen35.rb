@@ -12,11 +12,13 @@ module Hamaguri
               'Q3_K' => [9,9], 'Q2_K' => [10,4] }.freeze
     attr_reader :input, :output, :position, :checkpoints
 
-    def initialize(model, layers, capacity, logits: false, greedy: false)
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1)
       @model = model
       @words = 0
+      @batch = batch
+      @strides = {}
       @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
-      @table_offset = alloc(@tables.bytesize / 4)
+      @table_offset = reserve(@tables.bytesize / 4)
       @variants = {}
       @quantized = {}
       @normalizer = {}
@@ -80,6 +82,17 @@ module Hamaguri
         end
         Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.hm_finish(ctx))
+        if @batch > 1
+          Compute.check(Compute.hm_begin_prompt(ctx))
+          if previous
+            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @batch * @emb * 4)
+          else
+            Compute.hm_input(ctx, @input * 4, @batch * @emb * 4)
+          end
+          Compute.hm_input(ctx, @position * 4, @batch * 4)
+          record_prompt(ctx)
+          Compute.check(Compute.hm_finish(ctx))
+        end
         yield ctx, arena, name
       end
     end
@@ -101,14 +114,20 @@ module Hamaguri
     def bits(x) = [x].pack('e').unpack1('L<')
     def meta(key) = @model.metadata.fetch("qwen35.#{key}")
 
-    def alloc(words)
+    def reserve(words)
       offset = @words
       @words += words
       offset
     end
 
+    def alloc(words)
+      offset = reserve(words * @batch)
+      @strides[offset] = words
+      offset
+    end
+
     def state(words)
-      offset = alloc(words)
+      offset = reserve(words)
       @zero << [offset, words]
       offset
     end
@@ -126,7 +145,7 @@ module Hamaguri
         else
           bytes = t.dims.reduce(:*) * (expand ? 2 : 4)
         end
-        [alloc((bytes + 3) / 4), t, expand]
+        [reserve((bytes + 3) / 4), t, expand]
       end
     end
 
@@ -158,6 +177,33 @@ module Hamaguri
 
     def record(kernel, groups, *args)
       @dispatches << [kernel, groups, args + Array.new(16 - args.size, 0)]
+    end
+
+    # Address operands that refer to token-local scratch. Weights, causal state
+    # and the K/V cache are shared. Recurrent updates replay in token order.
+    TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
+                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 12 => [1,2] }.freeze
+
+    def record_prompt(ctx)
+      @dispatches.each do |kernel, groups, args|
+        if kernel >= KERNELS.size
+          params = args.dup
+          params[9] = @batch
+          params[10] = groups * 4
+          Compute.hm_record(ctx, kernel, params.pack('L16'), groups * @batch)
+          next
+        end
+        fields = case kernel
+                 when 0 then TOKEN_ARGS.fetch(args.first)
+                 when 1 then [0,3,4]
+                 when 2 then [0,1,2,4,5,6]
+                 end
+        @batch.times do |token|
+          params = args.dup
+          fields.each { |i| params[i] += token * @strides.fetch(args[i]) unless args[i].zero? }
+          Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
+        end
+      end
     end
 
     def norm(x, name, dim, heads = 1)
@@ -222,7 +268,7 @@ module Hamaguri
       end
       blocks = kvheads * dim / 32
       kc, vc = [krot, v].map do |vec|
-        cache = alloc(@capacity * blocks * 9)
+        cache = reserve(@capacity * blocks * 9)
         record(0, blocks, 6, vec, cache, @position, blocks)
         cache
       end

@@ -5,7 +5,7 @@ layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,batch,rows; } p;
 const uint IQ1_Q3=9, Q2=10;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
@@ -43,12 +43,13 @@ float grid_dot(uint weight,uint format,uint tile,uint lane,uint q,float scale) {
     return d*0.25*dot(vec2(s0,s1),vec2(sc,(header>>20)&15)+0.5);
 }
 
+uint xbase;
 float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,uint q,float scale) {
     if(format==F16) {
         float sum=0;
         uint base=weight+(row*p.cols+col)/2;
         for(uint j=0;j<16;j++)
-            sum+=dot(unpackHalf2x16(w[base+j]),uintBitsToFloat(uvec2(w[p.x+col+2*j],w[p.x+col+2*j+1])));
+            sum+=dot(unpackHalf2x16(w[base+j]),uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
         return sum;
     }
     if(format==Q2) {
@@ -91,21 +92,23 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
 }
 
 void main() {
-    uint lane=gl_LocalInvocationID.x%32, row=gl_GlobalInvocationID.x/32;
+    uint batch=max(p.batch,1u), token=gl_WorkGroupID.x%batch;
+    uint lane=gl_LocalInvocationID.x%32, row=4*(gl_WorkGroupID.x/batch)+gl_LocalInvocationID.x/32;
+    xbase=p.x+token*p.cols;
     uint blocks=p.cols/32;
     vec2 sum=vec2(0);
     for(uint i=lane;i<blocks;i+=32) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
-        uint q=p.qx+(col/32)*10;
+        uint q=p.qx+(token*blocks+col/32)*10;
         float scale=uintBitsToFloat(w[q]);
         sum.x+=block_dot(p.a,first_format,row,col,packed_lane,tile,q,scale);
         if(second_format!=0) sum.y+=block_dot(p.b,second_format,row,col,packed_lane,tile,q,scale);
     }
     sum=subgroupClusteredAdd(sum,32);
     if(lane==0) {
-        if(p.inv!=0) sum*=uintBitsToFloat(w[p.inv]);
+        if(p.inv!=0) sum*=uintBitsToFloat(w[p.inv+token]);
         float v=second_format==0 ? sum.x : (sum.x/(1.0+exp(-sum.x)))*sum.y;
-        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+row]);
-        w[p.outvec+row]=floatBitsToUint(v);
+        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+token*p.rows+row]);
+        w[p.outvec+token*p.rows+row]=floatBitsToUint(v);
     }
 }

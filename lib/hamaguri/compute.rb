@@ -17,7 +17,8 @@ module Hamaguri
     extern 'void hm_output(void *, unsigned int, unsigned int)'
     extern 'int hm_finish(void *)'
     extern 'void hm_link(void *, void *, unsigned int, unsigned int, unsigned int)'
-    extern 'int hm_run_chain(void *, unsigned int)'
+    extern 'int hm_begin_prompt(void *)'
+    extern 'int hm_run_chain(void *, unsigned int, int)'
     extern 'int hm_last_times(void *, void *, unsigned int)'
     extern 'int hm_run(void *)'
 

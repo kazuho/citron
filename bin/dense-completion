@@ -57,8 +57,9 @@ begin
   abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
   n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
   embedding = model.tensors.fetch('token_embd.weight')
+  batch = [Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', 8)), ids.size-1].min.clamp(1, 16)
   graphs = (0...n_layers).step(4).map do |l|
-    Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity)
+    Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity, batch: batch)
   end
   graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true, greedy: true)
   with_groups(graphs) do |active|
@@ -70,14 +71,22 @@ begin
     STDOUT.binmode
     File.open(path, 'rb') do |io|
       pos = 0
-      id = ids.first
+      while batch > 1 && pos + batch < ids.size
+        hidden = ids.slice(pos, batch).map { |id| Hamaguri::Weights.embedding(io, embedding, id) }.join
+        active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
+        positions = (pos...pos+batch).to_a.pack('L<*')
+        active[0...-1].each { |graph, _, arena| arena[graph.position * 4, positions.bytesize] = positions }
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, active.size-1, 1))
+        pos += batch
+      end
+      id = ids[pos]
       loop do
         hidden = Hamaguri::Weights.embedding(io, embedding, id)
         active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
         position = [pos].pack('L<')
         active.each { |graph, _, arena| arena[graph.position * 4, 4] = position }
         count = pos < ids.size-1 ? active.size-1 : active.size
-        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, count))
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, count, 0))
         pos += 1
         if pos < ids.size
           id = ids[pos]
