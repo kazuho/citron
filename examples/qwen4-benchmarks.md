@@ -178,6 +178,45 @@ bin/bench-qwen4 ordinary --fused-expert-rows 64 --fused-order serial --prompt rf
 bin/bench-qwen4 verify --fused-expert-rows 64 --fused-order serial --prompt rfc-code --label serial-logits
 ```
 
+#### Spreading one serial expert across the GPU
+
+`--serial-grid N` selects the top eight once per layer, then finishes each routed expert and finally the shared expert. For each slot, N workgroups compute gate/up and write 512 FP32 activations. Another N workgroups each own a subset of the 2,048 down-output rows. Each down group reads the 2 KiB vector and quantizes it in shared memory. The variant with `--pack-hidden` inserts a dispatch to quantize the vector once. Each down group then reads the 640-byte Q8 vector. Both variants use existing FFN scratch, accumulate output rows in router order and record all nine experts ahead of time. In the default serial-grid order, each down dispatch completes before the next gate/up starts.
+
+Mean GPU times over the first 32 decode steps of the 264-token project brief, summed over all 40 layers, are below. The useful bandwidth column counts 512.10 MB of compact weights per token divided by gate/up plus down time. The 96-token outputs matched byte for byte.
+
+| Workgroups per projection | Gate/up ms | Down including local quantization ms | Useful weight GB/s |
+|---:|---:|---:|---:|
+| 32 | 3.043 | 2.199 | 98 |
+| 64 | 2.140 | 1.915 | 126 |
+| 128 | 1.735 | 1.725 | 148 |
+
+With 64 groups and separate Q8 packing, gate/up and down took 2.160 and 1.701 ms. Total time attributed to activation preparation rose from 0.260 to 0.820 ms per token. These timestamped results include the cost of issuing many small dispatches. The two-stage serial grid issues 720 projection dispatches per token, versus 80 in the production path.
+
+Router rows are contiguous FP32. A selected expert occupies one contiguous slice of each gate, up and down tensor. Gate/up reads two independent ranges, then down reads the third. The scheduled workgroups can visit tiles in any order. IQ formats also read quantization metadata and use codebook lookups. In block 7, the three routed matrices each hold 1,048,576 IQ3_S weights in 450,560 bytes. Across the 40 target layers and nine active branches, the compact weight volumes per token are 165.61 MB for gate, 165.61 MB for up and 180.88 MB for down.
+
+On the 53,140-token RFC prose prompt, 128 groups with local activation quantization reached 111.32 emitted tok/s. The same grid with a separate Q8 packing dispatch reached 109.67 tok/s. The production control reached 144.46 tok/s in the same session. All three ordinary decode runs emitted the same 1,209 tokens through EOS, used 16.486 GiB of target arenas including 13.060 GiB of compact weights, and ran without per-stage timestamps. The serial 128-group path passed all 29 accepted-prefix and full next-token logit comparisons at a depth of 53,145 tokens.
+
+With the same gate/up and down shaders, `--all-ups-first` runs nine gate/up dispatches serially, followed by nine serial down dispatches. `--stagger-experts` orders the first four dispatches as gate/up 1, gate/up 2, down 1, gate/up 3. Both retain all 18 projection barriers per layer. `--overlap-experts` uses the staggered order and reduces the projection barriers to ten, allowing each gate/up to execute concurrently with its predecessor's down. Each expert has its own 2 KiB of hidden activations at the same scratch address across schedules.
+
+| Matched 128-group order on RFC prose | Projection barriers per layer | Emitted tok/s |
+|---|---:|---:|
+| Gate/up then down for each expert | 18 | 110.41 |
+| All gate/ups serially, then all downs serially | 18 | 112.18, 110.18 |
+| Gate/up one expert ahead, every barrier retained | 18 | 110.96 |
+| Gate/up one expert ahead, allow independent dispatches to overlap | 10 | 125.86 |
+
+Removing eight barriers from the staggered order improved emitted throughput by 13.4%. Earlier overlap trials using two alternating activation buffers reached 125.24 and 127.65 tok/s. With a separate Q8 packing stage, overlap reached 124.68 tok/s. These runs used ordinary decode, and each answer matched the production control byte for byte.
+
+```sh
+bin/bench-qwen4 ordinary --prompt rfc-prose --label spread-control
+bin/bench-qwen4 ordinary --serial-grid 128 --prompt rfc-prose --label spread-local --expect build/iterate/spread-control.txt
+bin/bench-qwen4 ordinary --serial-grid 128 --pack-hidden --prompt rfc-prose --label spread-packed --expect build/iterate/spread-control.txt
+bin/bench-qwen4 ordinary --serial-grid 128 --all-ups-first --prompt rfc-prose --label spread-passes --expect build/iterate/spread-control.txt
+bin/bench-qwen4 ordinary --serial-grid 128 --stagger-experts --prompt rfc-prose --label spread-stagger --expect build/iterate/spread-control.txt
+bin/bench-qwen4 ordinary --serial-grid 128 --overlap-experts --prompt rfc-prose --label spread-overlap --expect build/iterate/spread-control.txt
+bin/bench-qwen4 verify --serial-grid 128 --prompt rfc-code --label spread-logits
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
