@@ -154,6 +154,7 @@ module Hamaguri
                 else
                   @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
                 end
+        label = "#{label}_replay" if i.positive? && @dispatches[i].equal?(@dispatches[i-1])
         sums[label] += ms
       end
       sums

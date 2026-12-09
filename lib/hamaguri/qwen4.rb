@@ -32,6 +32,14 @@ module Hamaguri
       @dispatches.each do |op|
         op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op[2].first == 31
       end
+      if ENV['HAMAGURI_PROFILE_GATE_REPLAY']=='1'
+        # The immediate replay overwrites the same gate output. Give it a
+        # separate timing label so each layer is its own cache-reuse control.
+        @dispatches = @dispatches.flat_map do |op|
+          name = @prompt_kernels.key(op.first)&.first
+          %w[qwen4_ffn_gate qwen4_ffn_gate_stream qwen4_ffn_gate_expert_major].include?(name) ? [op,op] : [op]
+        end
+      end
     end
 
     private

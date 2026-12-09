@@ -61,7 +61,7 @@ parser = OptionParser.new do |o|
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
-  o.on('--profile MODE', %w[full last decode] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, or decode. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--profile MODE', %w[full last decode gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -110,12 +110,16 @@ end
 if (profile = options[:profile])
   if mode == 'ordinary' && %w[full last].include?(profile)
     env['HAMAGURI_PROFILE_PROMPT'] = profile
-  elsif mode == 'ordinary' && profile == 'decode'
+  elsif mode == 'ordinary' && %w[decode gate-replay].include?(profile)
+    if profile == 'gate-replay'
+      abort 'gate-replay requires the fused gate or --gate-streams' if %i[gate_rows expert_group overlap].any? { |k| options[k] }
+      env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
+    end
     env['HAMAGURI_PROFILE'] = 'decode'
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
-    abort 'Choose full, last or decode for ordinary, or a window width for verify'
+    abort 'Choose full, last, decode or gate-replay for ordinary, or a window width for verify'
   end
 end
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
