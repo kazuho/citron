@@ -1,0 +1,7 @@
+#!/usr/bin/env ruby
+abort "usage: #{$0} rfc9113.txt" unless ARGV.size == 1
+puts '<|im_start|>user'
+puts 'Read the full RFC below. In four short numbered points, summarize how HTTP/2 multiplexes requests, which frames and windows are subject to flow control, what GOAWAY tells a client about retrying requests, and which priority scheme this revision deprecates. Cite the relevant section numbers.'
+puts
+print File.binread(ARGV.first)
+print "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
