@@ -1,6 +1,6 @@
 # Hamaguri
 
-Hamaguri is a Ruby-driven Vulkan decoder under development for the Qwen models in the [implementation plan](qwen-vulkan-implementation-plan.md). The dense path computes Qwen3.8-27B logits for fixed token IDs. The Qwen4 path runs block zero’s feed-forward network, including the router, eight selected experts and the shared expert.
+Hamaguri is a Ruby-driven Vulkan decoder under development for the Qwen models in the [implementation plan](qwen-vulkan-implementation-plan.md). The dense path generates text with Qwen3.8-27B and can also compute logits for fixed token IDs. The Qwen4 path runs block zero’s feed-forward network, including the router, eight selected experts and the shared expert.
 
 ## Build and check a projection
 
@@ -33,9 +33,22 @@ build/reference-logits "$dense" build/reference/llamacpp-Qwen3.8-27B-UD-IQ3_XXS-
 
 On this little-endian host, the runner reads signed 32-bit token IDs and writes a row of little-endian float32 logits in vocabulary order after each input token.
 
+## Generate a document summary
+
+Both commands use greedy decoding, Q8_0 K/V and the same preformatted 264-token prompt containing the opening of the project brief. Each engine feeds its own generated tokens back into the model until an end token or the 96-token limit. Hamaguri uses llama.cpp for vocabulary operations and executes its own forward pass on Vulkan.
+
+```sh
+bin/dense-completion "$dense" examples/summary-prompt.txt 96
+"$llama_build/bin/llama-completion" -m "$dense" -f examples/summary-prompt.txt \
+  -no-cnv --no-display-prompt --simple-io --color off -c 512 -ngl 99 \
+  -ctk q8_0 -ctv q8_0 --temp 0 --repeat-penalty 1 -n 96 --no-warmup --perf
+```
+
+On one RX 7900 XTX run, both engines finished a one-sentence summary and identified the hardware and the differences in quantization, context and decoding. Hamaguri took 65.40 s from process launch through exit, including 20.30 s to initialize and 33.29 s from ready to first token. Its output rate after the first token was 6.96 tokens/s. The llama.cpp process finished in 6.46 s, with 0.84 s reported for prompt evaluation and 48.89 tokens/s for decode. Hamaguri currently processes prompt tokens individually and keeps the four-layer command buffers resident during generation.
+
 ## Dense decode on fixed tokens
 
-The first cycle contains three Gated DeltaNet layers and one causal attention layer. The graph retains the convolution history, delta state and Q8_0 K/V cache between tokens. The full-model runner streams four layers at a time through VRAM and applies the final normalization and vocabulary projection. It keeps IQ4_XS and Q8_0 projections packed and expands the other dense matrix formats to FP16 at load time. The host gathers input embedding rows from the GGUF.
+The first cycle contains three Gated DeltaNet layers and one causal attention layer. The graph retains the convolution history, delta state and Q8_0 K/V cache between tokens. The full-model runner streams four layers at a time through VRAM and applies the final normalization and vocabulary projection. It keeps IQ4_XS, Q8_0, IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S projections packed and expands the remaining dense matrix formats to FP16 at load time. The host gathers input embedding rows from the GGUF.
 
 ```sh
 tokens=build/reference/llamacpp-Qwen3.8-27B-UD-IQ3_XXS-tokens.bin

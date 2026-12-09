@@ -11,6 +11,9 @@ module Hamaguri
     extern 'void hm_dispatch(void *, void *, unsigned int)'
     extern 'int hm_add_kernel(void *, void *, size_t)'
     extern 'void hm_record(void *, unsigned int, void *, unsigned int)'
+    extern 'int hm_upload(void *)'
+    extern 'void hm_input(void *, unsigned int, unsigned int)'
+    extern 'void hm_output(void *, unsigned int, unsigned int)'
     extern 'int hm_finish(void *)'
     extern 'int hm_run(void *)'
 

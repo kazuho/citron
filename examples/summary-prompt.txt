@@ -1,0 +1,13 @@
+<|im_start|>user
+Summarize the following project brief in one sentence. Include the target hardware and the main caveat in the speed comparison.
+
+# Fast Qwen4 decoding on the RX 7900 XTX
+
+The goal is to reach roughly the single-request generation speed of Strata-rdna3 on one RX 7900 XTX, using Vulkan from Ruby with a minimal C binding. The intended workload is Qwen4-35B-A3B GSQ-RCO-IQ3_XXS generating prose and code with about 52k tokens in use in a 256k context, q8_0 K/V, temperature 1.0, top-p 0.95, and top-k 20.
+
+The local Vulkan setup has produced about 76.5 tokens/s at that context depth. For scale, Strata-rdna3 reported 227.5 tokens/s for English prose and 269.8 for Python at about 64k input tokens. Its run used UD-Q4_K_M, a 64k allocation, DFlash2 and greedy decoding. A comparison at the intended sampling settings would give a better measure of the gap.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

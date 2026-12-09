@@ -1,0 +1,107 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/qwen35'
+
+module Vocab
+  extend Fiddle::Importer
+  dlload File.expand_path('../build/libvocab.so', __dir__)
+  extern 'void *hm_vocab_open(const char *)'
+  extern 'int hm_tokenize(void *, const char *, int, void *, int)'
+  extern 'int hm_piece(void *, int, void *, int)'
+  extern 'int hm_eog(void *, int)'
+  extern 'void hm_vocab_close(void *)'
+
+  def self.tokens(model, text)
+    n = -hm_tokenize(model, text, text.bytesize, nil, 0)
+    raise 'empty prompt' unless n.positive?
+    buf = "\0" * (4*n)
+    raise 'tokenization failed' unless hm_tokenize(model, text, text.bytesize, buf, n) == n
+    buf.unpack('l<*')
+  end
+
+  def self.piece(model, id)
+    data = "\0" * 256
+    n = hm_piece(model, id, data, data.bytesize)
+    if n.negative?
+      data = "\0" * -n
+      n = hm_piece(model, id, data, data.bytesize)
+    end
+    raise 'invalid token piece' if n.negative?
+    data.byteslice(0, n)
+  end
+end
+
+# Keep the Vulkan contexts alive together and release each on block exit.
+def with_groups(groups, active = [], &work)
+  return yield(active) if active.size == groups.size
+  group = groups.fetch(active.size)
+  group.run(resident: true) do |ctx, arena, device|
+    warn device if active.empty?
+    with_groups(groups, active + [[group, ctx, arena]], &work)
+  end
+end
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+abort "usage: #{$0} MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
+path, prompt, limit = ARGV
+limit = Integer(limit)
+abort 'expected a positive generation limit' unless limit.positive?
+start = clock
+model = Hamaguri::GGUF.new(path)
+abort 'expected qwen35' unless model.metadata['general.architecture'] == 'qwen35'
+vocab = Vocab.hm_vocab_open(path)
+abort 'could not load tokenizer' if vocab.null?
+begin
+  ids = Vocab.tokens(vocab, File.binread(prompt))
+  capacity = ids.size + limit
+  abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
+  n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
+  embedding = model.tensors.fetch('token_embd.weight')
+  logit_bytes = embedding.dims[1] * 4
+  graphs = (0...n_layers).step(4).map do |l|
+    Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity)
+  end
+  graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true)
+  with_groups(graphs) do |active|
+    ready = clock
+    warn "ready after %.3f s, %d prompt tokens" % [ready-start, ids.size]
+    generated = 0
+    first = nil
+    STDOUT.binmode
+    File.open(path, 'rb') do |io|
+      pos = 0
+      id = ids.first
+      loop do
+        hidden = Hamaguri::Weights.embedding(io, embedding, id)
+        active.each_with_index do |(graph, ctx, arena), index|
+          head = index == active.size-1
+          break if head && pos < ids.size-1
+          arena[graph.position * 4, 4] = [pos].pack('L<')
+          arena[graph.input * 4, hidden.bytesize] = hidden
+          Hamaguri::Compute.check(Hamaguri::Compute.hm_run(ctx))
+          hidden = arena[graph.output * 4, head ? logit_bytes : hidden.bytesize]
+        end
+        pos += 1
+        if pos < ids.size
+          id = ids[pos]
+          next
+        end
+        logits = hidden.unpack('e*')
+        id = logits.index(logits.max)
+        break if Vocab.hm_eog(vocab,id) != 0
+        STDOUT.write(Vocab.piece(vocab,id))
+        STDOUT.flush
+        first ||= clock
+        generated += 1
+        break if generated == limit
+      end
+    end
+    done = clock
+    warn "generated %d tokens, elapsed %.3f s from ready, %.3f s including load" % [generated, done-ready, done-start]
+    if first
+      warn "first token %.3f s from ready, %.3f s including load" % [first-ready, first-start]
+      warn "decode %.3f tokens/s after first token (includes EOS check)" % ((generated-1)/(done-first)) if generated > 1
+    end
+  end
+ensure
+  Vocab.hm_vocab_close(vocab)
+end

@@ -43,3 +43,13 @@ build/iq-tables.bin: build/iq-tables
 
 build/libbench-matvec.so: tools/bench-matvec.cpp | build
 	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lggml-vulkan -lggml-base
+
+all: build/grid_matvec.spv
+
+build/grid_matvec.spv: shaders/matvec.comp | build
+	glslc -O -DIQ_GRID $< -o $@
+
+all: build/libvocab.so
+
+build/libvocab.so: native/vocab.cpp | build
+	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama

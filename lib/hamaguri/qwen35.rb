@@ -4,13 +4,15 @@ require_relative 'weights'
 module Hamaguri
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Qwen35
-    KERNELS = %w[decode q8_matvec iq4_xs_matvec f16_matvec].freeze
-    PACKED = { 'Q8_0' => 1, 'IQ4_XS' => 2 }.freeze
+    KERNELS = %w[decode q8_matvec iq4_xs_matvec f16_matvec grid_matvec].freeze
+    PACKED = { 'Q8_0' => 1, 'IQ4_XS' => 2, 'IQ2_XXS' => 4, 'IQ3_XXS' => 4, 'IQ3_S' => 4, 'IQ2_S' => 4 }.freeze
     attr_reader :input, :output, :position, :checkpoints
 
     def initialize(model, layers, capacity, logits: false)
       @model = model
       @words = 0
+      @tables = File.binread(File.expand_path('../../build/iq-tables.bin', __dir__))
+      @table_offset = alloc(@tables.bytesize / 4)
       @weights = {}
       @dispatches = []
       @zero = []
@@ -21,13 +23,15 @@ module Hamaguri
       @position = alloc(1)
       @input = alloc(@emb)
       @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
+      @output_size = @emb
       if logits
+        @output_size = model.tensors.fetch('output.weight').dims.last
         @layer = nil
         @output = matrix('output', norm(@output, 'output_norm', @emb))
       end
     end
 
-    def run
+    def run(resident: false)
       paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
       Compute.open(@words * 4, paths.shift) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
@@ -39,10 +43,17 @@ module Hamaguri
         File.open(@model.path, 'rb') do |io|
           @weights.each_value { |offset, t, expand| Weights.load(io, t, arena + offset * 4, expand) }
         end
+        arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
+        if resident
+          Compute.check(Compute.hm_upload(ctx))
+          Compute.hm_input(ctx, @input * 4, @emb * 4)
+          Compute.hm_input(ctx, @position * 4, 4)
+        end
         @dispatches.each do |kernel, groups, params|
           Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
         end
+        Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident
         Compute.check(Compute.hm_finish(ctx))
         yield ctx, arena, name
       end
@@ -81,7 +92,8 @@ module Hamaguri
       y = alloc(rows)
       row_words = (PACKED.key?(t.type) ? Weights.row_size(t) : cols * 2) / 4
       (0...rows).step(65535) do |start|
-        record(PACKED.fetch(t.type, 3), [65535, rows - start].min, offset + start * row_words, x, y + start, cols)
+        record(PACKED.fetch(t.type, 3), [65535, rows - start].min, offset + start * row_words, x, y + start, cols,
+               @table_offset, GGUF::TYPES.index(t.type), Weights.row_size(t) * 256 / cols)
       end
       y
     end
