@@ -2,6 +2,23 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
+## Compact prefill compared with llama.cpp
+
+On one RX 7900 XTX, both runners processed the same 53,145-token RFC 9113 and H2O C prompt using the same IQ3_XXS shards, Q8 K/V, a 262,144-token allocation, temperature 1 and seed 42. Hamaguri measures from model readiness to the first emitted token. The llama.cpp Vulkan build at `7258196bf` reports prompt evaluation. All rows exclude model loading.
+
+| Engine and prompt batch | Time (s) | Input tokens/s |
+|---|---:|---:|
+| Hamaguri before changing the projection, 256 | 37.410 | 1,421 |
+| Hamaguri with the tiled projection, 256, two runs | 34.170 / 34.513 | 1,555 / 1,540 |
+| llama.cpp, default logical batch 2,048 | 28.364 | 1,874 |
+| llama.cpp, logical and physical batch both 256 | 37.089 | 1,433 |
+
+The new large single-matrix projection assigns two output channels to each group of 32 lanes. Sixteen prompt positions reuse each pair of compact weight blocks, and both channels reuse the activation. In the last instrumented batch the new shader took 24.34 ms and the remaining dense and shared-expert projections took 19.78 ms, for a total of 44.12 ms versus 59.05 ms before. The routed projections took 40.70 ms and sparse attention took 25.14 ms. Target arenas still measured 17.609 GiB including 13.060 GiB of resident weights. Both timed runs emitted the baseline’s 302-token answer byte for byte. [Projection shader](../shaders/qwen4_projection_prompt.comp)
+
+A separate four-routed-row prototype wrote the quantized SwiGLU result straight from the gate/up workgroup to the down projection’s input. It reproduced the C output. In instrumented runs the routed projections plus activation preparation totaled 45.01 ms with fusion and 45.28 ms with separate preparation. First-token time was 34.345 versus 34.486 s. That difference falls within the observed spread in ordinary runs, so the production path keeps separate preparation. [Strata’s grouped intermediate](https://github.com/zacharyblasczyk/Strata/blob/80f10c765f5be2245b2740b103349a2310dcad93/engine/src/prefill/prefill.cpp#L7126-L7142)
+
+The full prose prompt produced its previous 1,209-token answer, and the DFlash2 runner produced its previous 368-token C answer. On Strata’s frozen English trial zero, the ordinary runner read 65,024 tokens in 41.987 s (1,549 input tokens/s) and reproduced all 256 output tokens. Strata-rdna3 publishes 6,916 input tokens/s at approximately 64k on one 7900 XTX, about 4.47 times this Hamaguri trial. It used UD-Q4_K_M and reports an aggregate. [Strata results and method](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork) · [Prefill implementation comparison](../qwen-vulkan-implementation-plan.md#strata-prefill-on-the-7900-xtx-and-rtx-5090)
+
 ## Compact target on the RX 7900 XTX
 
 The ordinary Qwen4 runner keeps all 256 experts per layer and the backbone at the checkpoint's storage density. The target weights occupy **14,022,996,480 bytes (13.060 GiB)**, down from 16.434 GiB. For the common quantization formats, a load-time permutation puts the words read by a wave next to each other and keeps scales and codes at their original bit widths. Each 1,024-weight tile has exactly the same byte count as its source blocks. The GPU unpacks a lane's 32 weights into registers and reuses them across prompt positions. BF16 tensors use FP16 at the same byte width. [Compact tile layout](../native/compact.c) · [GPU projection](../shaders/compact_dot.glsl)

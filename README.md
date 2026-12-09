@@ -77,7 +77,7 @@ bin/qwen4-completion "$qwen4" examples/summary-prompt.txt 256
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
-On the RX 7900 XTX, Qwen4 keeps 13.060 GiB of target weights in VRAM. With a 262,144-token Q8 K/V allocation and prefill batch 256, its device arenas total 17.609 GiB. Ordinary generation read the 53,145-token RFC and H2O prompt in 37.57 seconds and emitted the C answer at 137.98 tokens/s. The runner prints the weight, arena and host transfer sizes at startup. The existing DFlash2 runner uses the same compact target. [Prompts, bandwidth, output checks and reproduction](examples/qwen4-benchmarks.md)
+On the RX 7900 XTX, Qwen4 keeps 13.060 GiB of target weights in VRAM. With a 262,144-token Q8 K/V allocation and prefill batch 256, its device arenas total 17.609 GiB. Ordinary generation read the 53,145-token RFC and H2O prompt in 34.17–34.51 seconds in two runs with the tiled prefill projection. Both emitted the same 302-token C answer. The runner prints the weight, arena and host transfer sizes at startup. The existing DFlash2 runner uses the same compact target. [Prompts, bandwidth, output checks and reproduction](examples/qwen4-benchmarks.md)
 
 ```sh
 bin/check-qwen4-selection
