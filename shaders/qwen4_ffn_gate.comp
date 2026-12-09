@@ -3,7 +3,9 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#ifdef FOUR_ROWS
+#ifdef STREAM_GATE
+layout(local_size_x=32) in;
+#elif defined(FOUR_ROWS)
 layout(local_size_x=128) in;
 const uint gate_rows=4;
 #else
@@ -64,6 +66,42 @@ uint expert_id(uint slot,uint thread) {
     return slot==8 ? 0 : chosen;
 #endif
 }
+float project_row(uint gate,uint up,uint row,uint lane,bool shared_expert) {
+    vec2 sum=vec2(0);
+    for(uint block=lane;block<64;block+=32) {
+        uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
+        float scale=uintBitsToFloat(w[q]);
+        if(shared_expert) {
+            sum.x+=block_dot(gate,shared_format,row,32*block,index%32,index/32,q,scale);
+            sum.y+=block_dot(up,shared_format,row,32*block,index%32,index/32,q,scale);
+        } else {
+            sum.x+=block_dot(gate,routed_format,row,32*block,index%32,index/32,q,scale);
+            sum.y+=block_dot(up,routed_format,row,32*block,index%32,index/32,q,scale);
+        }
+    }
+    sum=subgroupClusteredAdd(sum,32);
+    return (sum.x/(1.0+exp(-sum.x)))*sum.y;
+}
+
+#ifdef STREAM_GATE
+// One wave owns eight routed output rows and one shared row. A single
+// dispatch varies the order of the same 4,096 routed row dot products.
+void main() {
+    uint group=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex, shift=p.chunk_run;
+    uint streams=1u<<shift, mask=streams-1;
+    uvec4 lo=uvec4(w[p.ids],w[p.ids+1],w[p.ids+2],w[p.ids+3]);
+    uvec4 hi=uvec4(w[p.ids+4],w[p.ids+5],w[p.ids+6],w[p.ids+7]);
+    for(uint job=0;job<8;job++) {
+        uint slot=(group&mask)+(job&~mask);
+        uint row=(group>>shift)+((job&mask)<<(9-shift));
+        uint id=slot<4 ? lo[slot&3] : hi[slot&3];
+        float hidden=project_row(p.gate+id*p.gate_stride,p.up+id*p.up_stride,row,lane,false);
+        if(lane==0) w[p.mid+512*slot+row]=floatBitsToUint(hidden);
+    }
+    float shared_hidden=project_row(p.shared_gate,p.shared_up,group,lane,true);
+    if(lane==0) w[p.mid+512*8+group]=floatBitsToUint(shared_hidden);
+}
+#else
 void main() {
 #ifdef EXPERT_MAJOR
     uint slot=gl_WorkGroupID.x/16, chunk=gl_WorkGroupID.x%16;
@@ -80,20 +118,7 @@ void main() {
     uint up=slot==8 ? p.shared_up : p.up+id*p.up_stride;
     for(uint j=thread/32;j<gate_rows;j+=gl_WorkGroupSize.x/32) {
         uint row=chunk*gate_rows+j;
-        vec2 sum=vec2(0);
-        for(uint block=lane;block<64;block+=32) {
-            uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
-            float scale=uintBitsToFloat(w[q]);
-            if(slot==8) {
-                sum.x+=block_dot(gate,shared_format,row,32*block,index%32,index/32,q,scale);
-                sum.y+=block_dot(up,shared_format,row,32*block,index%32,index/32,q,scale);
-            } else {
-                sum.x+=block_dot(gate,routed_format,row,32*block,index%32,index/32,q,scale);
-                sum.y+=block_dot(up,routed_format,row,32*block,index%32,index/32,q,scale);
-            }
-        }
-        sum=subgroupClusteredAdd(sum,32);
-        float hidden=(sum.x/(1.0+exp(-sum.x)))*sum.y;
+        float hidden=project_row(gate,up,row,lane,slot==8);
 #ifdef FOUR_ROWS
         if(lane==0) w[p.mid+512*slot+row]=floatBitsToUint(hidden);
 #else
@@ -113,3 +138,4 @@ void main() {
     }
 #endif
 }
+#endif

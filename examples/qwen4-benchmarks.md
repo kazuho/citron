@@ -125,6 +125,22 @@ bin/bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --lab
 bin/bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --overlap-experts --label pipelined --expect build/iterate/all-eight.txt
 ```
 
+#### Gate/up with real dot products
+
+`--gate-streams 1|2|4|8` isolates expert order in scalar gate/up. A single dispatch uses 512 wave32 workgroups. Each wave computes eight routed output rows and one shared row, including both compact dot products and SwiGLU. With one stream, a wave computes the same row for all eight experts in routing order. With eight streams, it computes eight rows for one expert. The four configurations use identical grids, per-lane contiguous weight access within each compact plane, router setup, output scratch, activation quantization and down projection. Independent workgroups need no inter-expert barrier.
+
+GPU timestamps from the first 32 generated steps of the 264-token project brief gave the following gate/up times, summed over 40 layers. Useful bandwidth counts one read of the 331.22 MB of active gate and up weights per token. It includes the shared expert. It does not count physical memory transactions.
+
+| Gate/up layout | ms per generated token | Useful weight GB/s |
+|---|---:|---:|
+| 512 waves, one stream, two runs | 0.747, 0.747 | 443 |
+| 512 waves, two streams | 0.755 | 439 |
+| 512 waves, four streams | 0.757 | 438 |
+| 512 waves, eight streams, two runs | 0.769, 0.765 | 431–433 |
+| Fused gate/up and Q8 activation preparation, 256 threads per workgroup | 0.606 | 547 |
+
+The fused layout assigns 32 hidden rows to one workgroup so it can quantize all 32 activations locally. Each expert supplies 16 such workgroups. Combining the eight independent routed experts and the shared expert supplies 144 workgroups, with contiguous lane reads within each expert. The 512-wave experiment writes intermediate activations to existing scratch and prepares Q8 in a separate dispatch. Its listed gate/up time excludes that dispatch and top-eight selection.
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)

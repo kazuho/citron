@@ -52,6 +52,7 @@ parser = OptionParser.new do |o|
   o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
   o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
   o.on('--gate-order ORDER', %w[interleaved expert], 'Order gate workgroup IDs by expert or interleave slots') { |v| options[:gate_order] = v }
+  o.on('--gate-streams N', %w[1 2 4 8], 'Run scalar gate/up with a 512-wave grid split across N routed experts') { |v| options[:gate_streams] = v }
   o.on('--gate-rows N', %w[4 32], 'Output rows per scalar expert gate workgroup (default 32)') { |v| options[:gate_rows] = v }
   o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
   o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
@@ -96,9 +97,11 @@ defaults = frozen ? [65536,0] : [262144,1]
   var = "HAMAGURI_#{key}"
   env[var] = ENV.fetch(var,value.to_s)
 end
-if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order]
+if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order] || options[:gate_streams]
   abort 'Expert grouping applies to Hamaguri inference' unless %w[ordinary verify dflash].include?(mode)
   abort '--overlap-experts requires --expert-group 1, 2 or 4' if options[:overlap] && !%w[1 2 4].include?(options[:expert_group])
+  abort '--gate-streams selects its own gate layout and expert grouping' if options[:gate_streams] && %i[expert_group gate_order gate_rows overlap].any? { |k| options[k] }
+  env['HAMAGURI_GATE_STREAMS'] = options[:gate_streams]
   env['HAMAGURI_GATE_ORDER'] = options[:gate_order]
   env['HAMAGURI_GATE_ROWS'] = options[:gate_rows]
   env['HAMAGURI_EXPERT_GROUP'] = options[:expert_group]

@@ -83,7 +83,7 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major].include?(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream].include?(shader)
       super
     end
 
@@ -474,6 +474,8 @@ module Hamaguri
       raise ArgumentError, 'expert group must be 1, 2, 4 or 8' unless [1,2,4,8].include?(group_size)
       four_rows = scalar && ENV['HAMAGURI_GATE_ROWS']=='4'
       expert_major = scalar && ENV['HAMAGURI_GATE_ORDER']=='expert'
+      gate_streams = Integer(ENV['HAMAGURI_GATE_STREAMS']) if scalar && ENV['HAMAGURI_GATE_STREAMS']
+      raise ArgumentError, 'gate streams must be 1, 2, 4 or 8' if gate_streams && ![1,2,4,8].include?(gate_streams)
       ops = @dispatches.dup
       @ffns.reverse_each do |ffn|
         fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
@@ -490,7 +492,14 @@ module Hamaguri
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
         stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
-        if group_size==8 && !four_rows
+        if gate_streams
+          raw = hidden_q+9*16*10
+          gates[1] = raw
+          stages << [0,1,[8,logits,ids,routing,256,8]]
+          stages << [prompt_kernel('qwen4_ffn_gate_stream',[gf,sgf]),512,gates+[0,0,gate_streams.bit_length-1]]
+          stages << [2,16*9,[raw,0,0,0,0,hidden_q]]
+          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
+        elsif group_size==8 && !four_rows
           shader = expert_major ? 'qwen4_ffn_gate_expert_major' : 'qwen4_ffn_gate'
           stages << [prompt_kernel(shader,[gf,sgf]),16*9,gates]
           stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
