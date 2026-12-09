@@ -245,6 +245,7 @@ module Hamaguri
         next unless gate[1].dims==[@emb,512,256] && up[1].dims==gate[1].dims && down[1].dims==[512,@emb,256]
         next unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
         next unless gate[1].type==up[1].type && sg[1].type==su[1].type
+        next unless [sg,sd].all? { |weight| tile_formats.key?(weight[1].type) }
         gf,gw = tile_formats.fetch(gate[1].type)
         df,dw = tile_formats.fetch(down[1].type)
         sgf = tile_formats.fetch(sg[1].type).first
