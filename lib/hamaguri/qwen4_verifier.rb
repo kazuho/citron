@@ -156,7 +156,7 @@ module Hamaguri
       end
       (SAVE..PREFIX_BASE+7).each do |mode|
         Compute.check(Compute.hm_begin_extra(ctx,mode-2))
-        @copies.each do |live,saved,words|
+        regions = @copies.flat_map do |live,saved,words|
           src,dst = if mode == SAVE
                       [live,saved]
                     elsif mode == RESTORE
@@ -164,8 +164,9 @@ module Hamaguri
                     else
                       [@prefix_states.fetch(live)+(mode-PREFIX_BASE-1)*words,live]
                     end
-          Compute.hm_local_copy(ctx,src*4,dst*4,words*4)
+          [src*4,dst*4,words*4]
         end
+        Compute.hm_local_copies(ctx,regions.pack('Q*'),@copies.size)
         # Only the explicit logits audit submits SAVE on the output head.
         Compute.hm_output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
         Compute.check(Compute.hm_finish(ctx))

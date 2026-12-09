@@ -476,11 +476,12 @@ int hm_begin_extra(Compute *c, unsigned slot) {
     return rc;
 }
 
-void hm_local_copy(Compute *c, unsigned src, unsigned dst, unsigned bytes) {
+// The verifier copies disjoint live/saved state ranges under one dependency.
+void hm_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) {
+    if (!count) return;
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkBufferCopy copy = {src, dst, bytes};
-    vkCmdCopyBuffer(c->cmd, c->local_buffer, c->local_buffer, 1, &copy);
+    vkCmdCopyBuffer(c->cmd, c->local_buffer, c->local_buffer, count, copies);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
