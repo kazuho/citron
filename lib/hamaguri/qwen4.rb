@@ -136,7 +136,7 @@ module Hamaguri
       prompt_op(0, vh, prepared, 0, @batch)
       if @batch >= 32
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
-        @prompt_dispatches << [prompt_kernel('qwen4_delta_prompt'),params.pack('L*').ljust(64,"\0"),groups,1]
+        @prompt_dispatches << [prompt_kernel('qwen4_delta_prompt'),params.pack('L*').ljust(64,"\0"),groups/2,1]
         return
       end
       update = args.dup

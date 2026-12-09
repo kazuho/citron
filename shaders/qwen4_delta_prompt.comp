@@ -1,38 +1,40 @@
 #version 460
-#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position; } p;
 uint lane=gl_LocalInvocationIndex;
-shared float scratch[64];
+shared vec2 scratch[64];
+#define SUM64_TYPE vec2
 #define QWEN4
 #include "wave_sum64.glsl"
 float readf(uint i) { return uintBitsToFloat(w[i]); }
-
-// A column of the recurrent matrix belongs to one workgroup for the batch.
-// Keep its two values per lane across positions and reproduce the scalar
-// two-term sums before the 64-lane reduction. Explicit FMAs fix the
-// contraction points of the scalar RADV kernel across loop iterations.
+vec2 load_pair(uint addr,uint stride) { return uintBitsToFloat(uvec2(w[addr],w[addr+stride])); }
+// Each lane carries two elements from each of two adjacent state columns.
+// Both columns reuse the key, query and coefficients across the whole batch.
+// Keep the scalar contraction points and the same 64-lane reduction order.
 void main() {
-    uint row=gl_WorkGroupID.x, head=row/128, state=p.state+row*128+lane;
-    precise vec2 s=vec2(readf(state),readf(state+64));
+    uint row=gl_WorkGroupID.x*2,head=row/128,state=p.state+row*128+lane;
+    precise vec2 s0=load_pair(state,128),s1=load_pair(state+64,128);
     for(uint t=0;t<p.batch;t++) {
         if(t>0 && w[p.position+t]==w[p.position+t-1]) break;
-        uint base=p.x+t*128*(2*p.kh+p.vh), q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
+        uint base=p.x+t*128*(2*p.kh+p.vh),q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
         uint c=p.coefficients+4*(t*p.vh+head);
         float qs=readf(c),ks=readf(c+1),decay=readf(c+2),beta=readf(c+3);
-        vec2 key=vec2(readf(k),readf(k+64)),query=vec2(readf(q),readf(q+64));
-        precise vec2 decayed=s*decay;
-        precise float pred=decayed.x*key.x*ks;
-        pred=fma(decayed.y*key.y,ks,pred);
-        float err=(readf(base+2*128*p.kh+row)-sum64(pred))*beta;
-        s=fma(err*key,vec2(ks),decayed);
-        precise float outval=s.x*query.x*qs;
-        outval=fma(s.y*query.y,qs,outval);
-        float total=sum64(outval);
-        if(lane==0) w[p.result+t*128*p.vh+row]=floatBitsToUint(total);
+        precise vec2 d0=s0*decay,d1=s1*decay;
+        precise vec2 pred=d0*readf(k)*ks;
+        pred=fma(d1*readf(k+64),vec2(ks),pred);
+        vec2 err=(load_pair(base+2*128*p.kh+row,1)-sum64(pred))*beta;
+        s0=fma(err*readf(k),vec2(ks),d0);
+        s1=fma(err*readf(k+64),vec2(ks),d1);
+        precise vec2 outval=s0*readf(q)*qs;
+        outval=fma(s1*readf(q+64),vec2(qs),outval);
+        vec2 total=sum64(outval);
+        if(lane==0) {
+            uint at=p.result+t*128*p.vh+row;
+            w[at]=floatBitsToUint(total.x); w[at+1]=floatBitsToUint(total.y);
+        }
     }
-    w[state]=floatBitsToUint(s.x);
-    w[state+64]=floatBitsToUint(s.y);
+    w[state]=floatBitsToUint(s0.x); w[state+128]=floatBitsToUint(s0.y);
+    w[state+64]=floatBitsToUint(s1.x); w[state+192]=floatBitsToUint(s1.y);
 }
