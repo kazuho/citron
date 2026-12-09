@@ -77,5 +77,8 @@ Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
   end
   puts "ordinary scalar step %.3f ms, active packed weights %.3f GB, effective weight read %.1f GB/s" %
     [median(steps),v.active_weight_bytes/1e9,v.active_weight_bytes/median(steps)/1e6]
+  compact = v.active_weight_bytes(gguf:true)
+  puts "active GGUF weights %.3f GB/token, GPU packing adds %.3f GB/token" %
+    [compact/1e9,(v.active_weight_bytes-compact)/1e9]
   puts "#{cases.size} accepted-prefix cases matched sequential candidate rows and full next-token logits"
 end

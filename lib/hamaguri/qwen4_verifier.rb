@@ -18,12 +18,16 @@ module Hamaguri
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
 
-    # One ideal read per used tensor element, using the resident tile format.
-    # Routed matrices contribute only the selected slices of the expert axis.
-    def active_weight_bytes
+    # One ideal read per active tensor element. The GGUF row size includes
+    # scale and quantization metadata. Only selected expert slices contribute.
+    def active_weight_bytes(gguf: false)
       @weights.values.sum do |_,t,expand|
-        elements = t.dims.reduce(:*)
-        elements = elements / t.dims.last * meta('expert_used_count') if t.name.end_with?('_exps.weight')
+        rows = t.dims.drop(1).reduce(1,:*)
+        if t.name.end_with?('_exps.weight')
+          rows = rows / t.dims.last * meta('expert_used_count')
+        end
+        next Weights.row_size(t)*rows if gguf
+        elements = t.dims.first*rows
         tile = tile_formats[t.type]
         tile ? elements / 32 * tile.last * 4 : elements * (expand ? 2 : 4)
       end
@@ -181,7 +185,7 @@ module Hamaguri
       @position = 0
     end
 
-    def active_weight_bytes = @active.sum { |g,_,_| g.active_weight_bytes }
+    def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
     def prefill(ids)
       raise 'pending verification' if @pending
