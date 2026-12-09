@@ -4,13 +4,21 @@
 // The same workgroup produces the tile's weighted value and softmax factors.
 layout(local_size_x=256) in;
 layout(binding=0, std430) buffer Arena { uint w[]; };
+#ifdef PROMPT
+struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles; uint pad[7]; };
+layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
+layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
+uint token;
+#define p parameters[schedule.start + token]
+#else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles; } p;
+#endif
 shared float scores[16];
 float cached(uint base,uint at) {
     uint block=base+(at/32)*9;
     return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
 }
-void main() {
+void execute_token() {
     uint tile=gl_WorkGroupID.x%p.tiles, head=gl_WorkGroupID.x/p.tiles;
     uint first=tile*16, last=w[p.pos];
     if(first>last) return;
@@ -35,3 +43,5 @@ void main() {
     if(lane<p.dim) w[out_at+lane]=floatBitsToUint(acc);
     if(lane==0) { w[out_at+p.dim]=floatBitsToUint(mx); w[out_at+p.dim+1]=floatBitsToUint(sum); }
 }
+
+#include "token_dispatch.glsl"

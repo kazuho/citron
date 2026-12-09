@@ -1,7 +1,15 @@
 #version 450
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
+#ifdef PROMPT
+struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
+layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
+layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
+uint token;
+#define p parameters[schedule.start + token]
+#else
 layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
+#endif
 shared float scratch[64];
 uint lane = gl_LocalInvocationID.x;
 uint row = gl_WorkGroupID.x;
@@ -163,7 +171,7 @@ void argmax() {
     }
     if(lane==0) { put(p.b+row,candidates[0]); w[p.c+row]=expert_ids[0]; }
 }
-void main() {
+void execute_token() {
     switch(p.op) {
     case 0: norm(); break;
     case 1: convolution(); break;
@@ -185,3 +193,5 @@ void main() {
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
     }
 }
+
+#include "token_dispatch.glsl"

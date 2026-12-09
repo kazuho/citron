@@ -46,9 +46,10 @@ module Hamaguri
           @output_size = 1
         end
       end
+      build_prompt_schedule if @batch > 1
     end
 
-    def run(resident: false, previous: nil, readback: true)
+    def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
       paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
       Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
@@ -60,6 +61,19 @@ module Hamaguri
         shader = File.binread(File.expand_path('../../build/tile_matvec.spv', __dir__))
         @variants.each_key do |formats|
           Compute.check(Compute.hm_add_variant(ctx, shader, shader.bytesize, 2, formats.pack('L2')))
+        end
+        if @prompt_params
+          KERNELS.each do |k|
+            code = File.binread(File.expand_path("../../build/#{k}_prompt.spv", __dir__))
+            Compute.check(Compute.hm_add_kernel(ctx, code, code.bytesize))
+          end
+          if @batch % 8 == 0
+            code = File.binread(File.expand_path('../../build/tile_prompt.spv', __dir__))
+            @variants.each_key do |formats|
+              Compute.check(Compute.hm_add_variant(ctx, code, code.bytesize, 2, formats.pack('L2')))
+            end
+          end
+          arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params
         end
         File.open(@model.path, 'rb') do |io|
           @weights.each_value do |offset, t, expand|
@@ -90,7 +104,18 @@ module Hamaguri
             Compute.hm_input(ctx, @input * 4, @batch * @emb * 4)
           end
           Compute.hm_input(ctx, @position * 4, @batch * 4)
-          record_prompt(ctx)
+          @prompt_dispatches.each do |kernel, params, groups, batch|
+            Compute.hm_record_batch(ctx, kernel, params, groups, batch)
+          end
+          Compute.check(Compute.hm_finish(ctx))
+        end
+        if last_prompt_lane
+          Compute.check(Compute.hm_begin_prompt(ctx))
+          Compute.hm_link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, @emb * 4)
+          @dispatches.each do |kernel, groups, params|
+            Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
+          end
+          Compute.hm_output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.hm_finish(ctx))
         end
         yield ctx, arena, name
@@ -184,13 +209,18 @@ module Hamaguri
     TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
                    5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 12 => [1,2] }.freeze
 
-    def record_prompt(ctx)
+    def build_prompt_schedule
+      @words = (@words + 15) & ~15
+      @prompt_base = @words
+      @prompt_params = String.new(encoding: Encoding::BINARY)
+      @prompt_dispatches = []
       @dispatches.each do |kernel, groups, args|
         if kernel >= KERNELS.size
           params = args.dup
-          params[9] = @batch
-          params[10] = groups * 4
-          Compute.hm_record(ctx, kernel, params.pack('L16'), groups * @batch)
+          params[9] = groups * 4
+          tile = @batch % 8 == 0 ? 8 : 1
+          kernel += @variants.size + KERNELS.size if tile == 8
+          @prompt_dispatches << [kernel, params.pack('L16'), groups, @batch / tile]
           next
         end
         fields = case kernel
@@ -198,12 +228,17 @@ module Hamaguri
                  when 1 then [0,3,4]
                  when 2 then [0,1,2,4,5,6]
                  end
+        start = (@prompt_base + @prompt_params.bytesize / 4) / 16
+        serial = kernel.zero? && [1,2].include?(args.first)
+        schedule = [start, serial ? @batch : 0].pack('L2').ljust(64, "\0")
+        @prompt_dispatches << [KERNELS.size + @variants.size + kernel, schedule, groups, serial ? 1 : @batch]
         @batch.times do |token|
           params = args.dup
           fields.each { |i| params[i] += token * @strides.fetch(args[i]) unless args[i].zero? }
-          Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
+          @prompt_params << params.pack('L16')
         end
       end
+      reserve(@prompt_params.bytesize / 4)
     end
 
     def norm(x, name, dim, heads = 1)

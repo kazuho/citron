@@ -31,13 +31,14 @@ module Vocab
 end
 
 # Keep the Vulkan contexts alive together and release each on block exit.
-def with_groups(groups, active = [], &work)
+def with_groups(groups, last_prompt_lane, active = [], &work)
   return yield(active) if active.size == groups.size
   group = groups.fetch(active.size)
   previous = [active.last[1], active.last[0].output] unless active.empty?
-  group.run(resident: true, previous: previous, readback: active.size == groups.size-1) do |ctx, arena, device|
+  final = active.size == groups.size - 1
+  group.run(last_prompt_lane: final ? last_prompt_lane : nil, resident: true, previous: previous, readback: final) do |ctx, arena, device|
     warn device if active.empty?
-    with_groups(groups, active + [[group, ctx, arena]], &work)
+    with_groups(groups, last_prompt_lane, active + [[group, ctx, arena]], &work)
   end
 end
 
@@ -57,40 +58,53 @@ begin
   abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
   n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
   embedding = model.tensors.fetch('token_embd.weight')
-  batch = [Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', 8)), ids.size-1].min.clamp(1, 16)
+  # The attention partials grow with both context and batch. Bound their
+  # replicated scratch to 32 MiB per attention layer when selecting a batch.
+  tiles = (capacity + 15) / 16
+  partial_bytes = 4 * tiles * model.metadata.fetch('qwen35.attention.head_count') *
+                  (model.metadata.fetch('qwen35.attention.key_length') + 2)
+  max_batch = [24, ids.size, [32 * 1024**2 / partial_bytes, 1].max].min
+  widths = [8,16,24].select { |width| width <= max_batch }
+  batch = widths.min_by { |width| [ids.size % width, -width] } || max_batch
+  if ENV['HAMAGURI_PREFILL_BATCH']
+    batch = [Integer(ENV['HAMAGURI_PREFILL_BATCH']), ids.size].min.clamp(1, 32)
+  end
   graphs = (0...n_layers).step(4).map do |l|
     Hamaguri::Qwen35.new(model, l...[l+4,n_layers].min, capacity, batch: batch)
   end
   graphs << Hamaguri::Qwen35.new(model, [], capacity, logits: true, greedy: true)
-  with_groups(graphs) do |active|
+  last_prompt_lane = batch - 1 if batch > 1 && ids.size % batch == 0
+  with_groups(graphs, last_prompt_lane) do |active|
     ready = clock
-    warn "ready after %.3f s, %d prompt tokens" % [ready-start, ids.size]
+    warn "ready after %.3f s, %d prompt tokens, prefill batch %d" % [ready-start, ids.size, batch]
     chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
     generated = 0
     first = last_emitted = nil
     STDOUT.binmode
     File.open(path, 'rb') do |io|
       pos = 0
-      while batch > 1 && pos + batch < ids.size
+      while batch > 1 && pos + batch <= ids.size
         hidden = ids.slice(pos, batch).map { |id| Hamaguri::Weights.embedding(io, embedding, id) }.join
         active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
         positions = (pos...pos+batch).to_a.pack('L<*')
         active[0...-1].each { |graph, _, arena| arena[graph.position * 4, positions.bytesize] = positions }
-        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, active.size-1, 1))
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos + batch == ids.size ? active.size : active.size-1, 1))
         pos += batch
       end
       id = ids[pos]
       loop do
-        hidden = Hamaguri::Weights.embedding(io, embedding, id)
-        active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
-        position = [pos].pack('L<')
-        active.each { |graph, _, arena| arena[graph.position * 4, 4] = position }
-        count = pos < ids.size-1 ? active.size-1 : active.size
-        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, count, 0))
-        pos += 1
-        if pos < ids.size
-          id = ids[pos]
-          next
+        if id
+          hidden = Hamaguri::Weights.embedding(io, embedding, id)
+          active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
+          position = [pos].pack('L<')
+          active.each { |graph, _, arena| arena[graph.position * 4, 4] = position }
+          count = pos < ids.size-1 ? active.size-1 : active.size
+          Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, count, 0))
+          pos += 1
+          if pos < ids.size
+            id = ids[pos]
+            next
+          end
         end
         id = active.last.last[graphs.last.output * 4, 4].unpack1('L<')
         break if Vocab.hm_eog(vocab,id) != 0

@@ -71,3 +71,15 @@ all: build/prepare.spv
 
 build/prepare.spv: shaders/prepare.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/decode_prompt.spv build/attention_tile_prompt.spv build/prepare_prompt.spv
+
+build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
+
+all: build/tile_prompt.spv
+
+build/tile_prompt.spv: shaders/tile_matvec.comp | build
+	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -O $< -o $@
+
+build/decode.spv build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl

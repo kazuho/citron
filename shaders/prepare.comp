@@ -6,8 +6,16 @@
 // consuming projection, after its dot product.
 layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+#ifdef PROMPT
+struct TokenParams { uint x,addend,residual,weight,weighted,qx,sums; uint pad[9]; };
+layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
+layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
+uint token;
+#define p parameters[schedule.start + token]
+#else
 layout(push_constant) uniform Params { uint x,addend,residual,weight,weighted,qx,sums; } p;
-void main() {
+#endif
+void execute_token() {
     uint block=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,i=32*block+lane;
     float val=uintBitsToFloat(w[p.x+i]);
     if(p.addend!=0) {
@@ -27,3 +35,5 @@ void main() {
     uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
     if(lane%4==0) w[dst+1+lane/4]=packed;
 }
+
+#include "token_dispatch.glsl"

@@ -1,11 +1,12 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,batch,rows; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
 const uint IQ1_Q3=9, Q2=10;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
@@ -91,24 +92,35 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
     return scale*uintBitsToFloat(header)*float(s0+s1);
 }
 
+#ifndef TOKEN_TILE
+#define TOKEN_TILE 1
+#endif
 void main() {
-    uint batch=max(p.batch,1u), token=gl_WorkGroupID.x%batch;
-    uint lane=gl_LocalInvocationID.x%32, row=4*(gl_WorkGroupID.x/batch)+gl_LocalInvocationID.x/32;
-    xbase=p.x+token*p.cols;
+    // Adjacent workgroups reuse one weight tile across prompt tokens.
+    uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint token=(group%gl_NumWorkGroups.y)*TOKEN_TILE;
+    uint lane=gl_LocalInvocationID.x%32, row=4*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/32;
+
     uint blocks=p.cols/32;
-    vec2 sum=vec2(0);
+    vec2 sum[TOKEN_TILE];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
     for(uint i=lane;i<blocks;i+=32) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
-        uint q=p.qx+(token*blocks+col/32)*10;
-        float scale=uintBitsToFloat(w[q]);
-        sum.x+=block_dot(p.a,first_format,row,col,packed_lane,tile,q,scale);
-        if(second_format!=0) sum.y+=block_dot(p.b,second_format,row,col,packed_lane,tile,q,scale);
+        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+            xbase=p.x+(token+t)*p.cols;
+            uint q=p.qx+((token+t)*blocks+col/32)*10;
+            float scale=uintBitsToFloat(w[q]);
+            sum[t].x+=block_dot(p.a,first_format,row,col,packed_lane,tile,q,scale);
+            if(second_format!=0) sum[t].y+=block_dot(p.b,second_format,row,col,packed_lane,tile,q,scale);
+        }
     }
-    sum=subgroupClusteredAdd(sum,32);
-    if(lane==0) {
-        if(p.inv!=0) sum*=uintBitsToFloat(w[p.inv+token]);
-        float v=second_format==0 ? sum.x : (sum.x/(1.0+exp(-sum.x)))*sum.y;
-        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+token*p.rows+row]);
-        w[p.outvec+token*p.rows+row]=floatBitsToUint(v);
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+        vec2 value=subgroupClusteredAdd(sum[t],32);
+        if(lane==0) {
+            if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
+            float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
+            w[p.outvec+(token+t)*p.rows+row]=floatBitsToUint(v);
+        }
     }
 }

@@ -48,10 +48,11 @@ On the RX 7900 XTX, both engines generated a one-sentence summary identifying th
 
 | Engine | Decode (tokens/s) | Prompt or first-token time | Process launch through exit |
 |---|---:|---:|---:|
-| Hamaguri, fused Vulkan | 41.33 | 6.07 s ready to first token | 17.03 s |
+| Hamaguri, fused Vulkan with batched prefill | 41.58 | 0.79 s ready to first token | 11.43 s |
+| Hamaguri, fused Vulkan with sequential prefill | 41.33 | 6.07 s ready to first token | 17.03 s |
 | llama.cpp Vulkan | 48.89 | 0.84 s prompt evaluation | 6.46 s |
 
-Hamaguri emitted 81 tokens. Its decode rate counts the 80 intervals between first and last emission. Initialization took 8.72 s. The earlier resident implementation took 65.40 s overall and decoded at 6.96 tokens/s. The fused implementation submits the full model once per token, uses packed integer dot products and performs greedy token selection on the GPU. Prompt evaluation still steps through tokens individually.
+Hamaguri emitted 81 tokens. Its decode rate counts the 80 intervals between first and last emission. The batched run took 8.41 s to initialize and returned the same summary byte for byte as sequential prefill. It processed 24 prompt positions per batch. Each projection kernel reuses weights across eight tokens, while each recurrent workgroup advances its state in causal order. Decode submits the full model once per token and returns the greedy token ID from the GPU. Set `HAMAGURI_PREFILL_BATCH=1` to reproduce sequential prefill or choose a width up to 32 for comparison. The automatic choice limits attention scratch at longer contexts and minimizes the final scalar tail.
 
 ## Dense decode on fixed tokens
 
@@ -89,4 +90,4 @@ Each replay starts with the captured FFN input. The routed-path checks reuse the
 | Routed experts in two groups of four | 0.127 ms | 1.49–2.67% |
 | Router, eight routed experts and shared expert | 0.209 ms | 0.83–1.62% |
 
-Full Qwen4 token generation, batched prefill and the 52k-token throughput benchmark remain open.
+Full Qwen4 token generation, Qwen4 batched prefill and the 52k-token throughput benchmark remain open.
