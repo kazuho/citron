@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint input_base; } p;
+shared uint tile[32][33];
+
+// Transposing the 32x32 tile a second time restores its original row order.
+void main() {
+    uint base=p.input_base+gl_WorkGroupID.x*1024;
+    uint col=gl_LocalInvocationIndex%32,first=gl_LocalInvocationIndex/32;
+    for(uint row=first;row<32;row+=8) tile[row][col]=w[base+row*32+col];
+    barrier();
+    for(uint row=first;row<32;row+=8) w[base+row*32+col]=tile[col][row];
+}

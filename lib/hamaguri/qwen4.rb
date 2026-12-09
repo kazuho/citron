@@ -53,6 +53,18 @@ module Hamaguri
 
     def tile_formats = QWEN4_TILES
 
+    HALF_PLANES = 15
+    def projection_format(tensor)
+      cols,rows = tensor.dims
+      return super unless @batch >= 64 && tensor.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0
+      (@half_planes ||= {})[tensor.name] = true
+      HALF_PLANES
+    end
+
+    def weight_layout(tensor)
+      @half_planes&.key?(tensor.name) ? :half_planes : super
+    end
+
     def weight_row_bytes(t, expand)
       raise "unsupported compact weight format #{t.type} in #{t.name}" if expand && t.type != 'BF16'
       Weights.row_size(t)
@@ -228,6 +240,15 @@ module Hamaguri
       end
       unless groups.is_a?(Array)
         first, second = @variants.key(kernel)
+        if @batch >= 64 && first == HALF_PLANES && second.zero?
+          transpose = prompt_kernel('qwen4_transpose_input')
+          address = [args[0]].pack('L').ljust(64,"\0")
+          grid = @batch*args[3]/1024
+          @prompt_dispatches << [transpose,address,grid,1]
+          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          @prompt_dispatches << [transpose,address,grid,1]
+          return
+        end
         if @batch >= 64 && (@batch % 64).zero? && first == QWEN4_TILES.fetch('IQ4_XS').first && second.zero? &&
            args[3] == 2048 && args[9] >= 8192 && args[9] % 64 == 0
           @prompt_dispatches << [prompt_kernel('qwen4_iq4_matrix_prompt'),args.pack('L16'),args[9]/64,@batch/64]

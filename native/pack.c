@@ -8,6 +8,19 @@
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 
+// Store 32 blocks of 32 weights as sixteen planes of packed FP16 pairs.
+void hm_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count) {
+    float block[1024];
+    ggml_fp16_t half[1024];
+    for (size_t i = 0; i < count; i += 1024) {
+        ggml_bf16_to_fp32_row(src + i, block, 1024);
+        ggml_fp32_to_fp16_row(block, half, 1024);
+        for (int lane = 0; lane < 32; lane++)
+            for (int pair = 0; pair < 16; pair++)
+                memcpy(dest + i + (pair * 32 + lane) * 2, half + lane * 32 + pair * 2, 2 * sizeof(*half));
+    }
+}
+
 static uint32_t load32(const void *ptr) {
     uint32_t v;
     memcpy(&v, ptr, sizeof(v));

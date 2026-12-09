@@ -222,3 +222,11 @@ build/qwen4_panel2_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=2 -DPANEL_ROWS=4 
 build/qwen4_panel4_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=4 -DPANEL_ROWS=2 -DPANEL_TOKENS=64
 $(QWEN4_PANELS): shaders/qwen4_panel_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O $(PANEL_FLAGS) $< -o $@
+
+all: build/qwen4_half_planes_prompt.spv build/qwen4_transpose_input.spv
+
+build/qwen4_half_planes_prompt.spv: shaders/qwen4_half_planes_prompt.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/qwen4_transpose_input.spv: shaders/qwen4_transpose_input.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

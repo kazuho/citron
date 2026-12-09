@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#define CHANNELS 4
+#define TOKENS 8
+
+// Each lane consumes the same pair of columns from a different block.
+void main() {
+    uint first=gl_WorkGroupID.y*TOKENS,row=gl_WorkGroupID.x*4*CHANNELS+gl_LocalInvocationIndex/32;
+    uint lane=gl_LocalInvocationIndex%32,blocks=p.cols/32;
+    float sums[CHANNELS][TOKENS];
+    [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sums[r][t]=0.0;
+    for(uint base=0;base<blocks;base+=32) {
+        float part[CHANNELS][TOKENS];
+        [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) part[r][t]=0.0;
+        for(uint j=0;j<16;j++) {
+            vec2 weight[CHANNELS];
+            [[unroll]] for(uint r=0;r<CHANNELS;r++) {
+                uint at=p.a+((row+4*r)*blocks+base)*16+j*32+lane;
+                weight[r]=unpackHalf2x16(w[at]);
+            }
+            [[unroll]] for(uint t=0;t<TOKENS;t++) {
+                uint at=p.x+((first+t)*blocks+base)*32+2*j*32+lane;
+                vec2 x=uintBitsToFloat(uvec2(w[at],w[at+32]));
+                [[unroll]] for(uint r=0;r<CHANNELS;r++) part[r][t]+=dot(weight[r],x);
+            }
+        }
+        [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sums[r][t]+=part[r][t];
+    }
+    [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) {
+        float v=subgroupClusteredAdd(sums[r][t],32);
+        if(lane==0) {
+            uint outpos=(first+t)*p.rows+row+r*4;
+            if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+first+t]);
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+outpos]);
+            w[p.outvec+outpos]=floatBitsToUint(v);
+        }
+    }
+}

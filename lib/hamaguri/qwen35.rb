@@ -100,7 +100,7 @@ module Hamaguri
         upload_extra_parameters(arena)
         File.open(@model.path, 'rb') do |io|
           @weights.each_value do |offset, t, expand|
-            Weights.load(io, t, arena + offset * 4, expand, tile_words: tile_formats[t.type]&.last)
+            Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
           end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
@@ -200,6 +200,8 @@ module Hamaguri
     def matrix_prompt_enabled? = true
     def attention_workspace(stride, slots) = reserve(stride*slots)
     def tile_formats = TILES
+    def weight_layout(tensor) = tile_formats[tensor.type]&.last
+    def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def input_width = @emb
     def extra_inputs = []
     def extra_transfer_ranges = []
@@ -274,11 +276,11 @@ module Hamaguri
         dest
       end
       other = 0
-      formats = [tile_formats.fetch(t.type, [1]).first, 0]
+      formats = [projection_format(t), 0]
       if second
         other, u = second
         raise 'incompatible gate and up projections' unless t.dims == u.dims
-        formats[1] = tile_formats.fetch(u.type, [1]).first
+        formats[1] = projection_format(u)
       end
       kernel, groups = projection_layout(cols, rows, *formats)
       y = alloc(rows)
