@@ -1,0 +1,70 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint op, gate, up, down, tables, x, ids, routing, hidden, outvec, dim, ff, first, count;
+} p;
+shared vec2 partial[64];
+
+uint byte_at(uint b) { return (w[b/4] >> (8*(b%4))) & 255; }
+uint u16(uint b) { return (w[b/4] >> (8*(b%4))) & 65535; }
+uint u32(uint b) { return u16(b) | (u16(b+2)<<16); }
+vec4 unsigned_bytes(uint packed) {
+    return vec4((uvec4(packed) >> uvec4(0,8,16,24)) & 255u);
+}
+vec4 signs4(uint mask) {
+    return 1.0 - 2.0 * vec4((uvec4(mask) >> uvec4(0,1,2,3)) & 1u);
+}
+vec4 input4(uint base) {
+    return uintBitsToFloat(uvec4(w[base],w[base+1],w[base+2],w[base+3]));
+}
+// An IQ2_XXS grid entry describes eight adjacent weights with one sign mask.
+float dot8_iq2xxs(uint start, uint index, vec4 x0, vec4 x1) {
+    uint b=start*4+(index/256)*66;
+    uint t=index%256, group=t/32, octet=t/8%4;
+    uint codes=b+2+group*8, aux=u32(codes+4);
+    uint grid=p.tables+byte_at(codes+octet)*2;
+    uint signs=(aux>>(7*octet))&127;
+    signs |= uint(bitCount(signs)&1)<<7;
+    float scale=unpackHalf2x16(u16(b)).x*(0.5+float(aux>>28))*0.25;
+    return scale*(dot(x0,unsigned_bytes(w[grid])*signs4(signs))+
+                  dot(x1,unsigned_bytes(w[grid+1])*signs4(signs>>4)));
+}
+float dot4_iq3s(uint index, vec4 x) {
+    uint b=p.down*4+(index/256)*110, t=index%256, g=t/32;
+    uint code=byte_at(b+2+t/4) | (((byte_at(b+66+g)>>(t/4%8))&1)<<8);
+    uint signs=byte_at(b+74+t/8)>>(t%8);
+    uint ds=(byte_at(b+106+g/2)>>(4*(g%2)))&15;
+    float scale=unpackHalf2x16(u16(b)).x*float(1+2*ds);
+    return scale*dot(x,unsigned_bytes(w[p.tables+512+code])*signs4(signs));
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    vec2 sum=vec2(0);
+    if(p.op==0) {
+        uint slot=p.first+row/p.ff;
+        uint base=(w[p.ids+slot]*p.ff +row%p.ff)*p.dim;
+        for(uint col=lane*8;col<p.dim;col+=64*8) {
+            vec4 x0=input4(p.x+col), x1=input4(p.x+col+4);
+            sum+=vec2(dot8_iq2xxs(p.gate,base+col,x0,x1),dot8_iq2xxs(p.up,base+col,x0,x1));
+        }
+    } else {
+        for(uint slot=p.first;slot<p.first+p.count;slot++) {
+            uint base=(w[p.ids+slot]*p.dim+row)*p.ff;
+            float dotp=0;
+            for(uint col=lane*4;col<p.ff;col+=64*4)
+                dotp+=dot4_iq3s(base+col,input4(p.hidden+slot*p.ff+col));
+            sum.x+=dotp*uintBitsToFloat(w[p.routing+slot]);
+        }
+    }
+    partial[lane]=sum;
+    barrier();
+    for(uint s=32;s>0;s/=2) { if(lane<s) partial[lane]+=partial[lane+s]; barrier(); }
+    if(lane==0) {
+        vec2 result=partial[0];
+        if(p.op==0)
+            w[p.hidden+p.first*p.ff+row]=floatBitsToUint(result.x/(1.0+exp(-result.x))*result.y);
+        else
+            w[p.outvec+row]=floatBitsToUint(result.x+(p.first==0 ? 0.0 : uintBitsToFloat(w[p.outvec+row])));
+    }
+}

@@ -1,0 +1,57 @@
+require 'fiddle/import'
+require_relative 'gguf'
+
+module Hamaguri
+  module Weights
+    extend Fiddle::Importer
+    llama = ENV.fetch('LLAMA_BUILD', File.expand_path('../../../3p/llama.cpp/build/vulkan', __dir__))
+    dlload File.join(llama, 'bin/libggml-base.so')
+    extern 'size_t ggml_row_size(int, int64_t)'
+    extern 'void ggml_fp32_to_fp16_row(void *, void *, int64_t)'
+    GGUF::TYPES.grep(/^(Q[2-68]_K|IQ|Q8_0)/).each do |type|
+      extern "void dequantize_row_#{type.downcase.sub('_k', '_K')}(void *, void *, int64_t)"
+    end
+
+    def self.row_size(t)
+      ggml_row_size(GGUF::TYPES.index(t.type), t.dims.first)
+    end
+
+    def self.read_exact(io, size)
+      data = io.read(size)
+      raise EOFError unless data && data.bytesize == size
+      data
+    end
+
+    def self.load(io, tensor, dest, expand)
+      io.seek(tensor.offset)
+      cols, rows = tensor.dims
+      rows ||= 1
+      stride = row_size(tensor)
+      # Bound temporary host allocations while converting bring-up weights.
+      chunk = [1, 524288 / cols].max
+      if expand
+        convert = method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
+        floats = Fiddle::Pointer.malloc(chunk * cols * 4, Fiddle::RUBY_FREE)
+      end
+      (0...rows).step(chunk) do |start|
+        count = [chunk, rows - start].min
+        data = read_exact(io, count * stride)
+        if expand
+          convert.call(data, floats, count * cols)
+          ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)
+        else
+          dest[start * stride, data.bytesize] = data
+        end
+      end
+    end
+
+    def self.embedding(io, tensor, token)
+      raise RangeError unless token.between?(0, tensor.dims[1] - 1)
+      size = row_size(tensor)
+      io.seek(tensor.offset + token * size)
+      result = "\0" * (tensor.dims.first * 4)
+      public_send("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}", read_exact(io, size), result, tensor.dims.first)
+      result
+    end
+  end
+end

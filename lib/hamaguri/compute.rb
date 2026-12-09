@@ -1,0 +1,34 @@
+require 'fiddle/import'
+
+module Hamaguri
+  module Compute
+    extend Fiddle::Importer
+    dlload File.expand_path('../../build/libhamaguri.so', __dir__)
+    extern 'int hm_create(void *, unsigned int, void *, size_t)'
+    extern 'void hm_free(void *)'
+    extern 'void *hm_mapped(void *)'
+    extern 'char *hm_device_name(void *)'
+    extern 'void hm_dispatch(void *, void *, unsigned int)'
+    extern 'int hm_add_kernel(void *, void *, size_t)'
+    extern 'void hm_record(void *, unsigned int, void *, unsigned int)'
+    extern 'int hm_finish(void *)'
+    extern 'int hm_run(void *)'
+
+    def self.check(status)
+      raise "Vulkan returned #{status}" unless status.zero?
+    end
+
+    def self.open(bytes, shader)
+      raise RangeError unless bytes.between?(1, 2**32 - 1)
+      slot = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
+      code = File.binread(shader)
+      check(hm_create(slot, bytes, code, code.bytesize))
+      handle = slot.ptr
+      begin
+        yield handle, hm_mapped(handle)
+      ensure
+        hm_free(handle)
+      end
+    end
+  end
+end

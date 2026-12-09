@@ -1,0 +1,15 @@
+#!/usr/bin/env ruby
+abort "usage: #{$0} VOCAB_SIZE EXPECTED.f32 ACTUAL.f32" unless ARGV.size == 3
+vocab = Integer(ARGV.shift)
+abort 'invalid vocabulary' unless vocab.positive?
+stride = vocab * 4
+ref, actual = ARGV.map { |path| File.open(path, 'rb') }
+abort 'incompatible logit files' unless ref.size == actual.size && ref.size.positive? && ref.size % stride == 0
+(ref.size / stride).times do |pos|
+  a, b = [ref, actual].map { |f| f.read(stride).unpack('e*') }
+  abort "nonfinite logits at #{pos}" unless a.all?(&:finite?) && b.all?(&:finite?)
+  expected, got = [a, b].map { |v| (0...vocab).max_by(20) { |i| v[i] } }
+  error = Math.sqrt(vocab.times.sum { |i| (a[i]-b[i])**2 } / a.sum { |x| x*x })
+  puts "token %d relative L2 %.6g reference top-1 %d actual top-1 %d top-20 overlap %d" %
+    [pos, error, expected.first, got.first, (expected & got).size]
+end

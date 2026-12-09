@@ -1,0 +1,161 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
+shared float scratch[64];
+uint lane = gl_LocalInvocationID.x;
+uint row = gl_WorkGroupID.x;
+uint idx = gl_GlobalInvocationID.x;
+float readf(uint at) { return uintBitsToFloat(w[at]); }
+void put(uint at, float x) { w[at] = floatBitsToUint(x); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x * sigmoid(x); }
+float sum64(float x) {
+    scratch[lane] = x;
+    barrier();
+    for (uint s=32; s>0; s/=2) {
+        if (lane<s) scratch[lane] += scratch[lane+s];
+        barrier();
+    }
+    float total = scratch[0];
+    barrier();
+    return total;
+}
+void norm() {
+    uint base = p.a + row*p.d;
+    float ss = 0;
+    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
+    float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
+    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+t));
+}
+void convolution() {
+    if (idx >= p.e) return;
+    uint hist = p.c + idx*3, filter_at = p.b + idx*4;
+    float x = readf(p.a + idx);
+    float val = x * readf(filter_at+3);
+    for (uint t=0; t<3; ++t) val += readf(hist+t)*readf(filter_at+t);
+    w[hist] = w[hist+1]; w[hist+1] = w[hist+2]; put(hist+2,x);
+    put(p.d+idx,silu(val));
+}
+// One workgroup owns one value channel and its entire column of recurrent state.
+void delta() {
+    uint width=p.j, kh=p.k, head=row/width;
+    uint q=p.a+(head%kh)*width, key=q+kh*width;
+    float qs=0, ks=0;
+    for(uint t=lane;t<width;t+=64) { float x=readf(q+t), y=readf(key+t); qs+=x*x; ks+=y*y; }
+    float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.l))*inversesqrt(float(width));
+    float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.l));
+    float a=readf(p.b+head)+readf(p.d+head);
+    float decay=exp(readf(p.e+head)*(max(a,0.0)+log(1.0+exp(-abs(a)))));
+    uint state=p.f+row*width;
+    float pred=0;
+    for(uint t=lane;t<width;t+=64) pred+=readf(state+t)*decay*readf(key+t)*kscale;
+    float err=(readf(p.a+2*width*kh+row)-sum64(pred))*sigmoid(readf(p.c+head));
+    float outval=0;
+    for(uint t=lane;t<width;t+=64) {
+        float next=readf(state+t)*decay+err*readf(key+t)*kscale;
+        put(state+t,next); outval+=next*readf(q+t)*qscale;
+    }
+    float total=sum64(outval);
+    if(lane==0) put(p.g+row,total);
+}
+// Apply text RoPE to the rotary prefix after per-head RMS normalization.
+void rope_norm() {
+    uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
+    float ss=0;
+    for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
+    float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
+    for(uint t=lane;t<dim;t+=64) {
+        float x=readf(base+t)*readf(p.b+t)*inv;
+        if(t<rot) {
+            uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
+            float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+            float y=readf(base+other)*readf(p.b+other)*inv;
+            x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
+        }
+        put(p.c+row*dim+t,x);
+    }
+}
+// Each cache block stores a half scale in one word followed by 32 signed bytes.
+void cache_write() {
+    uint off=row*32, base=p.b+(w[p.c]*p.d+row)*9;
+    if(lane<32) scratch[lane]=abs(readf(p.a+off+lane));
+    barrier();
+    for(uint s=16;s>0;s/=2) { if(lane<s) scratch[lane]=max(scratch[lane],scratch[lane+s]); barrier(); }
+    float scale=scratch[0]/127.0;
+    if(lane==0) w[base]=packHalf2x16(vec2(scale,0));
+    if(lane<8) {
+        uint bits=0;
+        for(uint t=0;t<4;t++) {
+            float x=readf(p.a+off+lane*4+t);
+            bits |= (uint(int(roundEven(scale==0.0 ? 0.0 : x/scale)))&255u)<<(8*t);
+        }
+        w[base+1+lane]=bits;
+    }
+}
+float cached(uint cache, uint at) {
+    uint base=cache+(at/32)*9;
+    return unpackHalf2x16(w[base]).x*float(bitfieldExtract(int(w[base+1+(at%32)/4]),int(at%4)*8,8));
+}
+void attention() {
+    uint dim=p.g, kvheads=p.h, head=row, kvhead=head/p.i;
+    float acc[4]; for(uint z=0;z<4;z++) acc[z]=0;
+    float mx=-1e30, denom=0;
+    for(uint pos=0;pos<=w[p.f];pos++) {
+        uint base=(pos*kvheads+kvhead)*dim;
+        float dotp=0;
+        for(uint t=lane;t<dim;t+=64) dotp+=readf(p.a+head*dim+t)*cached(p.b,base+t);
+        float score=sum64(dotp)*inversesqrt(float(dim));
+        float hi=max(mx,score), old=exp(mx-hi), weight=exp(score-hi);
+        denom=denom*old+weight;
+        for(uint t=lane;t<dim;t+=64) acc[t/64]=acc[t/64]*old+weight*cached(p.c,base+t);
+        mx=hi;
+    }
+    for(uint t=lane;t<dim;t+=64)
+        put(p.e+head*dim+t,acc[t/64]/denom*sigmoid(readf(p.d+(head*2+1)*dim+t)));
+}
+// One token, 256 router logits and eight selected experts. Break ties by
+// ascending expert ID. Normalizing the selected logits cancels the full
+// softmax denominator.
+shared float candidates[64];
+shared uint expert_ids[64];
+void route() {
+    for(uint slot=0; slot<p.e; ++slot) {
+        float best=-1.0/0.0;
+        uint id=0xffffffff;
+        for(uint t=lane; t<p.d; t+=64) {
+            bool taken=false;
+            for(uint j=0; j<slot; j++) taken=taken || w[p.b+j]==t;
+            float score=readf(p.a+t);
+            if(!taken && score>best) { best=score; id=t; }
+        }
+        candidates[lane]=best; expert_ids[lane]=id;
+        barrier();
+        for(uint s=32; s>0; s/=2) {
+            if(lane<s && (candidates[lane+s]>candidates[lane] ||
+                    (candidates[lane+s]==candidates[lane] && expert_ids[lane+s]<expert_ids[lane]))) {
+                candidates[lane]=candidates[lane+s]; expert_ids[lane]=expert_ids[lane+s];
+            }
+            barrier();
+        }
+        if(lane==0) w[p.b+slot]=expert_ids[0];
+        memoryBarrierBuffer(); barrier();
+    }
+    float value=lane<p.e ? exp(readf(p.a+w[p.b+lane])-readf(p.a+w[p.b])) : 0;
+    float total=sum64(value);
+    if(lane<p.e) put(p.c+lane,value/total);
+}
+void main() {
+    switch(p.op) {
+    case 0: norm(); break;
+    case 1: convolution(); break;
+    case 2: delta(); break;
+    case 3: if(idx<p.d) put(p.c+idx,silu(readf(p.a+idx))*readf(p.b+idx)); break;
+    case 4: if(idx<p.d) put(p.c+idx,readf(p.a+idx)+readf(p.b+idx)); break;
+    case 5: rope_norm(); break;
+    case 6: cache_write(); break;
+    case 7: attention(); break;
+    case 8: route(); break;
+    case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
+    }
+}

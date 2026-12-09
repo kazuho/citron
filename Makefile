@@ -1,0 +1,45 @@
+CFLAGS ?= -O2 -Wall -Wextra
+
+all: build/libhamaguri.so build/q8_matvec.spv build/iq4_xs_matvec.spv
+
+build:
+	mkdir -p $@
+
+build/libhamaguri.so: native/compute.c | build
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $< -lvulkan
+
+build/q8_matvec.spv: shaders/matvec.comp | build
+	glslc -O $< -o $@
+
+build/iq4_xs_matvec.spv: shaders/matvec.comp | build
+	glslc -O -DIQ4_XS $< -o $@
+
+LLAMA_SRC ?= ../3p/llama.cpp
+LLAMA_BUILD ?= $(LLAMA_SRC)/build/vulkan
+build/reference-logits: tools/reference-logits.cpp | build
+	$(CXX) -O2 -Wall -Wextra -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama -lggml -lggml-base
+
+all: build/f16_matvec.spv build/decode.spv
+
+build/f16_matvec.spv: shaders/matvec.comp | build
+	glslc -O -DF16_WEIGHT $< -o $@
+
+build/decode.spv: shaders/decode.comp | build
+	glslc -O $< -o $@
+
+all: build/moe.spv build/iq-tables.bin build/f32_matvec.spv
+
+build/f32_matvec.spv: shaders/matvec.comp | build
+	glslc -O -DF32_WEIGHT $< -o $@
+
+build/moe.spv: shaders/moe.comp | build
+	glslc -O $< -o $@
+
+build/iq-tables: tools/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+	$(CC) $(CFLAGS) -I$(LLAMA_SRC)/ggml/src $< -o $@
+
+build/iq-tables.bin: build/iq-tables
+	$< > $@
+
+build/libbench-matvec.so: tools/bench-matvec.cpp | build
+	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lggml-vulkan -lggml-base

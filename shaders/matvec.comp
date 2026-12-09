@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Arena { uint words[]; };
+layout(push_constant) uniform Params { uint weight; uint input_vec; uint output_vec; uint cols; } p;
+shared float partial[64];
+
+#if defined(F32_WEIGHT)
+float weight(uint row, uint col) {
+    return uintBitsToFloat(words[p.weight + row*p.cols + col]);
+}
+#elif defined(F16_WEIGHT)
+float weight(uint row, uint col) {
+    uint i = row * p.cols + col;
+    return unpackHalf2x16(words[p.weight + i / 2])[i % 2];
+}
+#elif defined(IQ4_XS)
+const int levels[16] = int[]( -127, -104, -83, -65, -49, -35, -22, -10,
+                                 1,   13,  25,  38,  53,  69,  89, 113 );
+
+float weight(uint row, uint col) {
+    uint base = p.weight + (row * (p.cols / 256) + col / 256) * 34;
+    uint group = (col % 256) / 32;
+    uint header = words[base];
+    uint lo = bitfieldExtract(words[base + 1], int(group * 4), 4);
+    uint hi = bitfieldExtract(header, int(16 + group * 2), 2);
+    float scale = unpackHalf2x16(header).x * float(int(lo | (hi << 4)) - 32);
+    uint packed = words[base + 2 + group * 4 + (col % 16) / 4];
+    int shift = int((col % 4) * 8 + ((col / 16) % 2) * 4);
+    return scale * float(levels[bitfieldExtract(packed, shift, 4)]);
+}
+#else
+float weight(uint row, uint col) {
+    uint blocks = p.cols / 32;
+    uint offset = p.weight * 4 + (row * blocks + col / 32) * 34;
+    float scale = unpackHalf2x16(words[offset / 4])[(offset / 2) % 2];
+    uint byte_pos = offset + 2 + col % 32;
+    int q = bitfieldExtract(int(words[byte_pos / 4]), int(byte_pos % 4) * 8, 8);
+    return scale * float(q);
+}
+#endif
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint col = lane; col < p.cols; col += 64) {
+        sum += weight(row, col) * uintBitsToFloat(words[p.input_vec + col]);
+    }
+    partial[lane] = sum;
+    barrier();
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    if (lane == 0) words[p.output_vec + row] = floatBitsToUint(partial[0]);
+}
