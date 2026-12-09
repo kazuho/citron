@@ -14,16 +14,17 @@ bin/bench-qwen4 verify --prompt rfc-code --label rollback
 
 Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
 
-| Mode and input | Input tokens | Hamaguri input tok/s | llama.cpp input tok/s | Hamaguri emitted tok/s | llama.cpp emitted tok/s |
+| Mode and input | Input tokens | Hamaguri input tok/s | llama.cpp input tok/s | Hamaguri emitted tok/s | llama.cpp decode tok/s |
 |---|---:|---:|---:|---:|---:|
-| Ordinary RFC code | 53,145 | 2,868 | 1,881 | 141.92 | 81.79 |
-| Ordinary English | 65,024 | 3,033 | 1,913 | 133.13 | 81.25 |
-| Ordinary Python | 65,024 | 3,023 | 1,905 | 136.77 | 81.43 |
-| DFlash2 RFC code | 53,145 | 2,733 | 1,784 | 208.91 | 64.58 |
+| Ordinary RFC prose | 53,140 | 2,913 | 1,909 | 139.39 | 82.04 |
+| Ordinary RFC code | 53,145 | 2,871 | 1,881 | 143.16 | 81.79 |
+| Ordinary English | 65,024 | 3,035 | 1,913 | 136.84 | 81.25 |
+| Ordinary Python | 65,024 | 3,037 | 1,905 | 138.36 | 81.43 |
+| DFlash2 RFC code | 53,145 | 2,737 | 1,784 | 207.81 | 64.58 |
 | DFlash2 English | 65,024 | 2,907 | 1,801 | 129.07 | 51.38 |
 | DFlash2 Python | 65,024 | 2,905 | 1,801 | 216.63 | 72.21 |
 
-Hamaguri divides input count by time from model readiness to first emission. Its ordinary first-token times were 18.528, 21.437 and 21.508 seconds in table order. llama.cpp reports prompt evaluation separately. Generation rates cover the subsequent output. On the RFC, Hamaguri emitted 302 ordinary and 368 speculative tokens. llama.cpp reported 289 single-token evaluations in ordinary mode and 258 predicted tokens in speculative mode. All four C functions passed the nine window-accounting cases. The two engines produced different greedy continuations on the frozen prompts.
+Hamaguri divides input count by time from model readiness to first emission. Its ordinary first-token times were 18.240, 18.509, 21.425 and 21.408 seconds in table order. llama.cpp reports prompt evaluation separately. Generation rates cover the subsequent output. The RFC prose run emitted 1,209 tokens in Hamaguri. llama.cpp reported 904 single-token evaluations. On RFC code, Hamaguri emitted 302 ordinary and 368 speculative tokens. llama.cpp reported 289 single-token evaluations in ordinary mode and 258 predicted tokens in speculative mode. All four C functions passed the nine window-accounting cases. The two engines produced different greedy continuations on the frozen prompts.
 
 The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 tokens apiece. Hamaguri reproduced its scalar output byte for byte in all six runs. The published Strata figures use its UD-Q4_K_M target. At Hamaguri's English trial-zero yield of 2.056 emitted tokens per round, matching 227.5 tok/s would allow 9.04 ms for drafting, verification and commit together. Verification alone averaged 10.58 ms in that run.
 
@@ -32,10 +33,13 @@ The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 toke
 | English | 129.07 / 140.90 / 150.13 | 140.90 | 51.38 / 58.00 / 60.25 | 58.00 | 227.5 |
 | Python | 216.63 / 200.93 / 211.82 | 211.82 | 72.21 / 78.80 / 74.75 | 74.75 | 269.8 |
 
-The embedding lookup now decodes GGUF rows directly into the mapped upload ranges. The ordinary RFC run retained the original answer and used 16.643 GiB of target arenas for the 262k allocation. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
+The embedding lookup decodes GGUF rows directly into the mapped upload ranges. The Q8 sparse K/V cache packs each head's eight FP16 scales into four words. At 262,144 positions this saves 160 MiB and brings ordinary target arenas down from 16.643 to 16.486 GiB. At 65,536 it saves 40 MiB. All four ordinary answers matched the pre-change outputs byte for byte. At RFC depth the compact cache passed all 29 rollback cases. A scalar step took 6.923 ms for 2.292 GB of active weights, giving 331.1 GB/s of useful weight reads, 48.8% of this card’s measured 678.5 GB/s sequential read rate. This estimate excludes K/V and intermediate traffic. Increasing the prompt batch from 768 to 960 then changed first-token time from 18.509 to 18.447 seconds on RFC code, 21.425 to 21.398 on English and 21.408 to 21.465 on Python, while using more scratch memory. The default remains 768.
+
+Before packing K/V scales, the ordinary RFC code run took 18.528 seconds to first token and emitted 141.92 tok/s. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
 
 ```sh
 bin/bench-qwen4 llama --prompt rfc-code --label llama-rfc
+bin/bench-qwen4 llama-dflash --prompt rfc-code --draft build/verifier/dflash2-shared-head.gguf --label llama-dflash-rfc
 bin/bench-qwen4 llama-dflash --prompt english --trial 0 --label llama-dflash-english
 bin/bench-qwen4 dflash --prompt english --trial 0 --label hamaguri-dflash-english
 ```
