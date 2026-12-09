@@ -160,3 +160,8 @@ all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv
 
 build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv: build/%.spv: shaders/%.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/qwen4_cutoff.spv
+
+build/qwen4_cutoff.spv: shaders/qwen4_cutoff.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

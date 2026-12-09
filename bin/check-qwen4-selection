@@ -15,8 +15,10 @@ vk.open((ranked+1+2*tiles256)*4, File.expand_path('../build/decode_qwen4.spv', _
   name = vk.hm_device_name(ctx).to_s
   abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
   puts name
+  code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
+  vk.check(vk.hm_add_kernel(ctx, code, code.bytesize))
   vk.hm_record(ctx,0,[35,0,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
-  vk.hm_record(ctx,0,[31,0,sel,last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
+  vk.hm_record(ctx,1,[31,0,sel,last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
   [39,40].each { |op| vk.hm_record(ctx,0,[op,0,sel,ranked,position,keep].pack('L*').ljust(64,"\0"),tiles256) }
   vk.check(vk.hm_finish(ctx))
   # Include a cutoff bin too crowded to compact, ends of the coarse histogram

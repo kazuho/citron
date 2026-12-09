@@ -23,6 +23,9 @@ module Hamaguri
       @candidates = candidates
       super(*args, batch: batch, **kwargs)
       @dispatches = streamed_ffn_operations unless @split_ffn
+      @dispatches.each do |op|
+        op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op.last.first == 31
+      end
     end
 
     private

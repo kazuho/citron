@@ -1,0 +1,89 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint op,scores,selected,last,position,keep,tile_bins,cutoff;
+} p;
+
+shared uint waves[32],histogram[64],candidates[1024];
+shared uint bucket,count,rank_in_bucket,threshold,tail;
+uint lane=gl_LocalInvocationIndex;
+
+// Number of items in preceding lanes across the entire workgroup.
+uint prefix_count(uint count) {
+    uint prefix=subgroupExclusiveAdd(count);
+    uint total=subgroupAdd(count);
+    if(subgroupElect()) waves[gl_SubgroupID]=total;
+    barrier();
+    for(uint i=0;i<gl_SubgroupID;i++) prefix+=waves[i];
+    return prefix;
+}
+
+void main() {
+    uint len=w[p.position]+1,n=len/4;
+    if(lane==0) w[p.last]=4*min(n,p.keep)+len%4-1;
+    if(n<=p.keep) {
+        for(uint i=lane;i<=n;i+=256) w[p.selected+i]=i;
+        return;
+    }
+
+    uint tiles=(n+511)/512,local=0;
+    for(uint t=0;t<tiles;t++) local+=w[p.tile_bins+256*t+lane];
+    uint prior=prefix_count(local),rank=n-p.keep;
+    if(prior<=rank && rank<prior+local) {
+        bucket=lane;
+        count=local;
+        rank_in_bucket=rank-prior;
+    }
+    if(lane==0) { tail=0; threshold=0; }
+    barrier();
+
+    // The coarse histogram already gives the high score bits and exact rank.
+    // Compact just the cutoff bin, using one atomic per contributing wave.
+    bool compact=count<=1024;
+    for(uint base=0;compact && base<n;base+=256) {
+        uint i=base+lane,v=i<n ? w[p.scores+i] : 0;
+        bool member=i<n && uint(clamp(int(v>>20)-888,0,255))==bucket;
+        uvec4 ballot=subgroupBallot(member);
+        uint matches=subgroupBallotBitCount(ballot);
+        if(matches!=0) {
+            uint start=0;
+            if(subgroupElect()) start=atomicAdd(tail,matches);
+            start=subgroupBroadcastFirst(start);
+            if(member) candidates[start+subgroupBallotExclusiveBitCount(ballot)]=v;
+        }
+    }
+    barrier();
+    uint mask=0;
+    int shift=30;
+    if(bucket!=0 && bucket!=255) {
+        mask=0xfff00000u;
+        if(lane==0) threshold=(bucket+888)<<20;
+        shift=18;
+    } else if(!compact) {
+        if(lane==0) rank_in_bucket=rank;
+    }
+    barrier();
+    for(;shift>=0;shift-=6) {
+        if(lane<64) histogram[lane]=0;
+        barrier();
+        for(uint i=lane;i<(compact ? count : n);i+=256) {
+            uint v=compact ? candidates[i] : w[p.scores+i];
+            if((v&mask)==threshold) atomicAdd(histogram[(v>>shift)&63],1);
+        }
+        barrier();
+        uint bin_count=lane<64 ? histogram[lane] : 0;
+        uint remaining=rank_in_bucket;
+        uint before=prefix_count(bin_count);
+        barrier();
+        if(before<=remaining && remaining<before+bin_count) {
+            threshold|=lane<<shift;
+            rank_in_bucket=remaining-before;
+        }
+        mask|=63u<<shift;
+        barrier();
+    }
+    if(lane==0) { w[p.cutoff]=threshold; w[p.selected+p.keep]=n; }
+}
