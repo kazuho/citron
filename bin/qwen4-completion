@@ -45,6 +45,10 @@ begin
   graphs << Hamaguri::Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k)
   with_groups(graphs) do |active|
     chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
+    gib = 1024.0**3
+    warn 'target device arenas %.3f GiB including %.3f GiB of weights, host transfers %.2f MiB' %
+      [graphs.sum(&:arena_bytes)/gib,graphs.sum(&:resident_weight_bytes)/gib,
+       active.sum { |_,_,arena| arena.bytesize } / 1024.0**2]
     ready = clock
     warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
     pos = generated = 0

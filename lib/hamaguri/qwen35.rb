@@ -61,9 +61,17 @@ module Hamaguri
       place_temporaries unless @temporary.empty?
     end
 
+    def arena_bytes = @words * 4
+
+    def resident_weight_bytes
+      @weights.each_value.sum do |_,t,expand|
+        weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
+      end
+    end
+
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
-      Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
         paths.each do |path|

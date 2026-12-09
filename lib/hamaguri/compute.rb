@@ -30,6 +30,8 @@ module Hamaguri
     extern 'int hm_run(void *)'
 
     class TransferArena
+      attr_reader :bytesize
+
       def initialize(ctx, ranges)
         @ctx = ctx
         spans = []
@@ -42,6 +44,7 @@ module Hamaguri
           end
         end
         bytes = spans.map { |start, finish| [4*start, 4*(finish-start)] }
+        @bytesize = bytes.sum(&:last)
         Compute.check(Compute.hm_compact_staging(ctx, bytes.flatten.pack('L*'), bytes.size))
       end
 
