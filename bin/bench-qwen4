@@ -13,6 +13,7 @@ parser = OptionParser.new do |o|
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
+  o.on('--profile MODE', %w[full last 2 4 8], 'Ordinary prefill: full or last. Verifier: 2, 4 or 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -46,6 +47,15 @@ defaults = frozen ? [65536,0] : [262144,1]
 %w[CONTEXT TEMP SEED TOP_K TOP_P].zip([*defaults,42,20,0.95]).each do |key,value|
   var = "HAMAGURI_#{key}"
   env[var] = ENV.fetch(var,value.to_s)
+end
+if (profile = options[:profile])
+  if mode == 'ordinary' && %w[full last].include?(profile)
+    env['HAMAGURI_PROFILE_PROMPT'] = profile
+  elsif mode == 'verify' && %w[2 4 8].include?(profile)
+    env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
+  else
+    abort 'Choose full or last for ordinary, or a window width for verify'
+  end
 end
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
