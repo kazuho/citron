@@ -1,6 +1,6 @@
 # Hamaguri
 
-Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds the Vulkan command buffers for batched prompt processing and autoregressive generation. Both models also support fixed-token logit comparisons with llama.cpp. [Implementation plan](qwen-vulkan-implementation-plan.md) On the 65k English prompt, ordinary Hamaguri processes 2,856 input tokens/s on GSQ-RCO-IQ3_XXS. A local Strata-rdna3 build processes 5,560 from the same source checkpoint. [Same-card GPU measurements](examples/qwen4-benchmarks.md#same-card-comparison-with-strata-rdna3)
+Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds the Vulkan command buffers for batched prompt processing and autoregressive generation. Both models also support fixed-token logit comparisons with llama.cpp. [Implementation plan](qwen-vulkan-implementation-plan.md)
 
 ## Build and check a projection
 
@@ -77,7 +77,7 @@ bin/qwen4-completion "$qwen4" examples/summary-prompt.txt 256
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
-On the RX 7900 XTX, ordinary Qwen4 generation uses 16.650 GiB of device arenas with a 262,144-token Q8 K/V allocation, including 13.060 GiB of packed weights. On the 53,145-token RFC and H2O prompt, the first token arrived in 21.719 and 21.799 seconds across two runs (2,447 and 2,438 input tokens/s). The same checkpoint in llama.cpp processed this prompt at 1,875 tokens/s. On Strata’s 65,024-token English and Python prompts, Hamaguri reached 2,507 and 2,552 input tokens/s. The complete RFC code, RFC prose, English and Python continuations matched the previous runner byte for byte. [Prompts, bandwidth, output checks and reproduction](examples/qwen4-benchmarks.md#wider-prefill-on-the-rx-7900-xtx)
+On the RX 7900 XTX, ordinary Qwen4 generation uses 16.643 GiB of target arenas at a 262,144-token Q8 K/V capacity, including 13.060 GiB of packed weights. The 53,145-token RFC and H2O code prompt took 19.251–19.486 seconds to first token (2,727–2,761 input tokens/s). On the 65k English prompt Hamaguri reached 2,942 input tokens/s. A local Strata-rdna3 build processed the prompt at 5,560 tok/s using the same IQ3 source checkpoint with compatibility conversions. With DFlash2, Hamaguri produced the same 368-token sampled RFC answer at 204.99 emitted tokens/s. [Same-card comparison, output checks and timing definitions](examples/qwen4-benchmarks.md#same-card-comparison-with-strata-rdna3)
 
 ```sh
 bin/check-qwen4-selection

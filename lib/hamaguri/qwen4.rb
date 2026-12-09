@@ -13,7 +13,7 @@ module Hamaguri
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false)
-      default = verifier ? 128 : 768
+      default = verifier ? 512 : 768
       Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
@@ -137,6 +137,8 @@ module Hamaguri
       nil
     end
 
+    def delta_snapshot_address(_state) = nil
+
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
     def schedule_delta(args, groups)
@@ -145,9 +147,11 @@ module Hamaguri
       prepared = args.dup
       prepared[0], prepared[7] = 33, coefficients
       prompt_op(0, vh, prepared, 0, @batch)
-      if @batch >= 32
-        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
-        @prompt_dispatches << [prompt_kernel('qwen4_delta_prompt'),params.pack('L*').ljust(64,"\0"),groups/2,1]
+      saved = delta_snapshot_address(args[6])
+      if @batch >= 32 || saved
+        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
+        shader = saved ? 'qwen4_verify_delta' : 'qwen4_delta_prompt'
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
         return
       end
       update = args.dup
@@ -192,12 +196,11 @@ module Hamaguri
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
             @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),512,(n+31)/32]
-            params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
-            @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
           else
             super(0,score_groups,score_args,start,n)
-            super(kernel,groups,args,start,n)
           end
+          params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
+          @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
         end
         return
       end
@@ -250,6 +253,11 @@ module Hamaguri
       end
       unless groups.is_a?(Array)
         first, second = @variants.key(kernel)
+        if [2,4].include?(@batch)
+          tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
+          @prompt_dispatches << [tile,args.pack('L16'),groups,1]
+          return
+        end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
           transpose = prompt_kernel('qwen4_transpose_input')
           address = [args[0]].pack('L').ljust(64,"\0")

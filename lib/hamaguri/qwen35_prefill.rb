@@ -1,19 +1,19 @@
 module Hamaguri
   class Qwen35
-    def prompt_times(ctx)
-      return {} unless @prompt_dispatches
-      n = @prompt_dispatches.size
+    def prompt_times(ctx, base = @prompt_base, params_buffer = @prompt_params, dispatches = @prompt_dispatches)
+      return {} unless dispatches
+      n = dispatches.size
       buf = "\0" * (8*n)
       count = Compute.hm_last_times(ctx, buf, n)
       sums = Hash.new(0.0)
       buf.unpack('d*').first(count).each_with_index do |ms, i|
-        kernel, params = @prompt_dispatches[i]
+        kernel, params = dispatches[i]
         shader = @prompt_kernels.key(kernel)&.first
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
                 elsif shader == 'decode_prompt' || shader == 'decode_qwen4_prompt'
-                  op = @prompt_params.unpack1('L', offset: (params.unpack1('L') - @prompt_base/16)*64)
+                  op = params_buffer.unpack1('L', offset: (params.unpack1('L') - base/16)*64)
                   "prompt op #{op}"
                 else
                   shader || 'projection'

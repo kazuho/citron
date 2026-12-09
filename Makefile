@@ -77,7 +77,10 @@ all: build/decode_prompt.spv build/attention_tile_prompt.spv build/prepare_promp
 build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
-all: build/tile_prompt.spv
+all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv
+
+build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
 
 build/tile_prompt.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -O $< -o $@
@@ -163,6 +166,10 @@ build/qwen4_router8_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_su
 
 build/qwen4_norm_prepare.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/qwen4_verify_delta.spv
+build/qwen4_verify_delta.spv: shaders/qwen4_delta_prompt.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -DSAVE_PREFIX -O $< -o $@
 
 build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv: build/%.spv: shaders/%.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

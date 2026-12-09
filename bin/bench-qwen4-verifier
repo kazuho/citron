@@ -51,6 +51,11 @@ Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
     verify,restore = times.transpose.map { |xs| median(xs) }
     puts "width %d checkpoint + verification %.3f ms, restore %.3f ms, all-accepted ceiling %.2f tokens/s" %
       [width,verify,restore,width*1000/verify]
+    if ENV['HAMAGURI_PROFILE_VERIFY_WIDTH'] == width.to_s
+      v.verification_times(width).sort_by { |_,ms| -ms }.each do |name,ms|
+        puts 'width %d %-28s %7.3f ms' % [width,name,ms]
+      end
+    end
   end
   offset = 0
   partial_ms = []

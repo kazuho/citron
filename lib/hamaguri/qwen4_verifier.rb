@@ -1,9 +1,9 @@
-require_relative 'qwen4'
+require_relative 'qwen4_prompt_graph'
 require_relative 'vocab'
 
 module Hamaguri
   # All widths share a single set of weights, KV caches and recurrent state.
-  class Qwen4VerifierGraph < Qwen4
+  class Qwen4VerifierGraph < Qwen4PromptGraph
     WIDTH_MODES = {1=>0, 2=>2, 4=>3, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
@@ -28,6 +28,10 @@ module Hamaguri
         end
         rows * (gguf ? Weights.row_size(t) : weight_row_bytes(t, expand))
       end
+    end
+
+    def verification_times(ctx, width)
+      prompt_times(ctx,*@verify.fetch(width))
     end
 
     private
@@ -58,6 +62,8 @@ module Hamaguri
       end
       super
     end
+
+    def delta_snapshot_address(state) = @saving_prefix ? @prefix_states.fetch(state) : nil
 
     def token_fields(op)
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
@@ -156,7 +162,7 @@ module Hamaguri
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:batch,taps:taps,split_ffn:split_ffn) }
+      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,split_ffn:split_ffn)
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
@@ -198,6 +204,14 @@ module Hamaguri
           end
         end
       end
+    end
+
+    def verification_times(width)
+      sums = Hash.new(0.0)
+      @active.each do |graph,ctx,_|
+        graph.verification_times(ctx,width).each { |name,ms| sums[name] += ms }
+      end
+      sums
     end
 
     def features(count)

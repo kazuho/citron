@@ -10,7 +10,7 @@ typedef struct { uint32_t device, bytes, host; } TransferSpan;
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 typedef struct {
-    int owns_device, profile_prompt, wave32;
+    int owns_device, profile_mode, recording_mode, wave32;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -32,7 +32,6 @@ typedef struct {
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[12];
-    int recording_extra;
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -240,13 +239,20 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
-    c->profile_prompt = getenv("HAMAGURI_PROFILE_PROMPT") != NULL;
-    if (timestamps && (getenv("HAMAGURI_PROFILE") || c->profile_prompt)) {
+    c->profile_mode = getenv("HAMAGURI_PROFILE_PROMPT") ? 1 : 0;
+    const char *width = getenv("HAMAGURI_PROFILE_VERIFY_WIDTH");
+    if (width) {
+        if (strcmp(width, "2") == 0) c->profile_mode = 2;
+        else if (strcmp(width, "4") == 0) c->profile_mode = 3;
+        else if (strcmp(width, "8") == 0) c->profile_mode = 4;
+        else { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+    }
+    if (timestamps && (getenv("HAMAGURI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
         c->timestamp_ns = props.limits.timestampPeriod;
-        if (!c->profile_prompt) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+        if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
     *out = c;
@@ -273,7 +279,7 @@ void hm_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
 }
 
 void hm_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
-    int timed = !c->recording_extra && (c->profile_prompt == (c->prompt_cmd != VK_NULL_HANDLE)) && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
+    int timed = c->profile_mode == c->recording_mode && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
@@ -444,9 +450,10 @@ int hm_begin_prompt(Compute *c) {
     VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->prompt_cmd);
     if (rc != VK_SUCCESS) return rc;
     c->cmd = c->prompt_cmd;
+    c->recording_mode = 1;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
-    if (rc == VK_SUCCESS && c->profile_prompt && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     return rc;
 }
 
@@ -460,9 +467,12 @@ int hm_begin_extra(Compute *c, unsigned slot) {
     VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->extra[slot]);
     if (rc != VK_SUCCESS) return rc;
     c->cmd = c->extra[slot];
-    c->recording_extra = 1;
+    c->recording_mode = (int)slot + 2;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    return vkBeginCommandBuffer(c->cmd, &begin);
+    rc = vkBeginCommandBuffer(c->cmd, &begin);
+    if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
+        vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    return rc;
 }
 
 void hm_local_copy(Compute *c, unsigned src, unsigned dst, unsigned bytes) {
