@@ -6,24 +6,29 @@ uint negate_bytes(uint v,uint signs) {
     return (v^(sign*255))+sign;
 }
 
-float grid_values(uint format,uint header,uint signs,uint lo,uint hi,uint q,float scale) {
+uvec2 grid_octet(uint format,uint header,uint signs,uint lo,uint hi,uint j) {
     bool iq3=format==IQ3_S || format==IQ3_XXS;
+    uint extra=(header>>(24+2*j))&3, a,b;
+    if(iq3) {
+        uint pair=((j<2 ? lo : hi)>>(16*(j%2)))&65535;
+        uint table=p.tables+(format==IQ3_S ? 512 : 1024);
+        a=w[table+(pair&255)+((extra&1)<<8)];
+        b=w[table+(pair>>8)+((extra&2)<<7)];
+    } else {
+        uint table=p.tables+(format==7 ? 3328 : format==8 ? 1280 : 0);
+        uint code=((lo>>(8*j))&255)|(extra<<8);
+        a=w[table+2*code]; b=w[table+2*code+1];
+    }
+    uint mask=signs>>(8*j);
+    return uvec2(negate_bytes(a,mask),negate_bytes(b,mask>>4));
+}
+
+float grid_values(uint format,uint header,uint signs,uint lo,uint hi,uint q,float scale) {
     int s0=0,s1=0;
     for(uint j=0;j<4;j++) {
-        uint extra=(header>>(24+2*j))&3, a,b;
-        if(iq3) {
-            uint pair=((j<2 ? lo : hi)>>(16*(j%2)))&65535;
-            uint table=p.tables+(format==IQ3_S ? 512 : 1024);
-            a=w[table+(pair&255)+((extra&1)<<8)];
-            b=w[table+(pair>>8)+((extra&2)<<7)];
-        } else {
-            uint table=p.tables+(format==7 ? 3328 : format==8 ? 1280 : 0);
-            uint code=((lo>>(8*j))&255)|(extra<<8);
-            a=w[table+2*code]; b=w[table+2*code+1];
-        }
-        uint mask=signs>>(8*j);
-        int v=dotPacked4x8EXT(int(negate_bytes(a,mask)),int(w[q+1+2*j]))+
-              dotPacked4x8EXT(int(negate_bytes(b,mask>>4)),int(w[q+2+2*j]));
+        uvec2 pair=grid_octet(format,header,signs,lo,hi,j);
+        int v=dotPacked4x8EXT(int(pair.x),int(w[q+1+2*j]))+
+              dotPacked4x8EXT(int(pair.y),int(w[q+2+2*j]));
         if(j<2) s0+=v; else s1+=v;
     }
     float d=unpackHalf2x16(header).x*scale;

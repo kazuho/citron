@@ -55,6 +55,11 @@ void main() {
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
     for(uint i=lane;i<blocks;i+=width) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
+#if TOKEN_TILE > 1
+        QuantBlock a,b;
+        if((first_format&255u)>=32) load_quant_block(first,(first_format&255u)-32,index,a);
+        if(second_format>=32) load_quant_block(second,second_format-32,index,b);
+#endif
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
 #ifdef EXPERT_TILE
             if(jobs[t]==0xffffffffu) continue;
@@ -69,8 +74,16 @@ void main() {
             xbase=p.x+input_row*p.cols;
             uint q=p.qx+(input_row*blocks+col/32)*10;
             float scale=uintBitsToFloat(w[q]);
-            sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
-            if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
+#if TOKEN_TILE > 1
+            if((first_format&255u)>=32) sum[t].x+=quant_dot(a,(first_format&255u)-32,q,scale);
+            else
+#endif
+                sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
+#if TOKEN_TILE > 1
+            if(second_format>=32) sum[t].y+=quant_dot(b,second_format-32,q,scale);
+            else
+#endif
+                if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
         }
     }
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {

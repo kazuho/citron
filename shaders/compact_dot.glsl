@@ -13,7 +13,14 @@ uint gg_word(uint base,uint off) {
 }
 // Adjacent lanes read consecutive words from a quant plane. One scale d
 // serves eight lanes. Narrow metadata retains its checkpoint bit width.
-float compact_grid(uint weight,uint fmt,uint idx,uint q,float scale) {
+struct QuantBlock {
+    uint codes[8];
+    vec2 factors;
+    float d;
+    vec2 mins;
+};
+
+void load_grid(uint weight,uint fmt,uint idx,out QuantBlock block) {
     uint size=fmt==G_IQ2XXS ? 66 : fmt==G_IQ2XS ? 74 : fmt==G_IQ3XXS ? 98 : fmt==G_IQ3S ? 110 : 82;
     bool three=fmt==G_IQ3S || fmt==G_IQ3XXS;
     uint tile=weight+(idx/32)*size,lane=idx%32;
@@ -41,7 +48,15 @@ float compact_grid(uint weight,uint fmt,uint idx,uint q,float scale) {
             grid=three ? IQ3_XXS : IQ2;
         }
     }
-    return grid_values(grid,header,signs,lo,hi,q,scale);
+    [[unroll]] for(uint j=0;j<4;j++) {
+        uvec2 pair=grid_octet(grid,header,signs,lo,hi,j);
+        block.codes[2*j]=pair.x;
+        block.codes[2*j+1]=pair.y;
+    }
+    block.d=unpackHalf2x16(header).x;
+    uint sc=(header>>16)&15;
+    if(fmt==G_IQ3S) block.factors.x=float(1+2*sc);
+    else block.factors=vec2(sc,(header>>20)&15)+0.5;
 }
 
 // The original dot kernels consume per-group scales rounded to binary16
@@ -54,7 +69,7 @@ vec2 half_round(vec2 values) {
     return mix(normal,roundEven(values*16777216.0)*(1.0/16777216.0),lessThan(abs(values),vec2(1.0/16384.0)));
 }
 
-float compact_iq1(uint base,uint fmt,uint idx,uint q,float scale) {
+void load_iq1(uint base,uint fmt,uint idx,out QuantBlock block) {
     bool medium=fmt==G_IQ1M;
     uint b=(idx/8)*(medium ? 56 : 50),g=idx%8;
     uint lows=gg_word(base,b+(medium ? 0 : 2)+4*g);
@@ -68,50 +83,51 @@ float compact_iq1(uint base,uint fmt,uint idx,uint q,float scale) {
         d=gg_half(base,b);
         sc=((highs>>12)&7)*9;
     }
-    ivec2 sum=ivec2(0);
-    for(uint j=0;j<4;j++) {
+
+    [[unroll]] for(uint j=0;j<4;j++) {
         uint code=((lows>>(8*j))&255)|(((highs>>((medium ? 4 : 3)*j))&7)<<8);
         uint table=p.tables+4352+2*code;
-        int delta=((highs>>(medium ? 4*j+3 : 15))&1)==0 ? 1 : -1;
-        int x=int(w[q+1+2*j]),y=int(w[q+2+2*j]);
-        sum[j/2]+=8*(dotPacked4x8EXT(int(w[table]),x)+dotPacked4x8EXT(int(w[table+1]),y))+
-                  delta*(dotPacked4x8EXT(0x01010101,x)+dotPacked4x8EXT(0x01010101,y));
+        bool negative=((highs>>(medium ? 4*j+3 : 15))&1)!=0;
+        [[unroll]] for(uint i=0;i<2;i++) {
+            uint v=(w[table+i]<<3)&0xf8f8f8f8u;
+            block.codes[2*j+i]=negative ? ((v^0x80808080u)-0x01010101u)^0x80808080u : v|0x01010101u;
+        }
     }
     vec2 factors=vec2(1+2*(sc&7),1+2*((sc>>3)&7));
-    return scale*dot(half_round(unpackHalf2x16(d).x*0.125*factors),vec2(sum));
+    block.factors=half_round(unpackHalf2x16(d).x*0.125*factors);
 }
 
 // Each lookup returns four signed IQ4_NL levels packed for one integer dot.
 uint iq4_levels(uint nibbles) {
     const uvec4 lut=uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
     uint levels=0;
-    for(uint i=0;i<4;i++) {
+    [[unroll]] for(uint i=0;i<4;i++) {
         uint k=(nibbles>>(8*i))&15;
         levels|=((lut[k/4]>>(8*(k%4)))&255)<<(8*i);
     }
     return levels;
 }
 
-float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
-    if(fmt==G_IQ1M || fmt==G_IQ1S) return compact_iq1(base,fmt,idx,q,scale);
-    if(fmt>=G_IQ2XXS && fmt!=G_IQ4XS) return compact_grid(base,fmt,idx,q,scale);
+void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
+    if(fmt==G_IQ1M || fmt==G_IQ1S) { load_iq1(base,fmt,idx,block); return; }
+    if(fmt>=G_IQ2XXS && fmt!=G_IQ4XS) { load_grid(base,fmt,idx,block); return; }
     if(fmt==G_Q8) {
         uint b=base+(idx/32)*272,lane=idx%32;
-        int total=0;
-        for(uint j=0;j<8;j++) total+=dotPacked4x8EXT(int(w[b+lane+32*j]),int(w[q+1+j]));
-        return scale*unpackHalf2x16(gg_half(b+256,2*lane)).x*float(total);
+        [[unroll]] for(uint j=0;j<8;j++) block.codes[j]=w[b+lane+32*j];
+        block.d=unpackHalf2x16(gg_half(b+256,2*lane)).x;
+        return;
     }
     uint g=idx%8;
     if(fmt==G_IQ4XS) {
         uint b=base+(idx/32)*136,lane=idx%32,meta=b+128+2*(lane/8);
         uint sc=((gg_byte(meta,4+g/2)>>(4*(g%2)))&15)|(((gg_half(meta,2)>>(2*g))&3)<<4);
-        int total=0;
-        for(uint j=0;j<4;j++) {
+        [[unroll]] for(uint j=0;j<4;j++) {
             uint v=w[b+32*j+lane];
-            total+=dotPacked4x8EXT(int(iq4_levels(v)),int(w[q+1+j]))+
-                   dotPacked4x8EXT(int(iq4_levels(v>>4)),int(w[q+5+j]));
+            block.codes[j]=iq4_levels(v);
+            block.codes[j+4]=iq4_levels(v>>4);
         }
-        return scale*(unpackHalf2x16(w[meta]).x*float(int(sc)-32))*float(total);
+        block.d=unpackHalf2x16(w[meta]).x*float(int(sc)-32);
+        return;
     }
     if(fmt==G_Q4 || fmt==G_Q5) {
         bool five=fmt==G_Q5;
@@ -124,20 +140,18 @@ float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
             m=(extra>>4)|((s>>6)<<4);
             s=(extra&15)|((gg_byte(meta,g)>>6)<<4);
         }
-        vec2 factors=half_round(unpackHalf2x16(w[meta])*vec2(s,-int(m)));
-        int total=0;
-        for(uint j=0;j<8;j++) {
+        block.factors=half_round(unpackHalf2x16(w[meta])*vec2(s,-int(m)));
+        [[unroll]] for(uint j=0;j<8;j++) {
             uint v=(w[b+32*(j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
             if(five) v|=((w[b+128+lane]>>j)&0x01010101u)<<4;
-            total+=dotPacked4x8EXT(int(v),int(w[q+1+j]));
+            block.codes[j]=v;
         }
-        return scale*dot(factors,vec2(total,int(w[q+9])));
+        return;
     }
     uint b=(idx/8)*(fmt==G_Q3 ? 110 : 84);
     uint lane=idx%32,tile=base+(idx/32)*210;
-    ivec2 sums=ivec2(0),xsums=ivec2(0);
     vec2 factors,mins=vec2(0);
-    for(uint h=0;h<2;h++) {
+    [[unroll]] for(uint h=0;h<2;h++) {
         uint k=2*g+h;
         if(fmt==G_Q6) {
             int s=bitfieldExtract(int(gg_byte(tile+192,2*lane+h)),0,8);
@@ -150,7 +164,7 @@ float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
             factors[h]=unpackHalf2x16(gg_half(base,b+80)).x*(s&15);
             mins[h]=-unpackHalf2x16(gg_half(base,b+82)).x*(s>>4);
         }
-        for(uint j=0;j<4;j++) {
+        [[unroll]] for(uint j=0;j<4;j++) {
             uint pos=16*h+4*j,v;
             if(fmt==G_Q6) {
                 uint lo=(w[tile+32*(2*h+j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
@@ -163,16 +177,37 @@ float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
                     v=((v|0x80808080u)-neg)^0x80808080u;
                 }
             }
+            block.codes[4*h+j]=v;
+        }
+    }
+    block.factors=half_round(factors);
+    if(fmt==G_Q2) block.mins=half_round(mins);
+}
+
+float quant_dot(QuantBlock block,uint fmt,uint q,float scale) {
+    ivec2 sums=ivec2(0),xsums=ivec2(0);
+    [[unroll]] for(uint h=0;h<2;h++) {
+        [[unroll]] for(uint j=0;j<4;j++) {
             int x=int(w[q+1+4*h+j]);
-            sums[h]+=dotPacked4x8EXT(int(v),x);
+            sums[h]+=dotPacked4x8EXT(int(block.codes[4*h+j]),x);
             if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,x);
         }
     }
-    factors=half_round(factors);
-    if(fmt==G_Q2) {
-        mins=half_round(mins);
-        return scale*(dot(vec2(factors.x,mins.x),vec2(sums.x,xsums.x))+
-                      dot(vec2(factors.y,mins.y),vec2(sums.y,xsums.y)));
-    }
-    return scale*dot(factors,vec2(sums));
+    int total=sums.x+sums.y;
+    if(fmt==G_Q8 || fmt==G_IQ4XS) return scale*block.d*float(total);
+    if(fmt==G_Q4 || fmt==G_Q5) return scale*dot(block.factors,vec2(total,int(w[q+9])));
+    if(fmt==G_IQ3S) return block.d*scale*block.factors.x*float(total);
+    if(fmt==G_IQ3XXS) return block.d*scale*block.factors.x*0.5*float(total);
+    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
+        return block.d*scale*0.25*dot(vec2(sums),block.factors);
+    if(fmt==G_Q2)
+        return scale*(dot(vec2(block.factors.x,block.mins.x),vec2(sums.x,xsums.x))+
+                      dot(vec2(block.factors.y,block.mins.y),vec2(sums.y,xsums.y)));
+    return scale*dot(block.factors,vec2(sums));
+}
+
+float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
+    QuantBlock block;
+    load_quant_block(base,fmt,idx,block);
+    return quant_dot(block,fmt,q,scale);
 }
