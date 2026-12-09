@@ -10,6 +10,7 @@ module Hamaguri
     extern 'char *hm_device_name(void *)'
     extern 'void hm_dispatch(void *, void *, unsigned int)'
     extern 'int hm_add_variant(void *, void *, size_t, unsigned int, void *)'
+    extern 'int hm_add_wave32_variant(void *, void *, size_t, unsigned int, void *)'
     extern 'int hm_add_matrix_kernel(void *, void *, size_t, int)'
     extern 'int hm_add_kernel(void *, void *, size_t)'
     extern 'void hm_record(void *, unsigned int, void *, unsigned int)'

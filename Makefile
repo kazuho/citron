@@ -141,6 +141,8 @@ all: build/qwen4_expert_prompt.spv
 build/qwen4_expert_prompt.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -O -DEXPERT_PAIRS -DTOKEN_TILE=2 $< -o $@
 
+all: build/read_bandwidth.spv
+
 build/read_bandwidth.spv: shaders/read_bandwidth.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 

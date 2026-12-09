@@ -2,19 +2,48 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uvec4 data[]; };
-layout(push_constant) uniform Params { uint outputs; } p;
+layout(binding=0,std430) readonly buffer Words { uint words[]; };
+layout(constant_id=0) const uint pattern=0;  // vector, local stride, split streams, active lanes, deferred stride
+layout(constant_id=1) const uint shift=0;
+layout(push_constant) uniform Params { uint outputs,phase,output_group; } p;
 shared uint sums[256];
 
 void main() {
     uint group=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x;
-    uvec4 sum=uvec4(0);
-    for(uint i=0;i<16;i++) sum+=data[group*4096+256*i+lane];
-    uint wave=subgroupAdd(sum.x+sum.y+sum.z+sum.w);
+    uint value=0, team=gl_SubgroupID, rank=gl_SubgroupInvocationID, width=1u<<shift;
+    if(pattern==0) {
+        uvec4 sum=uvec4(0);
+        for(uint i=0;i<16;i++) sum+=data[group*4096+256*i+lane];
+        value=sum.x+sum.y+sum.z+sum.w;
+    } else if(pattern==1) {
+        // Transpose a wave x width tile: lanes walk across the stride,
+        // then successive instructions fill the holes before the next tile.
+        for(uint i=0;i<64;i++) {
+            uint at=(i>>shift)*(gl_SubgroupSize*width)+rank*width+(i%width);
+            value+=words[group*16384+team*(64*gl_SubgroupSize)+at];
+        }
+    } else if(pattern==2) {
+        // Eight equal regions. Hold each lane's region fixed across the scan.
+        uint invocation=group*256+lane;
+        uint region=(invocation>>shift)%8;
+        uint stripe=invocation>>(shift+3);
+        uint base=region*(p.outputs/2)+stripe*(64*width)+invocation%width;
+        for(uint i=0;i<64;i++) value+=words[base+i*width];
+    } else if(pattern==4) {
+        // One residue class per dispatch, so intervening words are read only
+        // after a pass spanning the entire allocation.
+        for(uint i=0;i<64;i++)
+            value+=words[(group*16384+i*256+lane)*width+p.phase];
+    } else if(rank<width) {
+        uint base=group*16384+team*(64*gl_SubgroupSize);
+        for(uint i=rank;i<64*gl_SubgroupSize;i+=min(width,gl_SubgroupSize)) value+=words[base+i];
+    }
+    uint wave=subgroupAdd(value);
     if(subgroupElect()) sums[gl_SubgroupID]=wave;
     barrier();
     if(lane==0) {
         uint total=0;
         for(uint s=0;s<gl_NumSubgroups;s++) total+=sums[s];
-        data[p.outputs+group]=uvec4(total,0,0,0);
+        data[p.outputs+p.output_group+group]=uvec4(total,gl_SubgroupSize,0,0);
     }
 }

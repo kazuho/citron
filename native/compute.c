@@ -86,6 +86,10 @@ int hm_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t cou
     return add_pipeline(c, code, length, count, values, 0);
 }
 
+int hm_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    return add_pipeline(c, code, length, count, values, 1);
+}
+
 int hm_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
     uint32_t size = c->wave32 ? 32 : 64;
     return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
