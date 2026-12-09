@@ -5,7 +5,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #ifdef STREAM_GATE
 layout(local_size_x=32) in;
-#elif defined(FOUR_ROWS)
+#elif defined(FOUR_ROWS) || defined(SINGLE_GATE)
 layout(local_size_x=128) in;
 const uint gate_rows=4;
 #else
@@ -39,7 +39,19 @@ uint expert_id(uint slot,uint thread) {
 }
 #include "qwen4_gate_row.glsl"
 
-#ifdef STREAM_GATE
+#ifdef SINGLE_GATE
+void main() {
+    uint slot=p.first_slot, id=slot==8 ? 0 : w[p.ids+slot];
+    uint gate=slot==8 ? p.shared_gate : p.gate+id*p.gate_stride;
+    uint up=slot==8 ? p.shared_up : p.up+id*p.up_stride;
+    uint rows=512/gl_NumWorkGroups.x, thread=gl_LocalInvocationIndex;
+    for(uint j=thread/32;j<rows;j+=4) {
+        uint row=gl_WorkGroupID.x*rows+j;
+        float hidden=project_row(gate,up,row,thread%32,slot==8);
+        if(thread%32==0) w[p.mid+row]=floatBitsToUint(hidden);
+    }
+}
+#elif defined(STREAM_GATE)
 // One wave owns eight routed output rows and one shared row. A single
 // dispatch varies the order of the same 4,096 routed row dot products.
 void main() {

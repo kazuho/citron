@@ -178,11 +178,19 @@ build/qwen4_ffn_%_grouped.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl sh
 
 all: build/qwen4_ffn_input.spv build/qwen4_ffn_gate.spv build/qwen4_ffn_down.spv
 
+all: build/qwen4_expert_gate.spv build/qwen4_expert_down.spv build/qwen4_expert_down_packed.spv
+build/qwen4_expert_gate.spv: shaders/qwen4_ffn_gate.comp shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DSINGLE_GATE $< -o $@
+build/qwen4_expert_down.spv: shaders/qwen4_expert_down.comp shaders/qwen4_local_dot.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+build/qwen4_expert_down_packed.spv: shaders/qwen4_expert_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DPACKED_HIDDEN $< -o $@
+
 all: build/qwen4_expert_fused.spv build/qwen4_expert_merge.spv
 all: build/qwen4_expert_serial.spv
-build/qwen4_expert_serial.spv: shaders/qwen4_expert_fused.comp shaders/qwen4_gate_row.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+build/qwen4_expert_serial.spv: shaders/qwen4_expert_fused.comp shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O -DORDERED_EXPERTS $< -o $@
-build/qwen4_expert_fused.spv: shaders/qwen4_expert_fused.comp shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+build/qwen4_expert_fused.spv: shaders/qwen4_expert_fused.comp shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_expert_merge.spv: shaders/qwen4_expert_merge.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

@@ -91,7 +91,7 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial].include?(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed].include?(shader)
       super
     end
 
@@ -487,6 +487,8 @@ module Hamaguri
       fused_rows = Integer(ENV['HAMAGURI_FUSED_EXPERT_ROWS']) if scalar && ENV['HAMAGURI_FUSED_EXPERT_ROWS']
       raise ArgumentError, 'fused expert rows must be 32, 64, 128, 256 or 512' if fused_rows && ![32,64,128,256,512].include?(fused_rows)
       raise ArgumentError, 'fused expert tile count exceeds available prompt scratch rows' if fused_rows && 512/fused_rows>@batch
+      serial_grid = Integer(ENV['HAMAGURI_SERIAL_EXPERT_GRID']) if scalar && ENV['HAMAGURI_SERIAL_EXPERT_GRID']
+      raise ArgumentError, 'serial grid must be 32, 64 or 128' if serial_grid && ![32,64,128].include?(serial_grid)
       ops = @dispatches.dup
       @ffns.reverse_each do |ffn|
         fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
@@ -503,7 +505,22 @@ module Hamaguri
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
         stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
-        if fused_rows
+        if serial_grid
+          packed = ENV['HAMAGURI_SERIAL_PACK_HIDDEN']=='1'
+          # Reuse the scalar row and idle verifier rows of FFN scratch.
+          raw = hidden_q+160
+          accum = raw+512
+          gate_shader = prompt_kernel('qwen4_expert_gate',[gf,sgf])
+          down_shader = prompt_kernel(packed ? 'qwen4_expert_down_packed' : 'qwen4_expert_down',[df,sdf])
+          stages << [0,1,[8,logits,ids,routing,256,8]]
+          gates[1] = raw
+          output[0] = packed ? hidden_q : raw
+          9.times do |slot|
+            stages << [gate_shader,serial_grid,gates+[slot]]
+            stages << [2,16,[raw,0,0,0,0,hidden_q]] if packed
+            stages << [down_shader,serial_grid,output+[slot,accum]]
+          end
+        elsif fused_rows
           mix_op,residual_op = ops[ffn.limit-2,2]
           _,routed,_,shared,branch = mix_op[2]
           partials = 512/fused_rows

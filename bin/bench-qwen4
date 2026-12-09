@@ -56,6 +56,8 @@ parser = OptionParser.new do |o|
   o.on('--gate-streams N', %w[1 2 4 8], 'Run scalar gate/up with a 512-wave grid split across N routed experts') { |v| options[:gate_streams] = v }
   o.on('--fused-expert-rows N', %w[32 64 128 256 512], 'Fuse scalar gate/up and down for N hidden rows per workgroup') { |v| options[:fused_rows] = v }
   o.on('--fused-order ORDER', %w[concurrent serial strict], 'Fused experts: independent groups, one ordered loop, or one dispatch per expert') { |v| options[:fused_order] = v }
+  o.on('--serial-grid N', %w[32 64 128], 'Finish one expert at a time using N groups for each projection') { |v| options[:serial_grid] = v }
+  o.on('--pack-hidden', 'With --serial-grid, pack the 640-byte Q8 hidden vector in a separate dispatch') { options[:pack_hidden] = true }
   o.on('--gate-rows N', %w[4 32], 'Output rows per scalar expert gate workgroup (default 32)') { |v| options[:gate_rows] = v }
   o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
   o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
@@ -80,6 +82,7 @@ abort parser.to_s unless %w[ordinary llama dflash llama-dflash verify routes].in
 abort '--fetch requires routes' if options[:fetch] && mode != 'routes'
 abort '--fetch-threads requires --fetch' if options[:fetch_threads] && !options[:fetch]
 abort '--fused-order requires --fused-expert-rows' if options[:fused_order] && !options[:fused_rows]
+abort '--pack-hidden requires --serial-grid' if options[:pack_hidden] && !options[:serial_grid]
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
@@ -103,11 +106,14 @@ defaults = frozen ? [65536,0] : [262144,1]
   var = "HAMAGURI_#{key}"
   env[var] = ENV.fetch(var,value.to_s)
 end
-if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order] || options[:gate_streams] || options[:fused_rows]
+if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order] || options[:gate_streams] || options[:fused_rows] || options[:serial_grid]
   abort 'Expert grouping applies to Hamaguri inference' unless %w[ordinary verify dflash].include?(mode)
   abort '--overlap-experts requires --expert-group 1, 2 or 4' if options[:overlap] && !%w[1 2 4].include?(options[:expert_group])
   abort '--gate-streams selects its own gate layout and expert grouping' if options[:gate_streams] && %i[expert_group gate_order gate_rows overlap].any? { |k| options[k] }
   abort '--fused-expert-rows selects its own gate layout and expert grouping' if options[:fused_rows] && %i[gate_streams expert_group gate_order gate_rows overlap].any? { |k| options[k] }
+  abort '--serial-grid selects its own projection layout and ordering' if options[:serial_grid] && %i[gate_streams expert_group gate_order gate_rows overlap fused_rows].any? { |k| options[k] }
+  env['HAMAGURI_SERIAL_EXPERT_GRID'] = options[:serial_grid]
+  env['HAMAGURI_SERIAL_PACK_HIDDEN'] = options[:pack_hidden] ? '1' : '0'
   env['HAMAGURI_FUSED_EXPERT_ROWS'] = options[:fused_rows]
   env['HAMAGURI_FUSED_EXPERT_ORDER'] = options[:fused_order]
   env['HAMAGURI_GATE_STREAMS'] = options[:gate_streams]
@@ -121,7 +127,7 @@ if (profile = options[:profile])
     env['HAMAGURI_PROFILE_PROMPT'] = profile
   elsif mode == 'ordinary' && %w[decode gate-replay].include?(profile)
     if profile == 'gate-replay'
-      abort 'gate-replay requires the fused gate or --gate-streams' if %i[gate_rows expert_group overlap fused_rows].any? { |k| options[k] }
+      abort 'gate-replay requires the fused gate or --gate-streams' if %i[gate_rows expert_group overlap fused_rows serial_grid].any? { |k| options[k] }
       env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
     end
     env['HAMAGURI_PROFILE'] = 'decode'

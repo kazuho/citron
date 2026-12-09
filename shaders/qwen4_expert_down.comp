@@ -1,0 +1,61 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint routed_format=53;
+layout(constant_id=1) const uint shared_format=53;
+layout(push_constant) uniform Params {
+    uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride,slot,accum;
+} p;
+#include "tile_dot.glsl"
+#ifndef PACKED_HIDDEN
+shared uint q8[160];
+#include "qwen4_local_dot.glsl"
+void prepare_hidden(uint thread) {
+    for(uint i=thread;i<512;i+=256) {
+        float v=uintBitsToFloat(w[p.mid+i]);
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint q=(i/32)*10, lane=i%32, b=uint(code)&255;
+        uint pack=b|(subgroupShuffleXor(b,1)<<8)|(subgroupShuffleXor(b,2)<<16)|(subgroupShuffleXor(b,3)<<24);
+        if(lane==0) { q8[q]=floatBitsToUint(scale); q8[q+9]=uint(total); }
+        if(lane%4==0) q8[q+1+lane/4]=pack;
+    }
+}
+#endif
+
+void main() {
+    uint thread=gl_LocalInvocationIndex, block=thread%16;
+#ifndef PACKED_HIDDEN
+    prepare_hidden(thread);
+    barrier();
+#endif
+    bool shared_slot=p.slot==8;
+    uint weight=shared_slot ? p.shared_down : p.down+w[p.ids+p.slot]*p.down_stride;
+    float coeff=shared_slot ? 1.0/(1.0+exp(-uintBitsToFloat(w[p.shared_logit]))) : uintBitsToFloat(w[p.routing+p.slot]);
+    for(uint row=gl_WorkGroupID.x*16+thread/16;row<p.emb;row+=gl_NumWorkGroups.x*16) {
+        uint index=row*16+block;
+#ifdef PACKED_HIDDEN
+        uint q=p.mid+block*10;
+        float v=shared_slot ? block_dot(weight,shared_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]))
+                            : block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
+#else
+        float v=shared_slot ? local_dot(weight,shared_format-32,index,block*10)
+                            : local_dot(weight,routed_format-32,index,block*10);
+#endif
+        v=subgroupClusteredAdd(v,16);
+        float prev=p.slot==0 ? 0 : uintBitsToFloat(w[p.accum+row]);
+        float branch=prev+coeff*v;
+        if(shared_slot && block<4) {
+            uint at=block*p.emb+row;
+            float mix=2.0/(1.0+exp(-uintBitsToFloat(w[p.inject+block])/4.0));
+            w[p.dest+at]=floatBitsToUint(uintBitsToFloat(w[p.residual+at])+mix*branch);
+        } else if(!shared_slot && block==0) {
+            w[p.accum+row]=floatBitsToUint(branch);
+        }
+    }
+}
