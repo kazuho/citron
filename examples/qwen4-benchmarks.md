@@ -12,7 +12,7 @@ bin/bench-qwen4 verify --prompt rfc-code --label rollback
 
 ## Same-card comparison with llama.cpp Vulkan
 
-Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
+Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. Hamaguri used its default prefill widths of 768 for ordinary generation and 512 for verification. The first table uses llama.cpp’s defaults of 2,048 logical and 512 physical batch slots. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
 
 | Mode and input | Input tokens | Hamaguri input tok/s | llama.cpp input tok/s | Hamaguri emitted tok/s | llama.cpp decode tok/s |
 |---|---:|---:|---:|---:|---:|
@@ -21,24 +21,38 @@ Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each
 | Ordinary English | 65,024 | 3,035 | 1,913 | 136.84 | 81.25 |
 | Ordinary Python | 65,024 | 3,037 | 1,905 | 138.36 | 81.43 |
 | DFlash2 RFC code | 53,145 | 2,737 | 1,784 | 207.81 | 64.58 |
-| DFlash2 English | 65,024 | 2,907 | 1,801 | 129.07 | 51.38 |
-| DFlash2 Python | 65,024 | 2,905 | 1,801 | 216.63 | 72.21 |
+| DFlash2 English | 65,024 | 2,897 | 1,801 | 128.15 | 51.38 |
+| DFlash2 Python | 65,024 | 2,896 | 1,801 | 214.53 | 72.21 |
 
 Hamaguri divides input count by time from model readiness to first emission. Its ordinary first-token times were 18.240, 18.509, 21.425 and 21.408 seconds in table order. llama.cpp reports prompt evaluation separately. Generation rates cover the subsequent output. The RFC prose run emitted 1,209 tokens in Hamaguri. llama.cpp reported 904 single-token evaluations. On RFC code, Hamaguri emitted 302 ordinary and 368 speculative tokens. llama.cpp reported 289 single-token evaluations in ordinary mode and 258 predicted tokens in speculative mode. All four C functions passed the nine window-accounting cases. The two engines produced different greedy continuations on the frozen prompts.
 
-The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 tokens apiece. Hamaguri reproduced its scalar output byte for byte in all six runs. The published Strata figures use its UD-Q4_K_M target. At Hamaguri's English trial-zero yield of 2.056 emitted tokens per round, matching 227.5 tok/s would allow 9.04 ms for drafting, verification and commit together. Verification alone averaged 10.58 ms in that run.
+On frozen English, llama.cpp's ordinary prompt rates increased with physical batch width. It reached 1,913, 2,065, 2,202, 2,313, 2,428 and 2,483 input tok/s at 512, 768, 1,024, 2,048, 4,096 and 8,192 slots respectively. Above the default, the logical and physical sizes were set equal. Decode ranged from 81.02 to 81.36 tok/s. Hamaguri's 3,035 input tok/s at width 768 is 22% faster than the fastest llama.cpp configuration measured here.
+
+Using the 8,192-token llama.cpp batch across all four ordinary workloads gives the following comparison. Hamaguri used its 768-token default. On RFC code the new llama.cpp answer compiled against the supplied H2O header and passed the same nine cases.
+
+| Ordinary workload | Hamaguri input tok/s | llama.cpp input tok/s | Hamaguri decode tok/s | llama.cpp decode tok/s |
+|---|---:|---:|---:|---:|
+| RFC prose | 2,913 | 2,478 | 139.39 | 81.51 |
+| RFC code | 2,871 | 2,472 | 143.16 | 81.45 |
+| Frozen English | 3,035 | 2,483 | 136.84 | 81.02 |
+| Frozen Python | 3,037 | 2,488 | 138.36 | 81.31 |
+
+Applying the same 8,192-token batch to llama.cpp's BF16 DFlash2 server at a 262k allocation triggered pinned-memory allocation warnings. The RFC code run completed at 1,665 input and 20.23 decode tok/s, compared with 1,784 and 64.58 at its defaults. This sampled answer compiled but added a 24-bit payload cap and failed the ninth window-accounting case with a `SIZE_MAX` request. The default-width DFlash2 answer passed all nine.
+
+The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 tokens apiece. Hamaguri reproduced its scalar output byte for byte in all six runs. The published Strata figures use its UD-Q4_K_M target. At Hamaguri's English trial-zero yield of 2.056 emitted tokens per round, matching 227.5 tok/s would allow 9.04 ms for drafting, verification and commit together. Verification averaged 10.68 ms and drafting averaged 4.35 ms in that run.
 
 | Language | Hamaguri trials 0 / 1 / 2, emitted tok/s | Hamaguri median | llama.cpp trials 0 / 1 / 2, emitted tok/s | llama.cpp median | Published Strata median |
 |---|---|---:|---|---:|---:|
-| English | 129.07 / 140.90 / 150.13 | 140.90 | 51.38 / 58.00 / 60.25 | 58.00 | 227.5 |
-| Python | 216.63 / 200.93 / 211.82 | 211.82 | 72.21 / 78.80 / 74.75 | 74.75 | 269.8 |
+| English | 128.15 / 139.55 / 149.15 | 139.55 | 51.38 / 58.00 / 60.25 | 58.00 | 227.5 |
+| Python | 214.53 / 199.33 / 211.01 | 211.01 | 72.21 / 78.80 / 74.75 | 74.75 | 269.8 |
 
 The embedding lookup decodes GGUF rows directly into the mapped upload ranges. The Q8 sparse K/V cache packs each head's eight FP16 scales into four words. At 262,144 positions this saves 160 MiB and brings ordinary target arenas down from 16.643 to 16.486 GiB. At 65,536 it saves 40 MiB. All four ordinary answers matched the pre-change outputs byte for byte. At RFC depth the compact cache passed all 29 rollback cases. A scalar step took 6.923 ms for 2.292 GB of active weights, giving 331.1 GB/s of useful weight reads, 48.8% of this card’s measured 678.5 GB/s sequential read rate. This estimate excludes K/V and intermediate traffic. Increasing the prompt batch from 768 to 960 then changed first-token time from 18.509 to 18.447 seconds on RFC code, 21.425 to 21.398 on English and 21.408 to 21.465 on Python, while using more scratch memory. The default remains 768.
 
-Before packing K/V scales, the ordinary RFC code run took 18.528 seconds to first token and emitted 141.92 tok/s. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
+Before packing K/V scales, the ordinary RFC code run took 18.528 seconds to first token and emitted 141.92 tok/s. The DFlash2 decode medians were 140.90 on English and 211.82 on Python. The compact cache primarily saves memory. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
 
 ```sh
 bin/bench-qwen4 llama --prompt rfc-code --label llama-rfc
+bin/bench-qwen4 llama --prompt english --batch 8192 --label llama-english-b8192
 bin/bench-qwen4 llama-dflash --prompt rfc-code --draft build/verifier/dflash2-shared-head.gguf --label llama-dflash-rfc
 bin/bench-qwen4 llama-dflash --prompt english --trial 0 --label llama-dflash-english
 bin/bench-qwen4 dflash --prompt english --trial 0 --label hamaguri-dflash-english

@@ -43,7 +43,7 @@ The ordinary runner now groups 768 prompt positions at a time. An expert workgro
 
 ## Qwen4 decode dataflow
 
-Ruby records static Vulkan command buffers when it loads the model. Each target submission runs the layer groups in order. Token IDs determine the embedding rows on the host. The activation, router scores, selected expert IDs, expert weights and residual stay on the GPU throughout the layers. The host receives the target's final token candidates and, for DFlash2, the five target feature vectors used by the drafter.
+Ruby records static Vulkan command buffers when it loads the model. Each target submission runs the layer groups in order. The host gathers the GGUF embedding rows directly into the mapped Vulkan upload buffers. The activation, router scores, selected expert IDs, expert weights and residual stay on the GPU throughout the layers. The host receives the target's final token candidates and, for DFlash2, the five target feature vectors used by the drafter.
 
 | GPU stage in one feed-forward layer | Data produced | Parallel work |
 |---|---|---|
@@ -53,4 +53,4 @@ Ruby records static Vulkan command buffers when it loads the model. Each target 
 
 There are two device-wide producer–consumer dependencies inside this FFN. The gates need the router scores and prepared input. The down projections need the gate outputs. Computing the expert ID in each gate workgroup trades repeated reads of a cacheable 1 KiB score row for removing a separate ranking dispatch. Vulkan chooses when each workgroup runs. The next layer's router consumes an activation that also depends on that layer's attention and residual operations.
 
-The same three stages accept one token for ordinary decode and two, four or eight for verification. The wide document prefill path groups positions by expert to reuse the weights within a prompt batch. On the 40-layer target the FFN change removes 360 compute dispatches and their following barriers per scalar token, from 1,581 to 1,221 including attention and the output head. Set `HAMAGURI_SPLIT_FFN=1` to reproduce the split FFN control. [GPU input stage](shaders/qwen4_ffn_input.comp) · [Routed gate stage](shaders/qwen4_ffn_gate.comp) · [Down projection and residual](shaders/qwen4_ffn_down.comp)
+The same three stages accept one token for ordinary decode and each verification width from two through eight. The wide document prefill path groups positions by expert to reuse the weights within a prompt batch. On the 40-layer target the FFN change removes 360 compute dispatches and their following barriers per scalar token, from 1,581 to 1,221 including attention and the output head. Set `HAMAGURI_SPLIT_FFN=1` to reproduce the split FFN control. [GPU input stage](shaders/qwen4_ffn_input.comp) · [Routed gate stage](shaders/qwen4_ffn_gate.comp) · [Down projection and residual](shaders/qwen4_ffn_down.comp)
