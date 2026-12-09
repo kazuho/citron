@@ -356,7 +356,8 @@ module Hamaguri
         cache_words = window * 128 * kvheads * dim / 2
         @matrix_partials[partial] = [dest, splits, window, reserve(cache_words), reserve(cache_words), merged]
       end
-      record(1, [tiles, heads], qrot, kc, vc, partial, selected_pos, dim, kvheads, heads/kvheads, tiles, selected)
+      tile_heads = selected.zero? ? heads : heads / 4
+      record(1, [tiles, tile_heads], qrot, kc, vc, partial, selected_pos, dim, kvheads, heads/kvheads, tiles, selected)
       if tiles >= 64
         record(0, heads * (dim/16), 13, partial, qg, out, dim, selected_pos, tiles)
       else

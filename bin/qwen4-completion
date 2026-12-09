@@ -4,6 +4,12 @@ require_relative '../lib/hamaguri/vocab'
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
+def report_gpu_times(active, method, label)
+  sums = Hash.new(0.0)
+  active.each { |graph,ctx,_| graph.public_send(method,ctx).each { |name,ms| sums[name] += ms } }
+  sums.sort_by { |_,ms| -ms }.each { |name,ms| warn "%s %-24s %8.3f ms" % [label,name,ms] }
+end
+
 def with_groups(groups, active = [], &work)
   return yield(active) if active.size == groups.size
   graph = groups.fetch(active.size)
@@ -57,6 +63,7 @@ begin
       pos += batch
       warn "prefill #{pos}/#{ids.size}" if ENV['HAMAGURI_PROGRESS'] && pos % 2048 < batch
     end
+    report_gpu_times(active[0...-1], :prompt_times, 'last batch') if ENV['HAMAGURI_PROFILE_PROMPT'] && pos > 0
     id = ids[pos]
     first = last = nil
     loop do
@@ -94,6 +101,7 @@ begin
       generated += 1
       break if generated == limit
     end
+    report_gpu_times(active, :gpu_times, 'last token') if ENV['HAMAGURI_PROFILE'] && !ENV['HAMAGURI_PROFILE_PROMPT']
     warn 'generated %d tokens' % generated
     warn 'first token %.3f s from ready' % (first-ready) if first
     warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1

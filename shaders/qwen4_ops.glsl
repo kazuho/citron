@@ -42,17 +42,13 @@ void score_pools() {
                 s[h]+=dot(key,vec2(readf(q),readf(q+1)));
             }
         }
-        float score=0;
-        for(uint h=0;h<4;h++) {
-            scratch[lane]=s[h]; barrier();
-            for(uint step=8;step>0;step/=2) {
-                if(t<step) scratch[lane]+=scratch[lane+step];
-                barrier();
-            }
-            score+=max(scratch[(lane/16)*16],0);
-            barrier();
+        // The first lane of each 16-lane cluster consumes the same reduction
+        // tree for all four heads. Keep the partial sums in wave registers.
+        for(uint step=8;step!=0;step/=2) s+=subgroupShuffleDown(s,step);
+        if(t==0 && block<n) {
+            vec4 positive=max(s,vec4(0));
+            put(p.c+block,((positive.x+positive.y)+positive.z)+positive.w);
         }
-        if(t==0 && block<n) put(p.c+block,score);
     }
 }
 

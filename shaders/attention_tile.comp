@@ -13,7 +13,11 @@ uint token;
 #else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
 #endif
+#ifdef QWEN4_SPARSE
+shared vec4 factors[16], maximum;
+#else
 shared float scores[16];
+#endif
 float cached(uint base,uint at) {
     uint block=base+(at/32)*9;
     return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
@@ -25,6 +29,50 @@ uint cache_position(uint i) {
     return i;
 #endif
 }
+#ifdef QWEN4_SPARSE
+// Four query heads share each gathered K/V vector. Keep the original Q.K
+// reduction and accumulate values in position order for each head.
+void execute_token() {
+    uint tile=gl_WorkGroupID.x, head=4*gl_WorkGroupID.z;
+    uint first=tile*16, last=w[p.pos];
+    if(first>last) return;
+    uint lane=gl_LocalInvocationID.x, pos=first+lane/16, kvhead=head/p.repeat_heads;
+    vec4 dot4=vec4(0);
+    if(pos<=last) {
+        uint base=(cache_position(pos)*p.kvheads+kvhead)*p.dim;
+        for(uint i=lane%16;i<p.dim;i+=16) {
+            float key=cached(p.k,base+i);
+            for(uint h=0;h<4;h++)
+                dot4[h]+=key*uintBitsToFloat(w[p.q+(head+h)*p.dim+i]);
+        }
+    }
+    vec4 score=subgroupClusteredAdd(dot4,16)*inversesqrt(float(p.dim));
+    if(lane%16==0) factors[lane/16]=pos<=last ? score : vec4(-1.0/0.0);
+    barrier();
+    if(lane<16) {
+        score=factors[lane];
+        vec4 mx=subgroupClusteredMax(score,16);
+        factors[lane]=exp(score-mx);
+        if(lane==0) maximum=mx;
+    }
+    barrier();
+    uint count=min(16,last-first+1);
+    vec4 acc=vec4(0),sum=vec4(0);
+    for(uint i=0;i<count;i++) {
+        vec4 f=factors[i];
+        if(lane<p.dim) acc+=f*cached(p.v,(cache_position(first+i)*p.kvheads+kvhead)*p.dim+lane);
+        if(lane==0) sum+=f;
+    }
+    for(uint h=0;h<4;h++) {
+        uint at=p.partial+((head+h)*p.tiles+tile)*(p.dim+2);
+        if(lane<p.dim) w[at+lane]=floatBitsToUint(acc[h]);
+        if(lane==0) {
+            w[at+p.dim]=floatBitsToUint(maximum[h]);
+            w[at+p.dim+1]=floatBitsToUint(sum[h]);
+        }
+    }
+}
+#else
 void execute_token() {
     uint tile=gl_WorkGroupID.x, head=gl_WorkGroupID.z;
     uint first=tile*16, last=w[p.pos];
@@ -50,5 +98,6 @@ void execute_token() {
     if(lane<p.dim) w[out_at+lane]=floatBitsToUint(acc);
     if(lane==0) { w[out_at+p.dim]=floatBitsToUint(mx); w[out_at+p.dim+1]=floatBitsToUint(sum); }
 }
+#endif
 
 #include "token_dispatch.glsl"

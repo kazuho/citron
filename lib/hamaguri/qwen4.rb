@@ -90,6 +90,7 @@ module Hamaguri
       heads = meta('attention.indexer.head_count')
       pool = meta('attention.compress_ratios').fetch(@layer)
       raise 'unsupported QSA geometry' unless pool == 4 && width == 128 && heads == 4 && budget % pool == 0
+      raise 'expected groups of four query heads per KV head' unless (meta('attention.head_count') / meta('attention.head_count_kv')) % 4 == 0
       @sparse = true
       blocks = (@capacity+pool-1)/pool
       q = matrix('indexer.q_proj', x)

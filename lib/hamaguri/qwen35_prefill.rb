@@ -12,7 +12,7 @@ module Hamaguri
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
-                elsif shader == 'decode_prompt'
+                elsif shader == 'decode_prompt' || shader == 'decode_qwen4_prompt'
                   op = @prompt_params.unpack1('L', offset: (params.unpack1('L') - @prompt_base/16)*64)
                   "prompt op #{op}"
                 else

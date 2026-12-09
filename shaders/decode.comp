@@ -1,4 +1,8 @@
 #version 450
+#ifdef QWEN4
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
@@ -19,6 +23,25 @@ void put(uint at, float x) { w[at] = floatBitsToUint(x); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float silu(float x) { return x * sigmoid(x); }
 float sum64(float x) {
+#ifdef QWEN4
+    // Match the shared-memory reduction tree, including the first pair 32
+    // lanes apart. RADV can schedule the 64 invocations in one or two waves.
+    if(gl_SubgroupSize>=32) {
+        if(gl_SubgroupSize==32) {
+            scratch[lane]=x;
+            barrier();
+            x=scratch[lane%32]+scratch[32+lane%32];
+            barrier();
+        } else {
+            x+=subgroupShuffleXor(x,32);
+        }
+        x+=subgroupShuffleXor(x,16);
+        x+=subgroupShuffleXor(x,8);
+        x+=subgroupShuffleXor(x,4);
+        x+=subgroupShuffleXor(x,2);
+        return x+subgroupShuffleXor(x,1);
+    }
+#endif
     scratch[lane] = x;
     barrier();
     for (uint s=32; s>0; s/=2) {
