@@ -151,11 +151,11 @@ module Hamaguri
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, &work)
+    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:batch,taps:taps) }
+      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:batch,taps:taps,split_ffn:split_ffn) }
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
@@ -212,17 +212,21 @@ module Hamaguri
       mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
       raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
       raise RangeError, 'invalid minimum prefix' unless minimum_keep.between?(0,ids.size)
-      run(Qwen4VerifierGraph::SAVE,false) if minimum_keep.zero?
       @pending = [@position,@embedding.checkpoint,ids.dup,minimum_keep]
-      forward(ids,mode,true)
+      forward(ids,mode,true,checkpoint:minimum_keep.zero?)
     end
 
-    def commit(count)
+    def commit(count, defer: false)
       raise 'no pending verification' unless @pending
       pos, history, ids, minimum_keep = @pending
       raise RangeError, 'invalid accepted prefix' unless count.between?(minimum_keep,ids.size)
       if count < ids.size
-        run(Qwen4VerifierGraph::PREFIX_BASE+count,false)
+        restore = Qwen4VerifierGraph::PREFIX_BASE+count
+        if defer
+          @deferred_restore = restore
+        else
+          run(restore,false)
+        end
         @position = pos+count
         @embedding.restore(history)
         # KV and pooled-key rows are indexed by absolute position. The causal
@@ -246,11 +250,12 @@ module Hamaguri
 
     private
 
-    def run(mode,head)
-      Compute.check(Compute.hm_run_chain(@chain,head ? @active.size : @active.size-1,mode))
+    def run(mode,head,checkpoint:false)
+      Compute.check(Compute.hm_run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+      @deferred_restore = nil
     end
 
-    def forward(ids,mode,head)
+    def forward(ids,mode,head,checkpoint:false)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
       data,ple = @embedding.tokens(ids)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
@@ -260,7 +265,7 @@ module Hamaguri
         arena[g.position*4,positions.bytesize] = positions
         arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
       end
-      run(mode,head)
+      run(mode,head,checkpoint:checkpoint)
       @position += ids.size
       return unless head
       graph,_,arena = @active.last

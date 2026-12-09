@@ -405,15 +405,41 @@ void hm_local_copy(Compute *c, unsigned src, unsigned dst, unsigned bytes) {
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
-int hm_run_chain(Compute **groups, uint32_t count, int prompt) {
-    if (!count || prompt < 0 || prompt > 13) return VK_ERROR_INITIALIZATION_FAILED;
-    VkCommandBuffer cmds[count];
-    for (uint32_t i = 0; i < count; ++i) {
-        Compute *c = groups[i];
-        cmds[i] = prompt >= 2 ? c->extra[prompt-2] : prompt == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
-        if (!cmds[i]) return VK_ERROR_INITIALIZATION_FAILED;
+// Submit complete device-side schedules in order, with a single host wait for
+// the result. A speculative round can restore, checkpoint and verify here.
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+    if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmds[n * count];
+    uint32_t total = 0;
+    for (uint32_t s = 0; s < n; ++s) {
+        uint32_t length = steps[2*s], mode = steps[2*s+1];
+        if (!length || length > count || mode > 13) return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < length; ++i) {
+            Compute *c = groups[i];
+            VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
+                                  mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
+            if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            cmds[total++] = cmd;
+        }
     }
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
     VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+}
+
+int hm_run_chain(Compute **groups, uint32_t count, int mode) {
+    uint32_t step[] = {count,(uint32_t)mode};
+    return run_sequence(groups,count,step,1);
+}
+
+// Prefix restoration is optional and belongs to the next target read. The
+// selected experts themselves are discovered entirely inside the FFN shaders.
+int hm_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
+    if (count < 2 || restore < -1 || restore > 13) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t steps[6], n = 0, trunk = count-1;
+    if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
+    if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
+    steps[2*n] = head ? count : trunk;
+    steps[2*n+1] = mode;
+    return run_sequence(groups,count,steps,n+1);
 }

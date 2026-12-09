@@ -22,6 +22,7 @@ module Hamaguri
     extern 'int hm_begin_extra(void *, unsigned int)'
     extern 'void hm_local_copy(void *, unsigned int, unsigned int, unsigned int)'
     extern 'int hm_begin_prompt(void *)'
+    extern 'int hm_run_target(void *,unsigned int,int,unsigned int,int,int)'
     extern 'int hm_run_chain(void *, unsigned int, int)'
     extern 'int hm_last_times(void *, void *, unsigned int)'
     extern 'int hm_run(void *)'

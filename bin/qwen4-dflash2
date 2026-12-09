@@ -81,7 +81,7 @@ begin
       elapsed[:verify] += clock-t
       t = clock
       features = v.features(1+good)
-      v.commit(1+good)
+      v.commit(1+good,defer:true)
       inject.call(pos,1+good,features)
       elapsed[:commit_and_inject] += clock-t
       rounds += 1

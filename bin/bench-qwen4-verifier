@@ -22,7 +22,7 @@ batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
 widths = [1,2,4,8]
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
-Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
+Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch,split_ffn:true) do |v|
   puts v.device
   start = clock
   v.prefill(ids)
@@ -61,8 +61,9 @@ Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
     rows = v.verify(candidates)
     abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
     t = clock
-    v.commit(keep)
-    partial_ms << 1000*(clock-t) if keep.positive? && keep<width
+    defer = n.odd?
+    v.commit(keep,defer:defer)
+    partial_ms << 1000*(clock-t) if !defer && keep.positive? && keep<width
     abort 'position mismatch' unless v.position == ids.size+offset+keep
     row = v.step(suffix[offset+keep])
     abort "rollback mismatch at width #{width}, keep #{keep}" unless row==next_row && Digest::SHA256.digest(v.audit_logits)==digest
