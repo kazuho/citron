@@ -10,6 +10,29 @@ bin/bench-qwen4 dflash --prompt python --trial 1 --label python-r1
 bin/bench-qwen4 verify --prompt rfc-code --label rollback
 ```
 
+## Same-card comparison with llama.cpp Vulkan
+
+Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
+
+| Mode and input | Input tokens | Hamaguri input tok/s | llama.cpp input tok/s | Hamaguri emitted tok/s | llama.cpp emitted tok/s |
+|---|---:|---:|---:|---:|---:|
+| Ordinary RFC code | 53,145 | 2,868 | 1,881 | 141.92 | 81.79 |
+| Ordinary English | 65,024 | 3,033 | 1,913 | 133.13 | 81.25 |
+| Ordinary Python | 65,024 | 3,023 | 1,905 | 136.77 | 81.43 |
+| DFlash2 RFC code | 53,145 | 2,733 | 1,784 | 208.91 | 64.58 |
+| DFlash2 English | 65,024 | 2,907 | 1,801 | 129.07 | 51.38 |
+| DFlash2 Python | 65,024 | 2,905 | 1,801 | 216.63 | 72.21 |
+
+Hamaguri divides input count by time from model readiness to first emission. Its ordinary first-token times were 18.528, 21.437 and 21.508 seconds in table order. llama.cpp reports prompt evaluation separately. Generation rates cover the subsequent output. On the RFC, Hamaguri emitted 302 ordinary and 368 speculative tokens. llama.cpp reported 289 single-token evaluations in ordinary mode and 258 predicted tokens in speculative mode. All four C functions passed the nine window-accounting cases. The two engines produced different greedy continuations on the frozen prompts.
+
+The embedding lookup now decodes GGUF rows directly into the mapped upload ranges. The ordinary RFC run retained the original answer and used 16.643 GiB of target arenas for the 262k allocation. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
+
+```sh
+bin/bench-qwen4 llama --prompt rfc-code --label llama-rfc
+bin/bench-qwen4 llama-dflash --prompt english --trial 0 --label llama-dflash-english
+bin/bench-qwen4 dflash --prompt english --trial 0 --label hamaguri-dflash-english
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)

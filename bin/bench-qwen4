@@ -1,19 +1,56 @@
 #!/usr/bin/env ruby
 require 'optparse'
 require 'fileutils'
+require 'json'
+require 'open3'
+require 'tmpdir'
+
+# Run one cold completion through llama.cpp's DFlash2 server implementation.
+def llama_dflash(env, cmd, request, out, log)
+  Dir.mktmpdir('hamaguri-llama') do |dir|
+    socket = File.join(dir,'server.sock')
+    pid = Process.spawn(env,*cmd,'--host',socket,out:log,err:log)
+    child = Process.detach(pid)
+    begin
+      curl = ['curl','--silent','--show-error','--fail-with-body','--unix-socket',socket]
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC)+180
+      until system(*curl,'--max-time','2','http://localhost/health',out:File::NULL,err:File::NULL)
+        raise 'llama-server exited during startup' if child.join(0.2)
+        raise 'llama-server startup timed out' if Process.clock_gettime(Process::CLOCK_MONOTONIC)>deadline
+      end
+      body,err,status = Open3.capture3(*curl,'-H','Content-Type: application/json','--data-binary','@-',
+                                       'http://localhost/completion',stdin_data:JSON.generate(request))
+      raise "llama-server completion failed: #{err} #{body[0,500]}" unless status.success?
+      result = JSON.parse(body)
+      out.write(result.fetch('content'))
+      timing = result.fetch('timings')
+      log.puts "llama.cpp timings #{timing.to_json}"
+      raise 'llama.cpp did not report draft proposals' unless timing.fetch('draft_n',0).positive?
+    ensure
+      begin
+        Process.kill('TERM',pid) if child.alive?
+        Process.kill('KILL',pid) unless child.join(10)
+      rescue Errno::ESRCH
+        # The server exited before the signal.
+      ensure
+        child.join
+      end
+    end
+  end
+end
 
 root = File.expand_path('..', __dir__)
 options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
-  o.banner = 'Usage: bin/bench-qwen4 ordinary|dflash|verify [options]'
+  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|verify [options]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
   o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
   o.on('--draft FILE', 'Prepared DFlash2 GGUF') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
-  o.on('--profile MODE', %w[full last 2 4 8], 'Ordinary prefill: full or last. Verifier: 2, 4 or 8 rows') { |v| options[:profile] = v }
+  o.on('--profile MODE', %w[full last] + ('2'..'8').to_a, 'Ordinary prefill: full or last. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -25,14 +62,14 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 mode = ARGV.shift
-abort parser.to_s unless %w[ordinary dflash verify].include?(mode) && ARGV.empty?
+abort parser.to_s unless %w[ordinary llama dflash llama-dflash verify].include?(mode) && ARGV.empty?
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
 abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
 abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || mode == 'verify')
 abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
-abort '--draft applies to dflash' if options[:draft] && mode != 'dflash'
+abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && mode == 'verify'
 prompt = case name
          when 'english','python'
@@ -51,7 +88,7 @@ end
 if (profile = options[:profile])
   if mode == 'ordinary' && %w[full last].include?(profile)
     env['HAMAGURI_PROFILE_PROMPT'] = profile
-  elsif mode == 'verify' && %w[2 4 8].include?(profile)
+  elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
     abort 'Choose full or last for ordinary, or a window width for verify'
@@ -60,17 +97,43 @@ end
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)
+draft = options.fetch(:draft,File.join(root,'build/iterate/draft-q8-head.gguf')) if %w[dflash llama-dflash].include?(mode)
 args = case mode
        when 'ordinary' then ['bin/qwen4-completion', options[:model], prompt, limit.to_s]
+       when 'llama'
+         cmd = ['../3p/llama.cpp/build/vulkan/bin/llama-completion','-m',options[:model],'-bf',prompt,
+                '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
+                '-ctk','q8_0','-ctv','q8_0','-c',env.fetch('HAMAGURI_CONTEXT'),'--temp',env.fetch('HAMAGURI_TEMP'),
+                '--top-k',env.fetch('HAMAGURI_TOP_K'),'--top-p',env.fetch('HAMAGURI_TOP_P'),'--min-p','0',
+                '--repeat-penalty','1','--seed',env.fetch('HAMAGURI_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
+         cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
+         cmd
        when 'verify' then ['bin/bench-qwen4-verifier', options[:model], prompt]
+       when 'llama-dflash'
+         cmd = [File.join(root,'../3p/llama.cpp/build/vulkan/bin/llama-server'),'-m',options[:model],'-md',draft,
+                '--spec-type','draft-dflash2','--spec-draft-n-max','7','--spec-draft-n-min','0',
+                '--spec-draft-p-min','0.35','--spec-draft-sampling',env.fetch('HAMAGURI_TEMP').to_f.zero? ? 'greedy' : 'probabilistic',
+                '-ngl','99','-ngld','99','-ctk','q8_0','-ctv','q8_0','-ctkd','f16','-ctvd','f16',
+                '-c',env.fetch('HAMAGURI_CONTEXT'),'-np','1','--no-warmup','--offline']
+         cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
+         cmd
        when 'dflash'
-         draft = options.fetch(:draft,File.join(root,'build/iterate/draft-q8-head.gguf'))
          ['bin/qwen4-dflash2',options[:model],draft,prompt,limit.to_s]
        end
 files = [options[:model],prompt,options[:expect]]
-files << args[2] if mode == 'dflash'
+files << draft if draft
 files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
-exec(env,*args,chdir:root) unless options[:label]
+if mode == 'llama-dflash'
+  request = {prompt:File.read(prompt),n_predict:limit,temperature:env.fetch('HAMAGURI_TEMP').to_f,
+             top_k:env.fetch('HAMAGURI_TOP_K').to_i,top_p:env.fetch('HAMAGURI_TOP_P').to_f,min_p:0,
+             repeat_penalty:1,seed:env.fetch('HAMAGURI_SEED').to_i,cache_prompt:false}
+  unless options[:label]
+    llama_dflash(env,args,request,$stdout,$stderr)
+    exit
+  end
+elsif !options[:label]
+  exec(env,*args,chdir:root)
+end
 dir = File.join(root,'build/iterate')
 FileUtils.mkdir_p(dir)
 base = File.join(dir,options[:label])
@@ -78,10 +141,16 @@ if options[:expect] && [base+'.txt',base+'.log'].any? { |f| File.exist?(f) && Fi
   abort 'Choose a different label to preserve the expected output file'
 end
 puts "Writing #{base}.txt and #{base}.log"
-abort "Benchmark failed. See #{base}.log" unless system(env,*args,chdir:root,out:base+'.txt',err:base+'.log')
+if mode == 'llama-dflash'
+  File.open(base+'.txt','w') do |out|
+    File.open(base+'.log','w') { |log| llama_dflash(env,args,request,out,log) }
+  end
+else
+  abort "Benchmark failed. See #{base}.log" unless system(env,*args,chdir:root,out:base+'.txt',err:base+'.log')
+end
 if options[:expect]
   abort "Output differs from #{options[:expect]}" unless FileUtils.compare_file(base+'.txt',options[:expect])
   puts "Output matches #{options[:expect]}"
 end
 log = mode == 'verify' ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings') || line.include?('eval time =') || line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
