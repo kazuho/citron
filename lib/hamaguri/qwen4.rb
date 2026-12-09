@@ -567,6 +567,20 @@ module Hamaguri
     def next_token(id) = tokens([id])
 
     def tokens(ids)
+      rows = ple_rows(ids)
+      [@main.gather(ids,@copies),@shard.gather(rows)]
+    end
+
+    def write_inputs(active,ids)
+      rows = ple_rows(ids)
+      graph,_,arena = active.first
+      @main.gather(ids,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
+      active.each do |g,_,dst|
+        @shard.gather(rows) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+      end
+    end
+
+    def ple_rows(ids)
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
       rows = []
       ids.each do |id|
@@ -581,8 +595,9 @@ module Hamaguri
         end
         advance_history(id)
       end
-      [@main.gather(ids,@copies),@shard.gather(rows)]
+      rows
     end
+    private :ple_rows
 
     def advance_history(id)
       @history.unshift(id).pop

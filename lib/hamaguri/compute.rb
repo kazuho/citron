@@ -54,8 +54,7 @@ module Hamaguri
         pointer(offset,length)[0,length] = value
       end
 
-      private
-
+      # Validate the entire transfer span before a native producer writes into it.
       def pointer(offset, length)
         ptr = Compute.hm_transfer_address(@ctx, offset, length)
         raise RangeError, 'access outside host transfer ranges' if ptr.null?

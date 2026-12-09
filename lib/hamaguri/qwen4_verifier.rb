@@ -303,13 +303,11 @@ module Hamaguri
 
     def forward(ids,mode,head,checkpoint:false)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      data,ple = @embedding.tokens(ids)
+      @embedding.write_inputs(@active,ids)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
-      @active.first.last[@active.first.first.input*4,data.bytesize] = data
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
-        arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
       end
       run(mode,head,checkpoint:checkpoint)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH

@@ -61,12 +61,10 @@ begin
     widths << [tail,Hamaguri::Qwen4CompletionGraph::TAIL_MODE] if batch > tail
     widths.each do |width, mode|
       while width > 1 && pos+width < ids.size
-        data, ple = embedding.tokens(ids.slice(pos,width))
-        active.first.last[graphs.first.input*4,data.bytesize] = data
+        embedding.write_inputs(active,ids.slice(pos,width))
         positions = (pos...pos+width).to_a.pack('L<*')
         active[0...-1].each do |g,_,arena|
           arena[g.position*4,positions.bytesize] = positions
-          arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
         end
         Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain,active.size-1,mode))
         collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
@@ -81,12 +79,10 @@ begin
     id = ids[pos]
     first = last = nil
     loop do
-      input, ple = embedding.next_token(id)
-      active.first.last[graphs.first.input*4,input.bytesize] = input
+      embedding.write_inputs(active,[id])
       position = [pos].pack('L<')
       active.each do |g,_,arena|
         arena[g.position*4,4] = position
-        arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
       end
       pos += 1
       Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))

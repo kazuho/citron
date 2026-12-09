@@ -79,7 +79,8 @@ module Hamaguri
       end
 
       def gather(ids,copies=1)
-        data = "\0" * (ids.size*copies*@cols*4)
+        bytes = ids.size*copies*@cols*4
+        data = block_given? ? yield(bytes) : "\0" * bytes
         ids = ids.pack('L*')
         status = Weights.hm_gather_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,copies,data)
         raise RangeError, 'invalid embedding row or type' unless status.zero?
