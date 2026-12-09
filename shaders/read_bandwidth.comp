@@ -1,0 +1,20 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uvec4 data[]; };
+layout(push_constant) uniform Params { uint outputs; } p;
+shared uint sums[256];
+
+void main() {
+    uint group=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x;
+    uvec4 sum=uvec4(0);
+    for(uint i=0;i<16;i++) sum+=data[group*4096+256*i+lane];
+    uint wave=subgroupAdd(sum.x+sum.y+sum.z+sum.w);
+    if(subgroupElect()) sums[gl_SubgroupID]=wave;
+    barrier();
+    if(lane==0) {
+        uint total=0;
+        for(uint s=0;s<gl_NumSubgroups;s++) total+=sums[s];
+        data[p.outputs+group]=uvec4(total,0,0,0);
+    }
+}

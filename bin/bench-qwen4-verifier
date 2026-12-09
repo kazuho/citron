@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/qwen4_verifier'
+require 'digest'
+$stdout.sync = true
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+def median(xs) = xs.sort[xs.size/2]
+
+abort "usage: #{$0} MODEL.gguf PROMPT.txt" unless ARGV.size == 2
+path,prompt = ARGV
+model = Hamaguri::GGUF.new(path)
+vocab = Vocab.hm_vocab_open(path)
+abort 'vocabulary unavailable' if vocab.null?
+begin
+  ids = Vocab.tokens(vocab,File.binread(prompt))
+  suffix = Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 20)
+ensure
+  Vocab.hm_vocab_close(vocab)
+end
+capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT',262144))
+widths = [1,2,4,8]
+cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
+reference = []
+Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
+  puts v.device
+  start = clock
+  v.prefill(ids)
+  secs = clock-start
+  puts "prefill %d tokens, %.3f s, %.2f tokens/s" % [ids.size,secs,ids.size/secs]
+  offset = 0
+  cases.each do |width,keep|
+    rows = []
+    keep.times { |i| rows << v.step(suffix[offset+i]) }
+    next_row = v.step(suffix[offset+keep])
+    reference << [rows,next_row,Digest::SHA256.digest(v.audit_logits)]
+    offset += keep+1
+  end
+end
+Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
+  v.prefill(ids)
+  widths.each do |width|
+    tokens = suffix.first(width)
+    times = Array.new(13) do
+      start = clock
+      v.verify(tokens)
+      verified = clock
+      v.commit(0)
+      [1000*(verified-start),1000*(clock-verified)]
+    end.drop(2)
+    verify,restore = times.transpose.map { |xs| median(xs) }
+    puts "width %d checkpoint + verification %.3f ms, restore %.3f ms, all-accepted ceiling %.2f tokens/s" %
+      [width,verify,restore,width*1000/verify]
+  end
+  offset = 0
+  cases.each_with_index do |(width,keep),n|
+    expected,next_row,digest = reference[n]
+    # Deliberately make the rejected suffix different from the subsequent replay.
+    candidates = suffix.slice(offset,keep) + suffix.slice(offset+32,width-keep)
+    rows = v.verify(candidates)
+    abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
+    v.commit(keep)
+    abort 'position mismatch' unless v.position == ids.size+offset+keep
+    row = v.step(suffix[offset+keep])
+    abort "rollback mismatch at width #{width}, keep #{keep}" unless row==next_row && Digest::SHA256.digest(v.audit_logits)==digest
+    offset += keep+1
+  end
+  steps = suffix.first(21).map do |id|
+    start = clock
+    v.step(id)
+    1000*(clock-start)
+  end
+  puts "ordinary scalar step %.3f ms, active packed weights %.3f GB, effective weight read %.1f GB/s" %
+    [median(steps),v.active_weight_bytes/1e9,v.active_weight_bytes/median(steps)/1e6]
+  puts "#{cases.size} accepted-prefix cases matched sequential candidate rows and full next-token logits"
+end

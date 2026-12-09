@@ -26,7 +26,8 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd, decode_cmd, prompt_cmd;
+    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[5];
+    int recording_extra;
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -255,7 +256,7 @@ void hm_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
 }
 
 void hm_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
-    int timed = (c->profile_prompt == (c->prompt_cmd != VK_NULL_HANDLE)) && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
+    int timed = !c->recording_extra && (c->profile_prompt == (c->prompt_cmd != VK_NULL_HANDLE)) && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
@@ -380,10 +381,38 @@ int hm_begin_prompt(Compute *c) {
     return rc;
 }
 
+// Extra reusable schedules share the resident arena (verification widths and
+// state copies). Each chain submission selects the same slot in every group.
+int hm_begin_extra(Compute *c, unsigned slot) {
+    if (slot >= 5 || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!c->decode_cmd) c->decode_cmd = c->cmd;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &c->extra[slot]);
+    if (rc != VK_SUCCESS) return rc;
+    c->cmd = c->extra[slot];
+    c->recording_extra = 1;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    return vkBeginCommandBuffer(c->cmd, &begin);
+}
+
+void hm_local_copy(Compute *c, unsigned src, unsigned dst, unsigned bytes) {
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBufferCopy copy = {src, dst, bytes};
+    vkCmdCopyBuffer(c->cmd, c->local_buffer, c->local_buffer, 1, &copy);
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+}
+
 int hm_run_chain(Compute **groups, uint32_t count, int prompt) {
-    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!count || prompt < 0 || prompt > 6) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[count];
-    for (uint32_t i = 0; i < count; ++i) cmds[i] = prompt ? groups[i]->prompt_cmd : (groups[i]->decode_cmd ? groups[i]->decode_cmd : groups[i]->cmd);
+    for (uint32_t i = 0; i < count; ++i) {
+        Compute *c = groups[i];
+        cmds[i] = prompt >= 2 ? c->extra[prompt-2] : prompt == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
+        if (!cmds[i]) return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
     VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
     return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;

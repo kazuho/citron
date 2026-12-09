@@ -1,0 +1,198 @@
+require_relative 'qwen4'
+require_relative 'vocab'
+
+module Hamaguri
+  # All widths share a single set of weights, KV caches and recurrent state.
+  class Qwen4VerifierGraph < Qwen4
+    WIDTH_MODES = {1=>0, 2=>2, 4=>3, 8=>4}.freeze
+    SAVE = 5
+    RESTORE = 6
+    attr_reader :raw_logits, :vocab_size
+
+    def initialize(*args, **kwargs)
+      super
+      @copies = @zero.map { |src,words| [src,reserve(words),words] }
+    end
+
+    # One ideal read per used tensor element, using the resident tile format.
+    # Routed matrices contribute only the selected slices of the expert axis.
+    def active_weight_bytes
+      @weights.values.sum do |_,t,expand|
+        elements = t.dims.reduce(:*)
+        elements = elements / t.dims.last * meta('expert_used_count') if t.name.end_with?('_exps.weight')
+        tile = tile_formats[t.type]
+        tile ? elements / 32 * tile.last * 4 : elements * (expand ? 2 : 4)
+      end
+    end
+
+    private
+
+    def select_output(greedy)
+      @raw_logits, @vocab_size = @output, @output_size
+      super
+    end
+
+    def matrix_prompt_enabled? = false
+
+    def build_prompt_schedule
+      max_batch = @batch
+      raise 'verifier needs storage for at least eight rows' if max_batch < 8
+      super
+      main = [@prompt_base,@prompt_params,@prompt_dispatches]
+      @verify = {}
+      WIDTH_MODES.each_key do |width|
+        next if width == 1
+        @batch = width
+        @expert_order = nil
+        if width == max_batch
+          @verify[width] = main
+        else
+          super
+          @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
+        end
+      end
+      @batch = max_batch
+      @prompt_base,@prompt_params,@prompt_dispatches = main
+    end
+
+    def upload_extra_parameters(arena)
+      @verify.each_value { |base,data,_| arena[base*4,data.bytesize] = data }
+    end
+
+    def record_extra_schedules(ctx, previous, readback)
+      @verify.each do |width,(_,_,dispatches)|
+        Compute.check(Compute.hm_begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
+        if previous
+          Compute.hm_link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
+        else
+          Compute.hm_input(ctx, @input*4, width*input_width*4)
+        end
+        Compute.hm_input(ctx, @position*4, width*4)
+        extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, width*words*4) }
+        dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
+        Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
+        Compute.check(Compute.hm_finish(ctx))
+      end
+      [SAVE,RESTORE].each do |mode|
+        Compute.check(Compute.hm_begin_extra(ctx,mode-2))
+        @copies.each do |live,saved,words|
+          src,dst = mode == SAVE ? [live,saved] : [saved,live]
+          Compute.hm_local_copy(ctx,src*4,dst*4,words*4)
+        end
+        # Only the explicit logits audit submits SAVE on the output head.
+        Compute.hm_output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
+        Compute.check(Compute.hm_finish(ctx))
+      end
+    end
+  end
+
+  class Qwen4Verifier
+    attr_reader :position, :device
+
+    def self.open(model, capacity, candidates: 20, &work)
+      raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
+      raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
+      layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:32) }
+      groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
+      embedding = Qwen4Embedding.new(model)
+      bind = lambda do |active,device|
+        if active.size == groups.size
+          work.call(new(active,embedding,capacity,candidates,device))
+        else
+          g = groups.fetch(active.size)
+          prev = [active.last[1],active.last[0].output] unless active.empty?
+          g.run(resident:true,previous:prev,readback:g==groups.last) do |ctx,arena,name|
+            bind.call(active+[[g,ctx,arena]],name)
+          end
+        end
+      end
+      bind.call([],nil)
+    ensure
+      embedding&.close
+    end
+
+    def initialize(active, embedding, capacity, candidates, device)
+      @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
+      @chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
+      @position = 0
+    end
+
+    def active_weight_bytes = @active.sum { |g,_,_| g.active_weight_bytes }
+
+    def prefill(ids)
+      raise 'pending verification' if @pending
+      raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      ids.each_slice(32) do |chunk|
+        if chunk.size == 32
+          forward(chunk,1,false)
+        else
+          chunk.each { |id| forward([id],0,false) }
+        end
+      end
+    end
+
+    # Rows describe the distribution AFTER each input (anchor first). Keep
+    # the sampled replacement or bonus pending as the next round's anchor.
+    def verify(ids)
+      raise 'pending verification' if @pending
+      mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
+      raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
+      run(Qwen4VerifierGraph::SAVE,false)
+      @pending = [@position,@embedding.checkpoint,ids.dup]
+      forward(ids,mode,true)
+    end
+
+    def commit(count)
+      raise 'no pending verification' unless @pending
+      pos, history, ids = @pending
+      raise RangeError, 'invalid accepted prefix' unless count.between?(0,ids.size)
+      if count < ids.size
+        run(Qwen4VerifierGraph::RESTORE,false)
+        @position = pos
+        @embedding.restore(history)
+        # KV and pooled-key rows are indexed by absolute position. The causal
+        # bound hides the discarded suffix until new tokens overwrite it.
+        count.times { |i| forward([ids[i]],0,false) }
+      end
+      @pending = nil
+    end
+
+    def step(id)
+      raise 'pending verification' if @pending
+      forward([id],0,true).first
+    end
+
+    # Read the complete vocabulary after a scalar step for parity checks.
+    def audit_logits
+      graph,ctx,arena = @active.last
+      Compute.check(Compute.hm_run_chain([ctx.to_i].pack('J'),1,Qwen4VerifierGraph::SAVE))
+      arena[graph.raw_logits*4,graph.vocab_size*4]
+    end
+
+    private
+
+    def run(mode,head)
+      Compute.check(Compute.hm_run_chain(@chain,head ? @active.size : @active.size-1,mode))
+    end
+
+    def forward(ids,mode,head)
+      raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
+      xs, rows = ids.map { |id| @embedding.next_token(id) }.transpose
+      data,ple = xs.join,rows.join
+      positions = (@position...@position+ids.size).to_a.pack('L<*')
+      @active.first.last[@active.first.first.input*4,data.bytesize] = data
+      @active.each do |g,_,arena|
+        next if !head && g==@active.last.first
+        arena[g.position*4,positions.bytesize] = positions
+        arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
+      end
+      run(mode,head)
+      @position += ids.size
+      return unless head
+      graph,_,arena = @active.last
+      bytes = @candidates*8
+      ids.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+    end
+  end
+end

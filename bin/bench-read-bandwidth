@@ -1,0 +1,24 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/compute'
+vk = Hamaguri::Compute
+bytes = 512*1024**2
+groups = bytes/65536
+vk.open(bytes+groups*16,File.expand_path('../build/read_bandwidth.spv',__dir__)) do |ctx,arena|
+  puts vk.hm_device_name(ctx).to_s
+  chunk = Random.new(42).bytes(1024**2)
+  (0...bytes).step(chunk.size) { |at| arena[at,chunk.size] = chunk }
+  expected = (chunk.unpack('L<*').sum*(bytes/chunk.size)) & 0xffffffff
+  vk.check(vk.hm_upload(ctx))
+  vk.hm_record(ctx,0,[bytes/16].pack('L').ljust(64,"\0"),groups)
+  vk.hm_output(ctx,bytes,groups*16)
+  vk.check(vk.hm_finish(ctx))
+  times = Array.new(41) do
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    vk.check(vk.hm_run(ctx))
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)-start
+  end.drop(5)
+  actual = arena[bytes,groups*16].unpack('L<*').each_slice(4).sum(&:first) & 0xffffffff
+  abort 'read checksum mismatch' unless actual == expected
+  puts "512 MiB device-local sequential read, checksum verified, median %.1f GB/s (includes submission and checksum readback)" %
+    (bytes/times.sort[times.size/2]/1e9)
+end

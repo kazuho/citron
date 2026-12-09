@@ -89,6 +89,7 @@ module Hamaguri
           end
           arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params
         end
+        upload_extra_parameters(arena)
         File.open(@model.path, 'rb') do |io|
           @weights.each_value do |offset, t, expand|
             Weights.load(io, t, arena + offset * 4, expand, tile_words: tile_formats[t.type]&.last)
@@ -134,6 +135,7 @@ module Hamaguri
           Compute.hm_output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.hm_finish(ctx))
         end
+        record_extra_schedules(ctx, previous, readback) if resident
         yield ctx, arena, name
       end
     end
@@ -173,6 +175,9 @@ module Hamaguri
       @output_size = 1
     end
 
+    def upload_extra_parameters(arena); end
+    def record_extra_schedules(ctx, previous, readback); end
+    def matrix_prompt_enabled? = true
     def tile_formats = TILES
     def input_width = @emb
     def extra_inputs = []
@@ -337,7 +342,7 @@ module Hamaguri
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
-      matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      matrix_prompt = matrix_prompt_enabled? && selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       # The matrix prompt uses its own windowed partials. Only scalar decode
       # needs this buffer when there is no 16-position prompt replay.
       if @grouped_decode && (matrix_prompt || @batch == 1)
