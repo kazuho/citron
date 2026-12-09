@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=40;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#include "tile_dot.glsl"
+
+// Four groups of 32 lanes each own two output rows. Reuse both weight blocks
+// for sixteen positions and reuse each quantized activation for both rows.
+void main() {
+    uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint token=16*(group%gl_NumWorkGroups.y);
+    uint row=8*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/32;
+    uint blocks=p.cols/32, lane=gl_LocalInvocationIndex%32;
+    vec2 sums[16];
+    [[unroll]] for(uint t=0;t<16;t++) sums[t]=vec2(0);
+    for(uint k=lane;k<blocks;k+=32) {
+        QuantBlock a,b;
+        load_quant_block(p.a,first_format-32,row*blocks+k,a);
+        load_quant_block(p.a,first_format-32,(row+4)*blocks+k,b);
+        [[unroll]] for(uint t=0;t<16;t++) {
+            uint q=p.qx+((token+t)*blocks+k)*10;
+            float scale=uintBitsToFloat(w[q]);
+            sums[t].x+=quant_dot(a,first_format-32,q,scale);
+            sums[t].y+=quant_dot(b,first_format-32,q,scale);
+        }
+    }
+    [[unroll]] for(uint t=0;t<16;t++) {
+        vec2 value=subgroupClusteredAdd(sums[t],32);
+        if(lane==0) {
+            uint i=(token+t)*p.rows+row;
+            if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
+            if(p.residual!=0) value+=uintBitsToFloat(uvec2(w[p.residual+i],w[p.residual+i+4]));
+            w[p.outvec+i]=floatBitsToUint(value.x);
+            w[p.outvec+i+4]=floatBitsToUint(value.y);
+        }
+    }
+}

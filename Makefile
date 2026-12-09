@@ -165,3 +165,8 @@ all: build/qwen4_cutoff.spv
 
 build/qwen4_cutoff.spv: shaders/qwen4_cutoff.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/qwen4_projection_prompt.spv
+
+build/qwen4_projection_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

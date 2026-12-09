@@ -155,7 +155,16 @@ module Hamaguri
         @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
         return
       end
-      return super unless groups.is_a?(Array)
+      unless groups.is_a?(Array)
+        first, second = @variants.key(kernel)
+        # Each workgroup covers eight output channels and sixteen prompt positions.
+        if @batch >= 64 && args[3] >= 1024 && groups.even? && first.between?(32, 255) && second.zero?
+          projection = prompt_kernel('qwen4_projection_prompt', [first, second])
+          @prompt_dispatches << [projection, args.pack('L16'), groups/2, @batch/16]
+          return
+        end
+        return super
+      end
       if @expert_order
         if args[13].zero?
           sort = [37,args[10],@expert_order,@batch*args[14],@expert_tile,@ordered_jobs]
