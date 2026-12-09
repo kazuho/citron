@@ -1,0 +1,146 @@
+#!/usr/bin/env ruby
+require 'digest'
+require 'tmpdir'
+require_relative '../lib/hamaguri/qwen4'
+require_relative '../lib/hamaguri/vocab'
+
+# Capture exactly what the gate/up shader consumes before the next operation
+# reuses either input buffer. Only the prefix ending at block 7 needs to run.
+class RoutingCapture < Hamaguri::Qwen4
+  attr_reader :ranges
+
+  def extra_transfer_ranges
+    weight = @weights['blk.7.ffn_gate_exps.weight']&.first
+    return [] unless weight
+    op = @prompt_dispatches.find do |kernel,params,*|
+      @prompt_kernels.key(kernel)&.first == 'qwen4_expert_tile4' && params.unpack1('L',offset:16) == weight
+    end
+    raise 'missing block 7 gate and up dispatch' unless op
+    @capture_params = op[1]
+    args = @capture_params.unpack('L16')
+    @ranges = [[args[10],@batch*args[14]], [args[1],@batch*args[3]/32*10]]
+  end
+
+  def record_grid(ctx,kernel,params,groups,batch)
+    if params.equal?(@capture_params)
+      @ranges.each { |addr,words| Hamaguri::Compute.hm_output(ctx,addr*4,words*4) }
+    end
+    super
+  end
+end
+
+def capture(model, tokens)
+  embedding = Hamaguri::Qwen4Embedding.new(model)
+  a,b = [0,4].map { |i| RoutingCapture.new(model,i...i+4,65536,batch:256) }
+  captured = [String.new(encoding:Encoding::BINARY),String.new(encoding:Encoding::BINARY)]
+  a.run(resident:true,readback:false) do |ctx_a,mem_a,device|
+    warn device
+    b.run(resident:true,previous:[ctx_a,a.output],readback:false) do |ctx_b,mem_b,_|
+      chain = [ctx_a.to_i,ctx_b.to_i].pack('J*')
+      tokens.each_slice(256).with_index do |chunk,i|
+        input,ple = embedding.tokens(chunk)
+        mem_a[a.input*4,input.bytesize] = input
+        positions = (256*i...256*(i+1)).to_a.pack('L*')
+        [[a,mem_a],[b,mem_b]].each do |graph,mem|
+          mem[graph.position*4,positions.bytesize] = positions
+          mem[graph.ple_input*4,ple.bytesize] = ple if graph.ple_input
+        end
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain,2,1))
+        b.ranges.each_with_index { |(addr,words),j| captured[j] << mem_b[addr*4,words*4] }
+      end
+    end
+  end
+  [captured.first.unpack('L*'),captured.last]
+ensure
+  embedding&.close
+end
+
+def ordered_jobs(ids, used, experts, chunk, tile)
+  order = []
+  grids = []
+  ids.each_slice(chunk*used).with_index do |jobs,i|
+    start = order.size
+    by_expert = Array.new(experts) { [] }
+    jobs.each_with_index { |expert,j| by_expert.fetch(expert) << i*chunk*used+j }
+    by_expert.each do |assigned|
+      order.concat(assigned)
+      order.concat([0xffffffff] * (-assigned.size % tile))
+    end
+    grids << [start,(order.size-start)/tile]
+  end
+  [order,grids]
+end
+
+def replay(model, ids, input, chunk, tile, shader)
+  vk = Hamaguri::Compute
+  gate,up = %w[gate up].map { |name| model.tensors.fetch("blk.7.ffn_#{name}_exps.weight") }
+  raise 'expected matching IQ3_S experts' unless [gate,up].all? { |t| t.type == 'IQ3_S' && t.dims == gate.dims }
+  cols,rows,experts = gate.dims
+  used = model.metadata.fetch('qwen4exp.expert_used_count')
+  order,grids = ordered_jobs(ids,used,experts,chunk,tile)
+  tables = File.binread('build/iq-tables.bin')
+  stride = Hamaguri::Weights.row_size(gate)*rows/4
+  xi = tables.bytesize/4
+  idbase = xi+input.bytesize/4
+  w0 = idbase+ids.size
+  w1 = w0+stride*experts
+  index = w1+stride*experts
+  output = index+order.size
+  output_bytes = ids.size*rows*4
+  vk.open(output*4+output_bytes,'build/prepare.spv') do |ctx,mem|
+    raise 'expected RX 7900 XTX' unless vk.hm_device_name(ctx).to_s.include?('7900 XTX')
+    format = Hamaguri::Qwen4::QWEN4_TILES.fetch(gate.type).first
+    vk.check(vk.hm_add_variant(ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))
+    [[0,tables],[xi,input],[idbase,ids.pack('L*')],[index,order.pack('L*')]].each do |addr,data|
+      mem[addr*4,data.bytesize] = data
+    end
+    File.open(model.path,'rb') do |io|
+      [[gate,w0],[up,w1]].each { |t,addr| Hamaguri::Weights.load(io,t,mem+addr*4,false,tile_words: :compact) }
+    end
+    vk.check(vk.hm_upload(ctx))
+    grids.each do |start,n|
+      params = [0,xi,output,cols,w0,w1,0,0,0,rows,idbase,stride,stride,0,used,index+start]
+      vk.hm_record_grid(ctx,1,params.pack('L16'),rows/4,n,1)
+    end
+    vk.hm_output(ctx,output*4,output_bytes)
+    vk.check(vk.hm_finish(ctx))
+    times = Array.new(8) do
+      vk.check(vk.hm_run(ctx))
+      buf = "\0"*(8*grids.size)
+      raise 'missing timestamps' unless vk.hm_last_times(ctx,buf,grids.size) == grids.size
+      buf.unpack('d*').sum
+    end
+    digest = Digest::SHA256.hexdigest(mem[output*4,output_bytes])
+    puts '%5d tokens, %2d rows/tile, %d/%d assignments, %.2f ms, %s' %
+         [chunk,tile,ids.size,order.size,times.last(5).sort[2],digest]
+    digest
+  end
+end
+
+abort "usage: #{$0} MODEL.gguf PROMPT.txt" unless ARGV.size == 2
+model = Hamaguri::GGUF.new(File.expand_path(ARGV[0]))
+vocab = Vocab.hm_vocab_open(model.path)
+abort 'could not load vocabulary' if vocab.null?
+begin
+  tokens = Vocab.tokens(vocab,File.binread(ARGV[1])).first(8192)
+ensure
+  Vocab.hm_vocab_close(vocab)
+end
+abort 'expected at least 8192 prompt tokens' unless tokens.size == 8192
+Dir.chdir(File.expand_path('..',__dir__))
+ids,input = capture(model,tokens)
+ENV['HAMAGURI_PROFILE'] = '1'
+Dir.mktmpdir do |dir|
+  reference = nil
+  [[256,4],[512,8],[8192,4],[8192,8],[8192,16],[8192,32]].each do |chunk,tile|
+    spv = "build/qwen4_expert_tile#{tile}.spv"
+    unless File.file?(spv)
+      spv = File.join(dir,"tile#{tile}.spv")
+      system('glslc','--target-env=vulkan1.3','-O','-DEXPERT_TILE',"-DTOKEN_TILE=#{tile}",
+             'shaders/tile_matvec.comp','-o',spv,exception:true)
+    end
+    digest = replay(model,ids,input,chunk,tile,File.binread(spv))
+    reference ||= digest
+    raise 'routed output changed' unless reference == digest
+  end
+end

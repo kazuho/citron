@@ -10,6 +10,7 @@ On one RX 7900 XTX, both runners processed the same 53,145-token RFC 9113 and H2
 |---|---:|---:|
 | Hamaguri before changing the projection, 256 | 37.410 | 1,421 |
 | Hamaguri with the tiled projection, 256, two runs | 34.170 / 34.513 | 1,555 / 1,540 |
+| Hamaguri with eight routed rows per tile, 512 and a 32-token tail, two runs | 31.356 / 31.717 | 1,695 / 1,676 |
 | llama.cpp, default logical batch 2,048 | 28.364 | 1,874 |
 | llama.cpp, logical and physical batch both 256 | 37.089 | 1,433 |
 
@@ -18,6 +19,33 @@ The new large single-matrix projection assigns two output channels to each group
 A separate four-routed-row prototype wrote the quantized SwiGLU result straight from the gate/up workgroup to the down projection’s input. It reproduced the C output. In instrumented runs the routed projections plus activation preparation totaled 45.01 ms with fusion and 45.28 ms with separate preparation. First-token time was 34.345 versus 34.486 s. That difference falls within the observed spread in ordinary runs, so the production path keeps separate preparation. [Strata’s grouped intermediate](https://github.com/zacharyblasczyk/Strata/blob/80f10c765f5be2245b2740b103349a2310dcad93/engine/src/prefill/prefill.cpp#L7126-L7142)
 
 The full prose prompt produced its previous 1,209-token answer, and the DFlash2 runner produced its previous 368-token C answer. On Strata’s frozen English trial zero, the ordinary runner read 65,024 tokens in 41.987 s (1,549 input tokens/s) and reproduced all 256 output tokens. Strata-rdna3 publishes 6,916 input tokens/s at approximately 64k on one 7900 XTX, about 4.47 times this Hamaguri trial. It used UD-Q4_K_M and reports an aggregate. [Strata results and method](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork) · [Prefill implementation comparison](../qwen-vulkan-implementation-plan.md#strata-prefill-on-the-7900-xtx-and-rtx-5090)
+
+## Routing batch size and matrix throughput
+
+Ordinary generation groups up to eight layers in one Vulkan arena so they reuse the same token-local storage. Intermediate layer outputs can be recycled after their last consumer. The diagnostic runner can still retain them. At 512 input tokens per batch the routed projections reuse each compact weight tile across eight assignments. When fewer than 512 tokens remain, the runner processes exact groups of 32 and leaves the final positions for scalar replay. This preserves causal and recurrent state without padding. For a 262,144-token allocation the target arenas fell from 17.609 to 17.471 GiB and host transfer buffers grew from 10.01 to 20.01 MiB. Resident weights remained at 13.060 GiB. [Prompt runner](../bin/qwen4-completion) · [Arena and tail schedule](../lib/hamaguri/qwen4_completion.rb)
+
+| Ordinary prefill on one 7900 XTX | Input tokens | Time to first output (s) | Input tokens/s | Verified continuation |
+|---|---:|---:|---:|---|
+| RFC and H2O C prompt | 53,145 | 31.356 / 31.717 | 1,695 / 1,676 | 302 tokens, byte-identical |
+| RFC and H2O prose prompt | 53,140 | 31.956 | 1,663 | 1,209 tokens, byte-identical |
+| Strata frozen English trial zero | 65,024 | 37.032 | 1,756 | 256 tokens, byte-identical |
+
+The English trial used greedy decoding and a 65,536-token allocation. Its device arenas measured 14.774 GiB. The previous 256-token implementation read this prompt at 1,549 tokens/s. The new rate is 25.4% of the fork’s published 6,916 input tokens/s aggregate at approximately 64k with UD-Q4_K_M. The two RFC runs used temperature 1 and seed 42. All three checks compare the complete text with the matching previous Hamaguri output. A separate DFlash2 regression run reproduced its own 368-token C answer. To run the current defaults with the reproduction commands below, unset `HAMAGURI_PREFILL_BATCH` after the exports. [RDNA3 configuration and benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+
+In a timestamped 512-token batch near position 53k, the two dense and shared-expert projection kernels totaled 91.65 ms. Routed projections took 59.28 ms, sparse attention took 48.83 ms, index scoring took 21.84 ms and attention merge took 14.54 ms. The 5,900 input tokens/s target allows 86.78 ms per 512 tokens. The fork’s 6,916 rate allows 74.03 ms. Dense and shared projections alone exceed both budgets. Sparse attention, index scoring and merge together take another 85.22 ms. These stage timings describe one late batch. The throughput table measures the full prompt.
+
+A separate GPU replay captured block 7’s eight expert IDs and Q8 input for each of the first 8,192 RFC tokens. It evaluated that layer’s actual IQ3_S gate and up weights and SwiGLU on all 65,536 assignments, with the same work split into different routing batches. Times are medians of the last five of eight warm GPU replays, summed across dispatches. They exclude constructing the expert order, transfers and readback. All integer-dot configurations produced the same 33,554,432 float32 values bit for bit. Run `bin/bench-qwen4-expert-prefill "$model" build/qwen4/code.prompt` to capture the routing and replay all six configurations. [GPU replay](../bin/bench-qwen4-expert-prefill)
+
+| Routing batch | Assigned rows per tile | Actual / padded assignments | Gate, up and SwiGLU (ms) |
+|---:|---:|---:|---:|
+| 256 | 4 | 65,536 / 72,456 | 20.43 |
+| 512 | 8 | 65,536 / 75,568 | 14.47 |
+| 8,192 | 4 | 65,536 / 65,928 | 18.57 |
+| 8,192 | 8 | 65,536 / 66,400 | 13.24 |
+| 8,192 | 16 | 65,536 / 67,632 | 11.16 |
+| 8,192 | 32 | 65,536 / 69,920 | 11.83 |
+
+Two experimental FP16 WMMA kernels expanded IQ3_S tiles only in workgroup memory and accumulated gate/up in FP32. On the same 8,192-token replay, a 32-row tile took 44.74 ms with relative L2 error 0.0301% against the integer-dot outputs. A 128-row tile took 24.72 ms with relative L2 error 0.144%. These timings cover this layer and kernel layout. Production uses the integer-dot path. [Strata’s RDNA3 expert implementation](https://github.com/nicejunjie/Strata-rdna3/blob/05397852a/src/prefill/moe_fused_iq.cu#L1348-L1363)
 
 ## Compact target on the RX 7900 XTX
 
