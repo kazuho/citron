@@ -37,7 +37,8 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
     add = wave32 ? :hm_add_wave32_variant : :hm_add_variant
     vk.check(vk.public_send(add,ctx,code,code.bytesize,2,[pattern,shift].pack('L2')))
     vk.check(vk.hm_begin_extra(ctx,i-1)) unless i.zero?
-    passes = pattern==4 ? 1<<shift : 1
+    # Match dispatch counts between the local and whole-allocation passes.
+    passes = deferred && pattern!=0 ? 1<<shift : 1
     per_pass = groups/passes
     passes.times do |phase|
       args = [bytes/16,phase,phase*per_pass].pack('L3').ljust(64,"\0")
@@ -49,6 +50,7 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
   end
   chain = [ctx.to_i].pack('J')
   samples = Array.new(modes.size) { [] }
+  subgroups = Array.new(modes.size)
   41.times do |round|
     modes.each_index.to_a.shuffle(random:rng).each do |i|
       start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -60,14 +62,16 @@ vk.open(bytes+groups*16,shader) do |ctx,arena|
         actual = checks.sum(&:first) & 0xffffffff
         abort "checksum mismatch for #{patterns[i].first}" unless actual == expected
         waves = checks.map { |v| v[1] }.uniq
-        abort "lane sweep requires wave32, observed #{waves.inspect}" if wave32 && waves != [32]
+        abort "varying subgroup sizes: #{waves.inspect}" unless waves.size==1
+        subgroups[i] = waves.first
+        abort "requested wave32, observed #{waves.inspect}" if wave32 && waves != [32]
         puts "subgroup #{waves.join(',')}, 512 MiB device-local reads, submission and checksum readback included" if round.zero? && i.zero?
       end
     end
   end
   samples.each_with_index do |times,i|
     rates = times.map { |sec| bytes/sec/1e9 }.sort
-    puts "%-40s %7.1f GB/s (quartiles %.1f, %.1f), checksum verified" %
-      [patterns[i].first,rates[rates.size/2],rates[rates.size/4],rates[3*rates.size/4]]
+    puts "%-40s %7.1f GB/s (quartiles %.1f, %.1f), wave%d, checksum verified" %
+      [patterns[i].first,rates[rates.size/2],rates[rates.size/4],rates[3*rates.size/4],subgroups[i]]
   end
 end

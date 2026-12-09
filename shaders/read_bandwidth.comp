@@ -20,7 +20,7 @@ void main() {
         // then successive instructions fill the holes before the next tile.
         for(uint i=0;i<64;i++) {
             uint at=(i>>shift)*(gl_SubgroupSize*width)+rank*width+(i%width);
-            value+=words[group*16384+team*(64*gl_SubgroupSize)+at];
+            value+=words[(p.output_group+group)*16384+team*(64*gl_SubgroupSize)+at];
         }
     } else if(pattern==2) {
         // Eight equal regions. Hold each lane's region fixed across the scan.

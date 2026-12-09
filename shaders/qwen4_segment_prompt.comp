@@ -2,7 +2,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
-layout(local_size_x=128) in;
+#ifndef GROUP_LANES
+#define GROUP_LANES 128
+#endif
+layout(local_size_x=GROUP_LANES) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=304;
 layout(constant_id=1) const uint second_format=48;
@@ -25,7 +28,7 @@ void main() {
     uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
     uint fmt=(first_format&255u)-32,uf=second_format-32;
     uint width=second_format==0 ? 16 : 32;
-    uint step=128/width,lane=gl_LocalInvocationIndex%width,blocks=p.cols/32;
+    uint step=GROUP_LANES/width,lane=gl_LocalInvocationIndex%width,blocks=p.cols/32;
     uint row=gl_WorkGroupID.x*(2*step)+gl_LocalInvocationIndex/width;
     // Each pair holds the two output rows computed by this lane cluster.
     QuantBlock a0,b0,u0,v0,a1,b1,u1,v1;

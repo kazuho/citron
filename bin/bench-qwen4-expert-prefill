@@ -83,7 +83,7 @@ def ordered_jobs(ids, used, experts, chunk, tile, segmented)
   [order,grids]
 end
 
-def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmented: false)
+def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmented: false, lanes: 128, wave32: false)
   vk = Hamaguri::Compute
   gate,up = %w[gate up].map { |name| model.tensors.fetch("blk.7.ffn_#{name}_exps.weight") }
   raise 'expected matching IQ3_S experts' unless [gate,up].all? { |t| t.type == 'IQ3_S' && t.dims == gate.dims }
@@ -102,7 +102,8 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
   vk.open(output*4+output_bytes,'build/prepare.spv') do |ctx,mem|
     raise 'expected RX 7900 XTX' unless vk.hm_device_name(ctx).to_s.include?('7900 XTX')
     format = Hamaguri::Qwen4::QWEN4_TILES.fetch(gate.type).first
-    vk.check(vk.hm_add_variant(ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))
+    add = wave32 ? :hm_add_wave32_variant : :hm_add_variant
+    vk.check(vk.public_send(add,ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))
     [[0,tables],[xi,input],[idbase,ids.pack('L*')],[index,order.pack('L*')]].each do |addr,data|
       mem[addr*4,data.bytesize] = data
     end
@@ -112,7 +113,7 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
     vk.check(vk.hm_upload(ctx))
     grids.each do |start,n|
       params = [0,xi,output,cols,w0,w1,0,0,0,rows,idbase,stride,stride,0,used,index+start]
-      vk.hm_record_grid(ctx,1,params.pack('L16'),rows/(4*rows_per_cluster),n,1)
+      vk.hm_record_grid(ctx,1,params.pack('L16'),rows/((lanes/32)*rows_per_cluster),n,1)
     end
     vk.hm_output(ctx,output*4,output_bytes)
     vk.check(vk.hm_finish(ctx))
@@ -129,7 +130,8 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
   end
 end
 
-abort "usage: #{$0} MODEL.gguf PROMPT.txt" unless ARGV.size == 2
+read_sweep = ARGV.delete('--read-sweep')
+abort "usage: #{$0} MODEL.gguf PROMPT.txt [--read-sweep]" unless ARGV.size == 2
 model = Hamaguri::GGUF.new(File.expand_path(ARGV[0]))
 vocab = Vocab.hm_vocab_open(model.path)
 abort 'could not load vocabulary' if vocab.null?
@@ -144,6 +146,20 @@ ids,input = capture(model,tokens)
 ENV['HAMAGURI_PROFILE'] = '1'
 Dir.mktmpdir do |dir|
   reference = nil
+  if read_sweep
+    reference = replay(model,ids,input,768,16,File.binread('build/qwen4_routed16_prompt.spv'),rows_per_cluster:2)
+    [128,64,256].each do |lanes|
+      spv = File.join(dir,"segment#{lanes}.spv")
+      system('glslc','--target-env=vulkan1.3','-O',"-DGROUP_LANES=#{lanes}",
+             'shaders/qwen4_segment_prompt.comp','-o',spv,exception:true)
+      [false,true].each do |wave32|
+        print "segment #{lanes} lanes, subgroup #{wave32 ? '32' : 'default'}: "
+        digest = replay(model,ids,input,768,64,File.binread(spv),rows_per_cluster:2,segmented:true,lanes:lanes,wave32:wave32)
+        raise 'expert output changed' unless digest == reference
+      end
+    end
+    next
+  end
   [[256,4],[512,8],[768,16],[8192,4],[8192,8],[8192,16],[8192,32]].each do |chunk,tile|
     spv = "build/qwen4_expert_tile#{tile}.spv"
     unless File.file?(spv)
