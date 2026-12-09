@@ -2,6 +2,14 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
+Run the ordinary target, DFlash2 or the rollback check through the same benchmark driver. The English and Python presets select the frozen 65,024-token inputs and greedy sampling. The RFC presets use the 262,144-token allocation and seed 42. A label saves the generated text and timing log under `build/iterate`. Use `--expect FILE` to compare the answer byte for byte.
+
+```sh
+bin/bench-qwen4 ordinary --prompt rfc-code --label rfc-ordinary
+bin/bench-qwen4 dflash --prompt python --trial 1 --label python-r1
+bin/bench-qwen4 verify --prompt rfc-code --label rollback
+```
+
 ## Same-card comparison with Strata-rdna3
 
 Both engines processed the frozen English trial-zero prompt on this RX 7900 XTX with a 65,536-token allocation and Q8 K/V. Hamaguri used the original GGUF shards, a 768-token prefill batch and ordinary greedy decode. Its time covers 65,024 input tokens through first output. Strata used eight chunks of up to 8,192 tokens and timed the first 65,023 input tokens. Each Hamaguri run generated 256 tokens. The timed Strata runs finished prefill and stopped in verification. A repeat with HIP graph replay completed generation on both quants, but produced incoherent continuations and accepted only 0 of 22 IQ3 or 5 of 92 Q4 proposals. The reference timings in this table establish prompt-path cost only. They do not establish output parity or a local emitted-token target. [Strata-rdna3 revision and published benchmark](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)

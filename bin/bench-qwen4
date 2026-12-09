@@ -1,0 +1,77 @@
+#!/usr/bin/env ruby
+require 'optparse'
+require 'fileutils'
+
+root = File.expand_path('..', __dir__)
+options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
+            prompt: 'rfc-code', trial: 0 }
+parser = OptionParser.new do |o|
+  o.banner = 'Usage: bin/bench-qwen4 ordinary|dflash|verify [options]'
+  o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
+  o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
+  o.on('--draft FILE', 'Prepared DFlash2 GGUF') { |v| options[:draft] = File.expand_path(v) }
+  o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
+  o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
+  o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
+  o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
+  o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
+  o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
+  o.on('-h', '--help') { puts o; exit }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{parser}"
+end
+mode = ARGV.shift
+abort parser.to_s unless %w[ordinary dflash verify].include?(mode) && ARGV.empty?
+name = options[:prompt]
+frozen = %w[english python].include?(name)
+abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
+abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
+abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || mode == 'verify')
+abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
+abort '--draft applies to dflash' if options[:draft] && mode != 'dflash'
+abort '--limit applies to generation commands' if options[:limit] && mode == 'verify'
+prompt = case name
+         when 'english','python'
+           suffix = options[:trial].zero? ? '' : "-r#{options[:trial]}"
+           File.join(root,"build/verifier/strata-#{name == 'python' ? 'code' : name}#{suffix}.prompt")
+         when 'rfc-code','rfc-prose'
+           File.join(root,"build/qwen4/#{name.delete_prefix('rfc-')}.prompt")
+         else File.expand_path(name)
+         end
+env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
+defaults = frozen ? [65536,0] : [262144,1]
+%w[CONTEXT TEMP SEED TOP_K TOP_P].zip([*defaults,42,20,0.95]).each do |key,value|
+  var = "HAMAGURI_#{key}"
+  env[var] = ENV.fetch(var,value.to_s)
+end
+env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
+default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
+limit = options.fetch(:limit,default_limit)
+args = case mode
+       when 'ordinary' then ['bin/qwen4-completion', options[:model], prompt, limit.to_s]
+       when 'verify' then ['bin/bench-qwen4-verifier', options[:model], prompt]
+       when 'dflash'
+         draft = options.fetch(:draft,File.join(root,'build/iterate/draft-q8-head.gguf'))
+         ['bin/qwen4-dflash2',options[:model],draft,prompt,limit.to_s]
+       end
+files = [options[:model],prompt,options[:expect]]
+files << args[2] if mode == 'dflash'
+files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
+exec(env,*args,chdir:root) unless options[:label]
+dir = File.join(root,'build/iterate')
+FileUtils.mkdir_p(dir)
+base = File.join(dir,options[:label])
+if options[:expect] && [base+'.txt',base+'.log'].any? { |f| File.exist?(f) && File.identical?(f,options[:expect]) }
+  abort 'Choose a different label to preserve the expected output file'
+end
+puts "Writing #{base}.txt and #{base}.log"
+abort "Benchmark failed. See #{base}.log" unless system(env,*args,chdir:root,out:base+'.txt',err:base+'.log')
+if options[:expect]
+  abort "Output differs from #{options[:expect]}" unless FileUtils.compare_file(base+'.txt',options[:expect])
+  puts "Output matches #{options[:expect]}"
+end
+log = mode == 'verify' ? base+'.txt' : base+'.log'
+File.foreach(log) { |line| puts line if line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
