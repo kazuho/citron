@@ -150,7 +150,13 @@ module Hamaguri
       sums = Hash.new(0.0)
       buf.unpack('d*').first(count).each_with_index do |ms, i|
         kernel, _, params = @dispatches[i]
-        label = kernel.zero? ? "decode_op_#{params.first}" : KERNELS.fetch(kernel, "projection")
+        label = if kernel.zero?
+                  "decode_op_#{params.first}"
+                elsif kernel == 1 && @grouped_decode
+                  'decode_attention'
+                else
+                  KERNELS.fetch(kernel, "projection")
+                end
         sums[label] += ms
       end
       sums

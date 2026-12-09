@@ -74,7 +74,7 @@ module Hamaguri
     end
 
     def projection_workspace
-      chunk = 1024
+      chunk = @matrix_partials.empty? ? 1024 : 2048
       splits_k = 4
       return unless @batch >= 64 && @batch % 64 == 0
       mats = @dispatches.select { |k,_,_| k >= KERNELS.size }
@@ -83,7 +83,15 @@ module Hamaguri
       @words = (@words+15) & ~15
       stage_x = reserve(@batch*cols/2)
       stage_w = reserve(mats.map { |_,g,args| [g*4,chunk].min*args[3]*(args[5].zero? ? 1 : 2)/2 }.max)
-      stage_y = reserve(@batch*chunk*2*splits_k)
+      # Projection results are consumed before attention dispatches begin.
+      # Reuse the attention partials for split-K sums when the aligned span fits.
+      partial = @matrix_partials.values.first&.first
+      words = @batch * chunk * 2 * splits_k
+      stage_y = if partial && @strides.fetch(partial) * @partial_slots.fetch(partial) >= words + 15
+                  (partial + 15) & ~15
+                else
+                  reserve(words)
+                end
       [chunk,splits_k,stage_x,stage_w,stage_y]
     end
 
