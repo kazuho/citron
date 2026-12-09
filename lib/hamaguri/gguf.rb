@@ -16,7 +16,7 @@ module Hamaguri
         count, keys = read(16).unpack('Q<2')
         keys.times do
           key = string
-          @metadata[key] = value(number(4))
+          @metadata[key] = value(number(4), keep_array: key.start_with?('qwen4exp.'))
         end
         count.times do
           name = string
@@ -46,12 +46,13 @@ module Hamaguri
       read(number(10))
     end
 
-    def value(type)
+    def value(type, keep_array: false)
       return string if type == 8
       return number(type) unless type == 9
 
       element = number(4)
       length = number(10)
+      return read(length * SIZES.fetch(element)).unpack(FORMATS.fetch(element) + '*') if keep_array && element != 8
       if element == 8
         length.times do
           bytes = number(10)

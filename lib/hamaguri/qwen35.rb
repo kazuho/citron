@@ -36,13 +36,13 @@ module Hamaguri
       @eps = bits(meta('attention.layer_norm_rms_epsilon'))
       @capacity = capacity
       @position = alloc(1)
-      @input = alloc(@emb)
+      @input = alloc(input_width)
       @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
-      @output_size = @emb
+      @output_size = input_width
       if logits
         @output_size = model.tensors.fetch('output.weight').dims.last
         @layer = nil
-        @output = matrix('output', prepared_norm(@output, 'output_norm').last)
+        @output = matrix('output', head_input(@output))
         if greedy
           blocks = (@output_size + 255) / 256
           values, ids = alloc(blocks), alloc(blocks)
@@ -71,6 +71,7 @@ module Hamaguri
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
       paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
       paths[1] = File.expand_path('../../build/decode_attention.spv', __dir__) if @grouped_decode
+      paths[0] = File.expand_path("../../build/#{decode_shader}.spv", __dir__)
       Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
@@ -107,11 +108,12 @@ module Hamaguri
         if resident
           Compute.check(Compute.hm_upload(ctx))
           if previous
-            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @emb * 4)
+            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
           else
-            Compute.hm_input(ctx, @input * 4, @emb * 4)
+            Compute.hm_input(ctx, @input * 4, input_width * 4)
           end
           Compute.hm_input(ctx, @position * 4, 4)
+          extra_inputs.each { |addr, words| Compute.hm_input(ctx, addr * 4, words * 4) }
         end
         @dispatches.each do |kernel, groups, params|
           record_grid(ctx, kernel, params.pack('L16'), groups, 1)
@@ -121,9 +123,9 @@ module Hamaguri
         if @batch > 1
           Compute.check(Compute.hm_begin_prompt(ctx))
           if previous
-            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @batch * @emb * 4)
+            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @batch * input_width * 4)
           else
-            Compute.hm_input(ctx, @input * 4, @batch * @emb * 4)
+            Compute.hm_input(ctx, @input * 4, @batch * input_width * 4)
           end
           Compute.hm_input(ctx, @position * 4, @batch * 4)
           @prompt_dispatches.each do |kernel, params, groups, batch|
@@ -133,7 +135,7 @@ module Hamaguri
         end
         if last_prompt_lane
           Compute.check(Compute.hm_begin_prompt(ctx))
-          Compute.hm_link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, @emb * 4)
+          Compute.hm_link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, input_width * 4)
           @dispatches.each do |kernel, groups, params|
             record_grid(ctx, kernel, params.pack('L16'), groups, 1)
           end
@@ -168,6 +170,11 @@ module Hamaguri
       x, depth = groups
       Compute.hm_record_grid(ctx, kernel, params, x, batch, depth || 1)
     end
+
+    def input_width = @emb
+    def extra_inputs = []
+    def decode_shader = 'decode'
+    def head_input(x) = prepared_norm(x, 'output_norm').last
 
     def bits(x) = [x].pack('e').unpack1('L<')
     def meta(key) = @model.metadata.fetch("qwen35.#{key}")
@@ -209,7 +216,7 @@ module Hamaguri
         if tile
           cols, rows = t.dims
           raise "unaligned tile matrix #{name}" unless cols % 256 == 0 && rows % 4 == 0
-          bytes = cols * rows / 32 * tile.last * 4
+          bytes = t.dims.reduce(:*) / 32 * tile.last * 4
         else
           bytes = t.dims.reduce(:*) * (expand ? 2 : 4)
         end

@@ -111,3 +111,8 @@ all: build/decode_attention.spv
 
 build/decode_attention.spv: shaders/decode_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/decode_qwen4.spv
+
+build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN4 -O $< -o $@

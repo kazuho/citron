@@ -34,7 +34,7 @@ void norm() {
     float ss = 0;
     for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
     float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
-    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+t));
+    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
 }
 void convolution() {
     if (idx >= p.e) return;
@@ -297,7 +297,13 @@ void argmax() {
     }
     if(lane==0) { put(p.b+row,candidates[0]); w[p.c+row]=expert_ids[0]; }
 }
+#ifdef QWEN4
+#include "qwen4_ops.glsl"
+#endif
 void execute_token() {
+#ifdef QWEN4
+    if(p.op>=21) { qwen4_op(); return; }
+#endif
     switch(p.op) {
     case 0: norm(); break;
     case 1: convolution(); break;

@@ -8,6 +8,7 @@ module Hamaguri
     dlload File.join(llama, 'bin/libggml-base.so'), File.expand_path('../../build/libpack.so', __dir__)
     extern 'void hm_pack_tiles(int, void *, void *, int, int)'
     extern 'size_t ggml_row_size(int, int64_t)'
+    extern 'void ggml_bf16_to_fp32_row(void *, void *, int64_t)'
     extern 'void ggml_fp32_to_fp16_row(void *, void *, int64_t)'
     GGUF::TYPES.grep(/^(Q[2-68]_K|IQ|Q8_0)/).each do |type|
       extern "void dequantize_row_#{type.downcase.sub('_k', '_K')}(void *, void *, int64_t)"
@@ -25,15 +26,15 @@ module Hamaguri
 
     def self.load(io, tensor, dest, expand, tile_words: nil)
       io.seek(tensor.offset)
-      cols, rows = tensor.dims
-      rows ||= 1
+      cols = tensor.dims.first
+      rows = tensor.dims.drop(1).reduce(1, :*)
       stride = row_size(tensor)
       # Amortize parallel tile packing across a few MiB of input per read.
       weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
       chunk = [1, weights_per_chunk / cols].max
       chunk = [4, chunk / 4 * 4].max if tile_words
       if expand
-        convert = method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
+        convert = decoder(tensor)
         floats = Fiddle::Pointer.malloc(chunk * cols * 4, Fiddle::RUBY_FREE)
       end
       buffer = String.new(encoding: Encoding::BINARY)
@@ -51,12 +52,17 @@ module Hamaguri
       end
     end
 
+    def self.decoder(tensor)
+      return method(:ggml_bf16_to_fp32_row) if tensor.type == 'BF16'
+      method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
+    end
+
     def self.embedding(io, tensor, token)
       raise RangeError unless token.between?(0, tensor.dims[1] - 1)
       size = row_size(tensor)
       io.seek(tensor.offset + token * size)
       result = "\0" * (tensor.dims.first * 4)
-      public_send("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}", read_exact(io, size), result, tensor.dims.first)
+      decoder(tensor).call(read_exact(io, size), result, tensor.dims.first)
       result
     end
   end
