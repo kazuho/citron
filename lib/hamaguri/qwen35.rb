@@ -198,6 +198,7 @@ module Hamaguri
     def upload_extra_parameters(arena); end
     def record_extra_schedules(ctx, previous, readback); end
     def matrix_prompt_enabled? = true
+    def attention_workspace(stride, slots) = reserve(stride*slots)
     def tile_formats = TILES
     def input_width = @emb
     def extra_inputs = []
@@ -219,14 +220,14 @@ module Hamaguri
     # Addresses above the Vulkan arena limit identify batch-local scratch until
     # both command schedules have been built, including per-token offsets.
     TEMP_BASE = 1 << 31
-    def alloc(words)
+    def alloc(words, rows: @batch)
       if @batch >= 64
         offset = @next_temporary
-        @temporary[offset] = words * @batch
-        @next_temporary += words * @batch
+        @temporary[offset] = words * rows
+        @next_temporary += words * rows
         raise RangeError, 'temporary layout exceeds uint32' if @next_temporary >= 2**32
       else
-        offset = reserve(words * @batch)
+        offset = reserve(words * rows)
       end
       @strides[offset] = words
       offset
@@ -374,7 +375,7 @@ module Hamaguri
         stride = heads * ((@capacity + 63) / 64) * (dim + 2)
         slots = 1
       end
-      partial = reserve(stride * slots)
+      partial = attention_workspace(stride,slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots
       if matrix_prompt

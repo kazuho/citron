@@ -3,9 +3,14 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+#ifdef PROMPT
+layout(push_constant) uniform Params { uint scores,selected,last,position,keep,stride,first; } p;
+shared uint coarse[8][256], greater_count;
+#else
 layout(push_constant) uniform Params {
     uint op,scores,selected,last,position,keep,tile_bins,cutoff;
 } p;
+#endif
 
 shared uint waves[32],histogram[64],candidates[1024];
 shared uint bucket,count,rank_in_bucket,threshold,tail;
@@ -23,15 +28,30 @@ uint prefix_count(uint count) {
 }
 
 void main() {
-    uint len=w[p.position]+1,n=len/4;
-    if(lane==0) w[p.last]=4*min(n,p.keep)+len%4-1;
+    uint token=0, scores=p.scores, selected=p.selected;
+#ifdef PROMPT
+    token=p.first+gl_WorkGroupID.x;
+    scores+=gl_WorkGroupID.x*p.stride;
+    selected+=token*(p.keep+1);
+#endif
+    uint len=w[p.position+token]+1,n=len/4;
+    if(lane==0) w[p.last+token]=4*min(n,p.keep)+len%4-1;
     if(n<=p.keep) {
-        for(uint i=lane;i<=n;i+=256) w[p.selected+i]=i;
+        for(uint i=lane;i<=n;i+=256) w[selected+i]=i;
         return;
     }
 
-    uint tiles=(n+511)/512,local=0;
-    for(uint t=0;t<tiles;t++) local+=w[p.tile_bins+256*t+lane];
+    uint local=0;
+#ifdef PROMPT
+    for(uint g=0;g<gl_NumSubgroups;g++) coarse[g][lane]=0;
+    barrier();
+    for(uint i=lane;i<n;i+=256)
+        atomicAdd(coarse[gl_SubgroupID][uint(clamp(int(w[scores+i]>>20)-888,0,255))],1);
+    barrier();
+    for(uint g=0;g<gl_NumSubgroups;g++) local+=coarse[g][lane];
+#else
+    for(uint t=0;t<(n+511)/512;t++) local+=w[p.tile_bins+256*t+lane];
+#endif
     uint prior=prefix_count(local),rank=n-p.keep;
     if(prior<=rank && rank<prior+local) {
         bucket=lane;
@@ -45,7 +65,7 @@ void main() {
     // Compact just the cutoff bin, using one atomic per contributing wave.
     bool compact=count<=1024;
     for(uint base=0;compact && base<n;base+=256) {
-        uint i=base+lane,v=i<n ? w[p.scores+i] : 0;
+        uint i=base+lane,v=i<n ? w[scores+i] : 0;
         bool member=i<n && uint(clamp(int(v>>20)-888,0,255))==bucket;
         uvec4 ballot=subgroupBallot(member);
         uint matches=subgroupBallotBitCount(ballot);
@@ -71,7 +91,7 @@ void main() {
         if(lane<64) histogram[lane]=0;
         barrier();
         for(uint i=lane;i<(compact ? count : n);i+=256) {
-            uint v=compact ? candidates[i] : w[p.scores+i];
+            uint v=compact ? candidates[i] : w[scores+i];
             if((v&mask)==threshold) atomicAdd(histogram[(v>>shift)&63],1);
         }
         barrier();
@@ -86,5 +106,25 @@ void main() {
         mask|=63u<<shift;
         barrier();
     }
-    if(lane==0) { w[p.cutoff]=threshold; w[p.selected+p.keep]=n; }
+#ifdef PROMPT
+    // Emit scores above the cutoff in input order, then as many ties as fit.
+    uint a=n*lane/256,b=n*(lane+1)/256,ng=0,ne=0;
+    for(uint i=a;i<b;i++) {
+        uint v=w[scores+i];
+        ng+=uint(v>threshold);
+        ne+=uint(v==threshold);
+    }
+    uint g=prefix_count(ng);
+    barrier();
+    if(lane==255) greater_count=g+ng;
+    uint e=prefix_count(ne)+greater_count;
+    for(uint i=a;i<b;i++) {
+        uint v=w[scores+i];
+        if(v>threshold) w[selected+g++]=i;
+        else if(v==threshold && e<p.keep) w[selected+e++]=i;
+    }
+#else
+    if(lane==0) w[p.cutoff]=threshold;
+#endif
+    if(lane==0) w[selected+p.keep]=n;
 }

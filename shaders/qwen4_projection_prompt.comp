@@ -8,34 +8,41 @@ layout(constant_id=0) const uint first_format=40;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
 #include "tile_dot.glsl"
 
-// Four groups of 32 lanes each own two output rows. Reuse both weight blocks
+// Groups of 8, 16 or 32 lanes each own two output rows. Reuse both weight blocks
 // for sixteen positions and reuse each quantized activation for both rows.
 void main() {
     uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint token=16*(group%gl_NumWorkGroups.y);
-    uint row=8*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/32;
-    uint blocks=p.cols/32, lane=gl_LocalInvocationIndex%32;
+    uint fmt=(first_format&255u)-32;
+    uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
+    uint step=128/width;
+    uint row=2*step*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/width;
+    uint other=min(row+step,p.rows-1);
+    uint blocks=p.cols/32, lane=gl_LocalInvocationIndex%width;
     vec2 sums[16];
     [[unroll]] for(uint t=0;t<16;t++) sums[t]=vec2(0);
-    for(uint k=lane;k<blocks;k+=32) {
+    for(uint k=lane;k<blocks;k+=width) {
         QuantBlock a,b;
-        load_quant_block(p.a,first_format-32,row*blocks+k,a);
-        load_quant_block(p.a,first_format-32,(row+4)*blocks+k,b);
+        load_quant_block(p.a,fmt,row*blocks+k,a);
+        load_quant_block(p.a,fmt,other*blocks+k,b);
         [[unroll]] for(uint t=0;t<16;t++) {
             uint q=p.qx+((token+t)*blocks+k)*10;
             float scale=uintBitsToFloat(w[q]);
-            sums[t].x+=quant_dot(a,first_format-32,q,scale);
-            sums[t].y+=quant_dot(b,first_format-32,q,scale);
+            sums[t].x+=quant_dot(a,fmt,q,scale);
+            sums[t].y+=quant_dot(b,fmt,q,scale);
         }
     }
     [[unroll]] for(uint t=0;t<16;t++) {
-        vec2 value=subgroupClusteredAdd(sums[t],32);
+        vec2 value;
+        if(width==8) value=subgroupClusteredAdd(sums[t],8);
+        else if(width==16) value=subgroupClusteredAdd(sums[t],16);
+        else value=subgroupClusteredAdd(sums[t],32);
         if(lane==0) {
             uint i=(token+t)*p.rows+row;
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
-            if(p.residual!=0) value+=uintBitsToFloat(uvec2(w[p.residual+i],w[p.residual+i+4]));
+            if(p.residual!=0) value+=uintBitsToFloat(uvec2(w[p.residual+i],w[p.residual+(token+t)*p.rows+other]));
             w[p.outvec+i]=floatBitsToUint(value.x);
-            w[p.outvec+i+4]=floatBitsToUint(value.y);
+            if(row+step<p.rows) w[p.outvec+i+step]=floatBitsToUint(value.y);
         }
     }
 }

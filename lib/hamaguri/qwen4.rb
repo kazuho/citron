@@ -18,7 +18,9 @@ module Hamaguri
     end
 
     def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
-      raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 512' unless batch.between?(1,32) || [64,128,256,512].include?(batch)
+      raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 1024' unless batch.between?(1,32) || [64,128,256,512,1024].include?(batch)
+      @pool_score_grids = {}
+      @attention_workspaces = {}
       @ffns = []
       @ffn_kernels = {}
       @split_ffn = split_ffn
@@ -69,6 +71,19 @@ module Hamaguri
 
     def decode_shader = 'decode_qwen4'
 
+    def temporary_operands(kernel, args)
+      if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
+        # Later score windows still read the queries after the first selector writes.
+        return args + [grid.last[1]]
+      end
+      super
+    end
+
+    def attention_workspace(stride, slots)
+      return super unless @sparse
+      @attention_workspaces[[stride,slots]] ||= reserve(stride*slots)
+    end
+
     def attention_shader = @sparse ? 'qwen4_attention' : super
 
     def prompt_shader(kernel)
@@ -92,7 +107,9 @@ module Hamaguri
 
     def projection_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_tile = if @batch >= 512
+      @expert_tile = if @batch >= 1024
+                       16
+                     elsif @batch >= 512
                        8
                      elsif @batch >= 64
                        4
@@ -136,9 +153,27 @@ module Hamaguri
         @prompt_dispatches << [prompt_kernel('qwen4_router_prompt'),params.pack('L*').ljust(64,"\0"),groups,count/8]
         return
       end
-      if kernel.zero? && args.first == 30 && count >= 32 && first.zero?
-        params = [*args[1,5],@strides.fetch(args[3])]
-        @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),[groups,64].min,count]
+      if kernel.zero? && args.first == 30 && @pool_score_grids.key?(args[3])
+        # Select the pools for each window before the next window reuses its scores.
+        return
+      end
+      if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
+        scores = args[1]
+        slots = @partial_slots.fetch(scores)
+        _,score_groups,score_args = grid
+        (first...first+count).step(slots) do |start|
+          n = [slots,first+count-start].min
+          if n >= 32
+            _,query,pooled,_,position,keep = score_args
+            params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores)]
+            @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),64,n]
+            params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
+            @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
+          else
+            super(0,score_groups,score_args,start,n)
+            super(kernel,groups,args,start,n)
+          end
+        end
         return
       end
       super
@@ -190,10 +225,10 @@ module Hamaguri
       end
       unless groups.is_a?(Array)
         first, second = @variants.key(kernel)
-        # Each workgroup covers eight output channels and sixteen prompt positions.
-        if @batch >= 64 && args[3] >= 1024 && groups.even? && first.between?(32, 255) && second.zero?
+        # Each pair of output rows shares activations across sixteen prompt positions.
+        if @batch >= 64 && (first & 255) >= 32 && second.zero?
           projection = prompt_kernel('qwen4_projection_prompt', [first, second])
-          @prompt_dispatches << [projection, args.pack('L16'), groups/2, @batch/16]
+          @prompt_dispatches << [projection, args.pack('L16'), (groups+1)/2, @batch/16]
           return
         end
         return super
@@ -234,8 +269,11 @@ module Hamaguri
       pooled = reserve(blocks*width/2)
       record(0, 1, 29, k, state(pool*width), pooled, @position, weight('indexer.k_norm.weight').first,
              @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
-      scores = alloc(blocks)
+      slots = [64,@batch].min
+      scores = alloc(blocks,rows:slots)
+      @partial_slots[scores] = slots
       record(0, [(blocks+3)/4,512].min, 30, query, pooled, scores, @position, budget/pool)
+      @pool_score_grids[scores] = @dispatches.last
       selected = alloc(budget/pool+1)
       last = alloc(1)
       tiles = (blocks+511)/512

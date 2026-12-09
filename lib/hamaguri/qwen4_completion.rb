@@ -20,6 +20,8 @@ module Hamaguri
 
     private
 
+    def pinned_temporaries = super - [@input,@output]
+
     # Share weights, KV and token-local buffers across both prompt widths.
     # Each width has its own small set of dispatch parameters and indices.
     def build_prompt_schedule

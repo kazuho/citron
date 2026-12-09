@@ -11,15 +11,20 @@ tiles = (scores.size+511)/512
 bins = position+1
 ranked = bins+tiles*256
 tiles256 = (scores.size+255)/256
-vk.open((ranked+1+2*tiles256)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+prompt_sel = ranked+1+2*tiles256
+prompt_last = prompt_sel+keep+1
+vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.hm_device_name(ctx).to_s
   abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
   puts name
   code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
   vk.check(vk.hm_add_kernel(ctx, code, code.bytesize))
+  prompt_code = File.binread(File.expand_path('../build/qwen4_cutoff_prompt.spv', __dir__))
+  vk.check(vk.hm_add_kernel(ctx, prompt_code, prompt_code.bytesize))
   vk.hm_record(ctx,0,[35,0,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
   vk.hm_record(ctx,1,[31,0,sel,last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
   [39,40].each { |op| vk.hm_record(ctx,0,[op,0,sel,ranked,position,keep].pack('L*').ljust(64,"\0"),tiles256) }
+  vk.hm_record(ctx,2,[0,prompt_sel,prompt_last,position,keep,scores.size,0].pack('L*').ljust(64,"\0"),1)
   vk.check(vk.hm_finish(ctx))
   # Include a cutoff bin too crowded to compact, ends of the coarse histogram
   # and an all-tied array. Verify the exact emitted order as consumed by Q.K.
@@ -39,6 +44,8 @@ vk.open((ranked+1+2*tiles256)*4, File.expand_path('../build/decode_qwen4.spv', _
         expected = above.sort + tied.sort
       end
       abort "wrong selected pools at #{length}" unless actual == expected+[full]
+      abort "wrong prompt pools at #{length}" unless arena[prompt_sel*4,(count+1)*4].unpack('L*') == actual
+      abort "wrong prompt length at #{length}" unless arena[prompt_last*4,4] == arena[last*4,4]
     end
   end
   puts 'pooled top-k ordering and tail matched at eight context lengths on four score distributions'

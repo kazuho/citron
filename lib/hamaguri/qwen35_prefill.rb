@@ -197,6 +197,8 @@ module Hamaguri
       end
     end
 
+    def temporary_operands(_kernel, args) = args
+
     def place_temporaries
       ends = @temporary.map { |addr,size| addr+size }
       addrs = @temporary.keys
@@ -205,8 +207,8 @@ module Hamaguri
         addrs.fetch(ends.bsearch_index { |e| word < e })
       end
       spans = {}
-      @dispatches.each_with_index do |(_, _, args), index|
-        args.each do |arg|
+      @dispatches.each_with_index do |(kernel, _, args), index|
+        temporary_operands(kernel,args).each do |arg|
           if (base_addr = owner.call(arg))
             (spans[base_addr] ||= [index,index])[1] = index
           end
@@ -216,6 +218,9 @@ module Hamaguri
           spans[combined] = [index,index+1] if @temporary.key?(combined)
         end
       end
+      # Inputs are populated before replay and the caller reads the result afterwards.
+      spans.fetch(@input)[0] = 0 if spans.key?(@input)
+      spans.fetch(@output)[1] = @dispatches.size if spans.key?(@output)
       locations = {}
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
