@@ -62,6 +62,20 @@ module Hamaguri
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
     end
 
+    def pinned_temporaries = super + [@tap].compact
+
+    def relocate_extra_inputs(resolve)
+      super
+      @tap = resolve.call(@tap) if @tap
+    end
+
+    def relocate_extra_schedules(resolve)
+      @verify.each_value do |schedule|
+        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      end
+    end
+
     def record_aux_outputs(ctx,width)
       Compute.hm_output(ctx,@tap*4,width*@emb*4) if @tap
     end
@@ -137,16 +151,16 @@ module Hamaguri
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, taps: [], &work)
+    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:32,taps:taps) }
+      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:batch,taps:taps) }
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device))
+          work.call(new(active,embedding,capacity,candidates,device,batch))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -160,8 +174,9 @@ module Hamaguri
       embedding&.close
     end
 
-    def initialize(active, embedding, capacity, candidates, device)
+    def initialize(active, embedding, capacity, candidates, device, batch)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
+      @batch = batch
       @chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
       @position = 0
     end
@@ -171,10 +186,10 @@ module Hamaguri
     def prefill(ids)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
-      ids.each_slice(32) do |chunk|
-        if chunk.size == 32
+      ids.each_slice(@batch) do |chunk|
+        if chunk.size == @batch
           forward(chunk,1,false)
-          yield(@position-32,32) if block_given?
+          yield(@position-@batch,@batch) if block_given?
         else
           chunk.each do |id|
             forward([id],0,false)
@@ -192,19 +207,20 @@ module Hamaguri
 
     # Rows describe the distribution AFTER each input (anchor first). Keep
     # the sampled replacement or bonus pending as the next round's anchor.
-    def verify(ids)
+    def verify(ids, minimum_keep: 0)
       raise 'pending verification' if @pending
       mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
       raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
-      run(Qwen4VerifierGraph::SAVE,false)
-      @pending = [@position,@embedding.checkpoint,ids.dup]
+      raise RangeError, 'invalid minimum prefix' unless minimum_keep.between?(0,ids.size)
+      run(Qwen4VerifierGraph::SAVE,false) if minimum_keep.zero?
+      @pending = [@position,@embedding.checkpoint,ids.dup,minimum_keep]
       forward(ids,mode,true)
     end
 
     def commit(count)
       raise 'no pending verification' unless @pending
-      pos, history, ids = @pending
-      raise RangeError, 'invalid accepted prefix' unless count.between?(0,ids.size)
+      pos, history, ids, minimum_keep = @pending
+      raise RangeError, 'invalid accepted prefix' unless count.between?(minimum_keep,ids.size)
       if count < ids.size
         run(Qwen4VerifierGraph::PREFIX_BASE+count,false)
         @position = pos+count

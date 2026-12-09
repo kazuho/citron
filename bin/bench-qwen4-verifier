@@ -18,10 +18,11 @@ ensure
   Vocab.hm_vocab_close(vocab)
 end
 capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT',262144))
+batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
 widths = [1,2,4,8]
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
-Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
+Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
   puts v.device
   start = clock
   v.prefill(ids)
@@ -36,7 +37,7 @@ Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
     offset += keep+1
   end
 end
-Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
+Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
   v.prefill(ids)
   widths.each do |width|
     tokens = suffix.first(width)

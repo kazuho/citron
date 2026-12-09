@@ -13,7 +13,7 @@ if qwen4
     reader.close
   end
   probes = [64,130,2047,2053,4101]
-  width = 32
+  width = Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH',32))
   implementation = Hamaguri::Qwen4
 else
   embedding = model.tensors.fetch('token_embd.weight')

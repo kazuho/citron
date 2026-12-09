@@ -6,8 +6,13 @@ module Hamaguri
     QWEN4_TILES = TILES.merge('Q5_K' => [11,9], 'Q6_K' => [9,9]).freeze
     attr_reader :ple_input
 
+    def self.prefill_batch(tokens, verifier: false)
+      default = verifier ? 128 : 256
+      Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
+    end
+
     def initialize(*args, candidates: 0, batch: 1, **kwargs)
-      raise ArgumentError, 'batch must be between 1 and 32' unless batch.between?(1,32)
+      raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 512' unless batch.between?(1,32) || [64,128,256,512].include?(batch)
       @candidates = candidates
       super(*args, batch: batch, **kwargs)
     end
@@ -35,6 +40,10 @@ module Hamaguri
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
     def extra_inputs = @ple_input ? [[@ple_input,@emb]] : []
+    def relocate_extra_inputs(resolve)
+      @ple_input = resolve.call(@ple_input) if @ple_input
+    end
+
     def decode_shader = 'decode_qwen4'
 
     def attention_shader = @sparse ? 'qwen4_attention' : super
@@ -60,11 +69,15 @@ module Hamaguri
 
     def projection_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_order = reserve(jobs) if @batch >= 8 && jobs <= 256 && meta('expert_count') == 256
+      @expert_tile = @batch >= 64 ? 4 : 1
+      # Round each expert's run up to a whole tile when ordering the jobs.
+      # Each of the 256 experts may need up to tile-1 padding slots.
+      @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
+      @expert_order = reserve(@ordered_jobs+jobs) if @batch >= 8 && meta('expert_count') == 256
       stride = 4 * meta('ssm.time_step_rank')
       @delta_coefficients = reserve(@batch * stride)
       @strides[@delta_coefficients] = stride
-      super
+      nil
     end
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
@@ -83,7 +96,7 @@ module Hamaguri
     def prompt_op(kernel, groups, args, first, count)
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
-      return if kernel.zero? && args.first == 35
+      return if kernel.zero? && [35,39,40].include?(args.first)
       super
     end
 
@@ -105,13 +118,18 @@ module Hamaguri
       return super unless groups.is_a?(Array)
       if @expert_order
         if args[13].zero?
-          sort = [37,args[10],@expert_order,@batch*args[14]]
+          sort = [37,args[10],@expert_order,@batch*args[14],@expert_tile,@ordered_jobs]
           @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
         end
         first, second = @variants.key(kernel)
-        kernel = prompt_kernel('qwen4_expert_prompt',[first,second])
+        shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
+        kernel = prompt_kernel(shader,[first,second])
         args = args.dup
         args[15] = @expert_order
+        if @expert_tile > 1
+          @prompt_dispatches << [kernel,args.pack('L16'),groups.first,@ordered_jobs/@expert_tile]
+          return
+        end
       end
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
     end
@@ -141,7 +159,10 @@ module Hamaguri
       tiles = (blocks+511)/512
       bins = reserve(tiles*256)
       record(0, tiles, 35, scores, bins, @position, budget/pool)
-      record(0, 1, 31, scores, selected, last, @position, budget/pool, bins)
+      tiles256 = (blocks+255)/256
+      ranked = reserve(1+2*tiles256)
+      record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
+      [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }
       [selected,last,budget+pool-1]
     end
 

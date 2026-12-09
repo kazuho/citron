@@ -141,6 +141,9 @@ void select_pools() {
         mask|=63u<<shift;
         barrier();
     }
+#ifndef PROMPT
+    if(lane==0) { w[p.g]=threshold; w[p.b+keep]=n; }
+#else
     uint start=lane*n/64,end=(lane+1)*n/64,ng=0,ne=0;
     for(uint i=start;i<end;i++) {
         uint s=w[p.a+i]; ng+=uint(s>threshold); ne+=uint(s==threshold);
@@ -162,7 +165,46 @@ void select_pools() {
         if(s>threshold) w[p.b+ng++]=i;
         else if(s==threshold && ne<keep) w[p.b+ne++]=i;
     }
+#endif
 }
+
+#ifndef PROMPT
+// Rank four consecutive pools per lane. Separate workgroups handle 256 pools
+// each so the final scatter can preserve source order across the whole cache.
+void scatter_pools() {
+    uint n=(w[p.d]+1)/4;
+    if(n<=p.e || row*256>=n) return;
+    uint cutoff=w[p.c], start=row*256+4*lane;
+    uint larger=0,ties=0;
+    for(uint i=start;i<min(start+4,n);i++) {
+        uint s=w[p.a+i];
+        larger+=uint(s>cutoff); ties+=uint(s==cutoff);
+    }
+    if(p.op==39) {
+        float g=sum64(float(larger)), e=sum64(float(ties));
+        if(lane==0) { w[p.c+1+2*row]=uint(g); w[p.c+2+2*row]=uint(e); }
+        return;
+    }
+    uint prior=0, prior_ties=0, total=0;
+    for(uint i=lane;i<(n+255)/256;i+=64) {
+        uint g=w[p.c+1+2*i];
+        total+=g;
+        if(i<row) { prior+=g; prior_ties+=w[p.c+2+2*i]; }
+    }
+    prior=uint(sum64(float(prior)));
+    prior_ties=uint(sum64(float(prior_ties)))+uint(sum64(float(total)));
+    prior+=subgroupExclusiveAdd(larger); prior_ties+=subgroupExclusiveAdd(ties);
+    uint g=subgroupAdd(larger), e=subgroupAdd(ties);
+    if(lane==0) { hist[0]=g; hist[1]=e; }
+    barrier();
+    if(lane>=gl_SubgroupSize) { prior+=hist[0]; prior_ties+=hist[1]; }
+    for(uint i=start;i<min(start+4,n);i++) {
+        uint s=w[p.a+i];
+        if(s>cutoff) w[p.b+prior++]=i;
+        else if(s==cutoff && prior_ties<p.e) w[p.b+prior_ties++]=i;
+    }
+}
+#endif
 
 shared float sort_value[256];
 shared uint sort_id[256];
@@ -227,31 +269,28 @@ void route_qwen4() {
 // projections. Every job writes its original output row.
 void order_experts() {
     for(uint i=lane;i<256;i+=64) sort_id[i]=0;
+    if(p.d>1) for(uint i=lane;i<p.e;i+=64) w[p.b+i]=0xffffffffu;
+    memoryBarrierBuffer();
     barrier();
-    uint rank[4];
-    for(uint j=0;64*j+lane<p.c;j++)
-        rank[j]=atomicAdd(sort_id[w[p.a+64*j+lane]],1);
+    for(uint job=lane;job<p.c;job+=64)
+        w[p.b+p.e+job]=atomicAdd(sort_id[w[p.a+job]],1);
+    memoryBarrierBuffer();
     barrier();
     if(lane==0) {
         uint offset=0;
         for(uint i=0;i<256;i++) {
-            uint count=sort_id[i]; sort_id[i]=offset; offset+=count;
+            uint count=sort_id[i]; sort_id[i]=offset; offset+=(count+p.d-1)/p.d*p.d;
         }
     }
     barrier();
-    for(uint j=0;64*j+lane<p.c;j++) {
-        uint job=64*j+lane;
-        w[p.b+sort_id[w[p.a+job]]+rank[j]]=job;
+    for(uint job=lane;job<p.c;job+=64) {
+        w[p.b+sort_id[w[p.a+job]]+w[p.b+p.e+job]]=job;
     }
 }
 void qwen4_op() {
-    if(p.op==38) {
-        if(idx<p.c) {
-            uint a=p.a+idx;
-            put(p.b+idx,0.25*(((readf(a)+readf(a+p.c))+readf(a+2*p.c))+readf(a+3*p.c)));
-        }
-        return;
-    }
+#ifndef PROMPT
+    if(p.op==39 || p.op==40) { scatter_pools(); return; }
+#endif
     if(p.op==37) { order_experts(); return; }
     if(p.op==36) {
         float ss=0;

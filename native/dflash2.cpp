@@ -1,5 +1,6 @@
 #include "llama.h"
 #include "ggml-backend.h"
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -7,6 +8,7 @@ struct Draft {
     llama_model *model = nullptr;
     llama_context *ctx = nullptr;
     llama_batch_ext *batch = nullptr;
+    int window = 0;
     ~Draft() {
         if (batch) llama_batch_ext_free(batch);
         if (ctx) llama_free(ctx);
@@ -27,7 +29,11 @@ extern "C" Draft *hm_draft_open(const char *path, int capacity) {
         llama_model_dflash_selector_top_k(d->model)!=16 || llama_model_n_embd(d->model)!=2048 ||
         llama_model_target_layer_ids_n(d->model)!=5) return nullptr;
     auto cp = llama_context_default_params();
-    cp.n_ctx = capacity;
+    // All five layers of this drafter attend to the same sliding window.
+    // Keep room for the largest incoming batch as well as the live window.
+    d->window = llama_model_n_swa(d->model);
+    if (d->window!=2048 || llama_model_n_layer(d->model)!=5) return nullptr;
+    cp.n_ctx = std::min(capacity,d->window+32);
     cp.n_batch = cp.n_ubatch = 32;
     cp.n_threads = cp.n_threads_batch = 4;
     cp.type_k = cp.type_v = GGML_TYPE_F16;
@@ -44,6 +50,7 @@ extern "C" void hm_draft_close(Draft *d) { delete d; }
 // Only confirmed target features enter the persistent draft K/V cache.
 extern "C" int hm_draft_inject(Draft *d, int pos, int n, const float *features) {
     if (n<1 || n>32) return -1;
+    if (pos>d->window && !llama_memory_seq_rm(llama_get_memory(d->ctx),0,0,pos-d->window)) return -1;
     llama_batch_ext_clear(d->batch);
     for (int i=0;i<n;i++) {
         const llama_pos p[] = {pos+i,pos+i,pos+i,0};

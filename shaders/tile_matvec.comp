@@ -106,7 +106,14 @@ void main() {
     bool expert=(first_format&256u)!=0;
     uint slot=expert ? gl_WorkGroupID.z : 0;
     uint job=token*p.used+slot;
-#ifdef EXPERT_PAIRS
+#ifdef EXPERT_TILE
+    uint jobs[TOKEN_TILE];
+    uint offset=p.order+gl_WorkGroupID.y*TOKEN_TILE;
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) jobs[t]=w[offset+t];
+    if(jobs[0]==0xffffffffu) return;
+    uint expert_id=w[p.ids+jobs[0]];
+    row=(128/width)*gl_WorkGroupID.x+gl_LocalInvocationID.x/width;
+#elif defined(EXPERT_PAIRS)
     uint rank=gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y;
     job=w[p.order+rank];
     uint expert_id=w[p.ids+job], second_job=job;
@@ -132,7 +139,10 @@ void main() {
     for(uint i=lane;i<blocks;i+=width) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-#ifdef EXPERT_PAIRS
+#ifdef EXPERT_TILE
+            if(jobs[t]==0xffffffffu) continue;
+            uint input_row=p.slot_input!=0 ? jobs[t] : jobs[t]/p.used;
+#elif defined(EXPERT_PAIRS)
             if(t!=0 && !paired) continue;
             uint item=t==0 ? job : second_job;
             uint input_row=p.slot_input!=0 ? item : item/p.used;
@@ -147,7 +157,10 @@ void main() {
         }
     }
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-#ifdef EXPERT_PAIRS
+#ifdef EXPERT_TILE
+        if(jobs[t]==0xffffffffu) continue;
+        uint output_row=jobs[t];
+#elif defined(EXPERT_PAIRS)
         if(t!=0 && !paired) continue;
         uint output_row=t==0 ? job : second_job;
 #else

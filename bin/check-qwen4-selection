@@ -9,12 +9,15 @@ scores = Array.new(13301) { rng.rand(1500).to_f }
 sel, last, position = scores.size, scores.size + keep + 1, scores.size + keep + 2
 tiles = (scores.size+511)/512
 bins = position+1
-vk.open((bins+tiles*256)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+ranked = bins+tiles*256
+tiles256 = (scores.size+255)/256
+vk.open((ranked+1+2*tiles256)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.hm_device_name(ctx).to_s
   abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
   puts name
   vk.hm_record(ctx,0,[35,0,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
-  vk.hm_record(ctx,0,[31,0,sel,last,position,keep,bins].pack('L*').ljust(64,"\0"),1)
+  vk.hm_record(ctx,0,[31,0,sel,last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
+  [39,40].each { |op| vk.hm_record(ctx,0,[op,0,sel,ranked,position,keep].pack('L*').ljust(64,"\0"),tiles256) }
   vk.check(vk.hm_finish(ctx))
   # Include a cutoff bin too crowded to compact, ends of the coarse histogram
   # and an all-tied array. Verify the exact emitted order as consumed by Q.K.

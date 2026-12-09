@@ -36,18 +36,27 @@ module Hamaguri
       dist.keys.last
     end
 
-    def self.propose(handle,pos,anchor,width,temp,rng)
+    def self.propose(handle,pos,anchor,width,temp,rng,min_confidence)
       raw = "\0"*(7*272*4)
       raise 'draft block failed' unless hm_draft_lattice(handle,pos,anchor,raw).zero?
       predecessor = 0
-      (width-1).times.map do |i|
+      proposals = []
+      (width-1).times do |i|
         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
         logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
+        # Stop before drawing the next proposal, so all retained draws still
+        # follow the q used by the rejection sampler. In greedy mode use the
+        # untempered distribution for the confidence test.
         q = distribution(ids,logits,temp)
+        if min_confidence.positive?
+          confidence = temp.zero? ? distribution(ids,logits,1.0).values.max : q.values.max
+          break if confidence < min_confidence
+        end
         id = draw(q,rng)
         predecessor = ids.index(id)
-        [id,q]
+        proposals << [id,q]
       end
+      proposals
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from

@@ -35,8 +35,7 @@ begin
   abort 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
   layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
   embedding = Hamaguri::Qwen4Embedding.new(model)
-  batch = Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH',32))
-  abort 'batch must be between 1 and 32' unless batch.between?(1,32)
+  batch = Hamaguri::Qwen4.prefill_batch(ids.size)
   graphs = (0...layers).step(4).map { |i| Hamaguri::Qwen4.new(model, i...[i+4,layers].min, capacity, batch: batch) }
   temp = Float(ENV.fetch('HAMAGURI_TEMP',0))
   top_p = Float(ENV.fetch('HAMAGURI_TOP_P',0.95))

@@ -21,19 +21,32 @@ begin
   width = Integer(ENV.fetch('HAMAGURI_VERIFY_WIDTH',8))
   abort 'invalid sampler settings' unless temp.finite? && temp>=0 && top_p>0 && top_p<=1 && k.between?(1,64)
   abort 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
+  confidence = Float(ENV.fetch('HAMAGURI_DRAFT_CONFIDENCE',0.35))
+  abort 'confidence must be between 0 and 1' unless confidence.between?(0,1)
   seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
+  meta = Hamaguri::GGUF.new(draft).metadata
+  unless meta['dflash.block_size']==8 && meta['dflash.target_feature']=='hc_mixed' &&
+         meta['dflash.attention.sliding_window_pattern']==[1]*5 && meta['dflash.attention.sliding_window']==2048
+    abort 'expected an eight-position DFlash2 draft with five sliding-window layers and hc_mixed features'
+  end
   handle = d.hm_draft_open(draft,capacity)
   raise 'cannot open prepared DFlash2 model on Vulkan' if handle.null?
   taps = d.hm_draft_taps(handle)[0,20].unpack('l<5')
-  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:k,taps:taps) do |v|
-    warn "#{v.device}, DFlash2 width #{width}, target input layers #{taps.join(',')}"
+  batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
+  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:k,taps:taps,batch:batch) do |v|
+    warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
     start = clock
     inject = lambda do |pos,n,features|
       raise 'draft feature injection failed' unless d.hm_draft_inject(handle,pos,n,features).zero?
     end
     v.prefill(ids[0...-1]) do |pos,n|
-      inject.call(pos,n,v.features(n)) if pos+n>ids.size-2048
+      next if pos+n<=ids.size-2048
+      features = v.features(n)
+      (0...n).step(32) do |offset|
+        count = [32,n-offset].min
+        inject.call(pos+offset,count,features.byteslice(offset*40960,count*40960))
+      end
     end
     first_row = v.step(ids.last)
     inject.call(ids.size-1,1,v.features(1))
@@ -57,10 +70,13 @@ begin
         next
       end
       t = clock
-      proposals = d.propose(handle,pos,anchor,width,temp,draft_rng)
+      proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence)
       elapsed[:draft] += clock-t
       t = clock
-      rows = v.verify([anchor]+proposals.map(&:first))
+      block = [anchor]+proposals.map(&:first)
+      lanes = [1,2,4,8].find { |n| n>=block.size }
+      inputs = block + [anchor]*(lanes-block.size)
+      rows = v.verify(inputs, minimum_keep:1).first(block.size)
       good,next_id = d.accept(proposals,rows,temp,top_p,rng)
       elapsed[:verify] += clock-t
       t = clock

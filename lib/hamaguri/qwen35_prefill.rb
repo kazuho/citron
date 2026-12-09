@@ -63,8 +63,10 @@ module Hamaguri
         elsif kernel.zero? && args[0] == 1 && @batch >= 64
           convolve = args.dup
           convolve[0] = 19
+          stride = @strides.fetch(args[1])
+          convolve[6] = stride
           prompt_op(0, groups, convolve, 0, @batch)
-          commit = [20,args[1],args[3],args[5],@position,@batch]
+          commit = [20,args[1],args[3],args[5],@position,@batch,stride]
           @prompt_dispatches << [0, commit.pack('L*').ljust(64, "\0"), groups, 1]
         elsif kernel.zero? && args[0] == 2 && args[10] == 128 && (@batch >= 64 || @capacity >= 1024)
           schedule_delta(args, groups)
@@ -190,11 +192,18 @@ module Hamaguri
     end
 
     def place_temporaries
+      ends = @temporary.map { |addr,size| addr+size }
+      addrs = @temporary.keys
+      owner = lambda do |word|
+        next unless word >= TEMP_BASE && word < @next_temporary
+        addrs.fetch(ends.bsearch_index { |e| word < e })
+      end
       spans = {}
       @dispatches.each_with_index do |(_, _, args), index|
         args.each do |arg|
-          next unless @temporary.key?(arg)
-          (spans[arg] ||= [index,index])[1] = index
+          if (base_addr = owner.call(arg))
+            (spans[base_addr] ||= [index,index])[1] = index
+          end
         end
         if @matrix_partials.key?(args[3])
           combined = @matrix_partials.fetch(args[3]).last
@@ -202,7 +211,7 @@ module Hamaguri
         end
       end
       locations = {}
-      [@position,@input,@output,*@checkpoints.values].uniq.each do |addr|
+      pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end
       base = @words
@@ -221,18 +230,18 @@ module Hamaguri
         locations[addr] = start
         @words = [@words,start+size].max
       end
-      ends = @temporary.map { |addr,size| addr+size }
-      addrs = @temporary.keys
       resolve = lambda do |word|
-        next word unless word >= TEMP_BASE && word < @next_temporary
-        addr = addrs.fetch(ends.bsearch_index { |e| word < e })
+        addr = owner.call(word)
+        next word unless addr
         locations.fetch(addr) + word-addr
       end
       @position,@input,@output = [@position,@input,@output].map(&resolve)
+      relocate_extra_inputs(resolve)
       @checkpoints.transform_values!(&resolve)
       @dispatches.each { |_,_,args| args.map!(&resolve) }
       @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
+      relocate_extra_schedules(resolve)
     end
   end
 end

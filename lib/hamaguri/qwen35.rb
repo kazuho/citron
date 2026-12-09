@@ -178,6 +178,9 @@ module Hamaguri
     end
 
     def record_aux_outputs(ctx,width); end
+    def relocate_extra_inputs(resolve); end
+    def relocate_extra_schedules(resolve); end
+    def pinned_temporaries = [@position,@input,@output,*extra_inputs.map(&:first),*@checkpoints.values]
     def upload_extra_parameters(arena); end
     def record_extra_schedules(ctx, previous, readback); end
     def matrix_prompt_enabled? = true

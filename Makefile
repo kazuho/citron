@@ -142,3 +142,8 @@ all: build/libdflash2.so
 
 build/libdflash2.so: native/dflash2.cpp | build
 	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama -lggml
+
+all: build/qwen4_expert_tile4.spv
+
+build/qwen4_expert_tile4.spv: shaders/tile_matvec.comp | build
+	glslc --target-env=vulkan1.3 -O -DEXPERT_TILE -DTOKEN_TILE=4 $< -o $@

@@ -81,7 +81,7 @@ void prompt_convolution() {
     uint at=p.a+idx, filter_at=p.b+idx*4;
     float val=readf(at)*readf(filter_at+3);
     for(uint i=0;i<3;i++) {
-        float x=token+i<3 ? readf(p.c+idx*3+token+i) : readf(at-(3-i)*p.e);
+        float x=token+i<3 ? readf(p.c+idx*3+token+i) : readf(at-(3-i)*p.f);
         val+=x*readf(filter_at+i);
     }
     put(p.d+idx,silu(val));
@@ -92,7 +92,7 @@ void commit_convolution() {
     uint count=w[p.d+p.e-1]-w[p.d]+1, hist=p.b+idx*3;
     for(uint i=0;i<3;i++) {
         uint t=count+i;
-        w[hist+i]=t<3 ? w[hist+t] : w[p.a+(t-3)*p.c+idx];
+        w[hist+i]=t<3 ? w[hist+t] : w[p.a+(t-3)*p.f+idx];
     }
 }
 // One workgroup owns one value channel and its entire column of recurrent state.
