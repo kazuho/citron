@@ -2,7 +2,90 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
-## Current RX 7900 XTX results at `4d1d9c2`
+## Three-dispatch FFN on the RX 7900 XTX
+
+The target runs the router and all nine expert paths inside a recorded GPU command chain. Every routed gate workgroup selects its expert directly from the scores. Ruby receives the results after the final target layer and output projection. The feed-forward path has three dispatches and two internal GPU barriers per layer. The split control used twelve dispatches. Combining accepted-prefix restoration with the next verification also removes one host wait on a partial acceptance. [Dataflow and tensor dependencies](../qwen-vulkan-implementation-plan.md#qwen4-decode-dataflow)
+
+On the full 53,145-token H2O C prompt, ordinary decode went from 99.57 emitted tokens/s with the split FFN to 112.54 with the three-dispatch path. Both emitted the same 302 tokens to EOS. A four-dispatch intermediate with a separate expert ranking step reached 110.53. DFlash2 emitted the same 368-token C answer as the previous speculative runner at 173.60 tokens/s. The unmodified function compiled and passed all nine window-accounting tests.
+
+| Full-document task | Ordinary input tokens/s | Ordinary emitted tokens/s | DFlash2 input tokens/s | DFlash2 emitted tokens/s |
+|---|---:|---:|---:|---:|
+| RFC explanation | 1,170.4 | 111.94 | 1,152.1 | 135.91 |
+| H2O C function | 1,178.4 | 112.54 | 1,155.8 | 173.60 |
+
+Ordinary prefill used batches of 256 and the verifier used 128. The ordinary prose and code answers matched the split-path controls byte for byte. The two speculative answers also matched their respective pre-change runs. Both decode modes kept temperature 1, top-k 20 and top-p 0.95.
+
+During ordinary C generation, 53 samples of the AMD driver’s GPU-busy and memory-busy percentages, polled every 50 ms from first emission through EOS, had medians of 96% and 39%. During speculative C generation the 42 samples had medians of 89% and 30%. These are device-wide activity counters. The separate streaming benchmark measures bytes per second.
+
+At 53,145 active tokens the new path matched the independent split-path reference on all 13 acceptance and rollback cases, including all 248,320 logits following each case. The median ordinary step was 8.771 ms. Reading 3.084 GB of active packed weights once per step corresponds to 351.6 GB/s, or 51.8% of the measured 678.5 GB/s sequential read bandwidth. The split path measured 312.9 GB/s under the same definition. Effective weight throughput excludes other traffic and does not measure DRAM bytes directly. Eight-position verification plus checkpoint fell from 20.198 to 17.753 ms.
+
+The packed GPU layout expands the 2.292 GB of active GGUF weights to 3.084 GB. The expansion is 545 MB in the non-routed backbone, 155 MB in the output head and 91 MB in the selected routed experts. By format, Q5_K, IQ4_XS and Q6_K account for 250, 229 and 178 MB of that difference. The following single-token bandwidth budget assumes one read per active weight. The compact column uses the GGUF block sizes and includes scale and quantization metadata.
+
+| Ordinary decode goal | Current GPU layout, GB/s | Compact GGUF layout, GB/s |
+|---|---:|---:|
+| 173.6 tokens/s | 535 | 398 |
+| 227.5 tokens/s | 702 | 522 |
+| 269.8 tokens/s | 832 | 619 |
+
+At the measured sequential read rate the weight-only ceilings are 220 and 296 tokens/s respectively. Compact execution would have to unpack those blocks fast enough while also performing routing, recurrence, attention and sampling. The compact column is a feasibility calculation. The measured ordinary runner uses the current GPU layout.
+
+In a separate instrumented scalar step at 53k active tokens, the router and input preparation took 0.418 ms, selecting experts and evaluating their gate/up projections took 0.744 ms, and the down projection and residual took 0.391 ms, summed over all 40 layers. Other matrix projections took 3.453 ms. Together those stages and the other matrix projections took 5.006 ms. The entire target step would have to fit in 4.396 ms for 227.5 tokens/s or 3.706 ms for 269.8.
+
+For a closer comparison with the published decode targets, the replay also uses Strata's frozen English and Python trial-zero prompts, greedy decoding, a 65,536-token allocation and a 256-token generation limit. The locally tokenized 65,024 IDs match each upstream SHA-256, including the reasoning-off chat template. Quantization still differs, and the upstream table uses the median of three trials per cell. [English prompt](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4/english/65024-r0.json) · [Python prompt](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4/code/65024-r0.json)
+
+| Strata trial-zero workload, 65,024 input tokens | Hamaguri ordinary emitted tokens/s | Hamaguri DFlash2 emitted tokens/s | Published Strata emitted tokens/s |
+|---|---:|---:|---:|
+| English guide | 109.58 | 100.25 | 227.5 |
+| Python module | 108.66 | 174.42 | 269.8 |
+
+Each local run emitted 256 tokens. Ordinary decode and DFlash2 produced byte-identical continuations on each prompt. The English response declined to list the synthetic codes and began writing the guide. The Python response correctly listed the three codes and began the module. DFlash2 achieved 2.04 emitted tokens per round on English and 4.11 on Python, which accounts for the different benefit on these two workloads. Ordinary time to first token was 55.895 and 55.690 seconds respectively.
+
+## Target throughput before the three-dispatch FFN
+
+Each timed request starts with an empty model state, reads the full document and generates a sampled answer to EOS. The 262,144-position allocation, Q8_0 target K/V, temperature 1, top-k 20, top-p 0.95 and seed 42 match the earlier runs. Input throughput divides the actual input token count by wall time from model readiness to first token. Decode throughput counts subsequent emitted tokens. Setup and tokenization precede the timer.
+
+| Ordinary target decode | Input tokens | Time to first token | Input tokens/s | Emitted tokens/s | Output tokens |
+|---|---:|---:|---:|---:|---:|
+| RFC explanation | 53,140 | 46.124 s | 1,152 | 97.16 | 1,209 |
+| H2O C function | 53,145 | 46.530 s | 1,142 | 98.37 | 302 |
+
+These runs used 256-token prefill batches and four routed positions per expert tile. Both answers matched the preceding 32-token-batch implementation byte for byte. On the code prompt, increasing the batch to 64 and then 128 with the previous paired-expert kernel reduced first-token time from 69.26 to 62.41 and 60.06 seconds. Parallelizing the final sparse pool selection raised scalar decode from 94.44 to 98.36 tokens/s in the 128-token-batch runs. Gathering the host embeddings in batches produced the same SHA-256 over all input vectors and all per-layer embedding rows across the 53,145 positions.
+
+At 53,145 active positions, the median ordinary target step took 9.854 ms. One ideal read of the active packed weights per step totals 3.084 GB, including the eight routed experts per layer. This gives **312.9 GB/s** of effective weight throughput, **46.1%** of the card's **678.5 GB/s** checksum-verified sequential read benchmark. The numerator excludes K/V, recurrent state and intermediate buffers. Cache hits and repeated reads also affect physical DRAM traffic. The corresponding weight-only single-token ceiling is about 220 tokens/s at that measured bandwidth.
+
+## Speculative verification and DFlash2 before the FFN change
+
+Hamaguri runs the target and verifier with its own Vulkan shaders. The BF16 DFlash2 drafter uses the local llama.cpp Vulkan backend and shares the target's embedding and output weights through a prepared GGUF. The target supplies the normalized, gated attention inputs at blocks 20, 24, 28, 32 and 36. The sampler draws candidates from the draft, applies target-to-draft probability ratios and samples a correction from the positive residual on rejection. The default draft confidence cutoff is 0.35 and the maximum verification width is eight positions including the anchor. [Strata block-input feature extraction](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/src/core/verify.cpp#L1710-L1718) · [Draft checkpoint](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/tree/66d7eb473e4a26ce6331e7cf78a2551b439e341a)
+
+The verifier test at 53,145 active tokens checked 13 full-acceptance, partial-acceptance and rejection cases at widths 1, 2, 4 and 8. It compared the accepted top-20 rows and the following full 248,320-logit vector against scalar execution. All matched byte for byte. Directly restoring a nonempty accepted prefix took a median 0.406 ms. Width-eight verification plus checkpoint took 20.198 ms in isolation. Actual output rates also depend on drafting, acceptance and committing target features.
+
+At a prefill batch of 32, using the corrected features and always verifying eight positions produced 67.86 emitted tokens/s on prose and 87.81 on code. Bounding the draft's K/V allocation to its 2,048-position attention window plus batch space reduced the reported Vulkan draft K/V buffer from 1,280 MiB to 11.25 MiB. With confidence truncation, the same workloads produced 74.37 and 110.55 emitted tokens/s respectively. Both sampled C answers compiled against the original header and passed the nine flow-control tests below.
+
+With the wide prefill layout, batched embedding reads and parallel sparse selection at `f70ab3c`, the sampled answers remained byte-identical to the confidence-truncated batch-32 runs. The long-prompt verifier uses 128-token prefill batches to leave space for the draft and rollback buffers.
+
+| DFlash2 workload | Time to first token | Input tokens/s | Output tokens | Emitted tokens/s | Emitted tokens/round | Accepted / proposed |
+|---|---:|---:|---:|---:|---:|---:|
+| RFC explanation | 46.063 s | 1,153.6 | 1,600 | 124.95 | 2.913 | 1,053 / 2,590 |
+| H2O C function | 46.362 s | 1,146.3 | 368 | 159.06 | 3.784 | 273 / 493 |
+
+The prose round averaged 4.91 ms drafting, 17.05 ms verifying and 1.31 ms committing and injecting accepted features. Code took 5.00, 17.28 and 1.46 ms respectively. Against the requested throughput targets, these runs reached 20% of 5,900 input tokens/s, 55% of 227.5 emitted prose tokens/s and 59% of 269.8 emitted code tokens/s. Strata's code benchmark uses Python. Its published runs use greedy decoding, different prompts, UD-Q4_K_M and a 64k allocation. [Published Strata configuration and rates](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
+
+To reproduce, prepare the draft once and use the same prompts and sampler settings as the ordinary target run. Set `$model` to the first target shard and `$draft_gguf` to the BF16 draft file from the linked revision.
+
+```sh
+export MESA_VK_DEVICE_SELECT='1002:744c!' HAMAGURI_CONTEXT=262144
+export HAMAGURI_TEMP=1 HAMAGURI_TOP_K=20 HAMAGURI_TOP_P=0.95 HAMAGURI_SEED=42
+unset HAMAGURI_PREFILL_BATCH
+make -s
+bin/prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
+bin/qwen4-dflash2 "$model" build/dflash2-shared.gguf build/qwen4/prose.prompt 2048
+bin/qwen4-dflash2 "$model" build/dflash2-shared.gguf build/qwen4/code.prompt 1024
+bin/bench-qwen4-verifier "$model" build/qwen4/code.prompt
+make -s build/read_bandwidth.spv
+bin/bench-read-bandwidth
+```
+
+## Earlier RX 7900 XTX results at `4d1d9c2`
 
 | Task | Input tokens | Output tokens | Hamaguri ready to first token | llama.cpp prompt evaluation | Hamaguri decode (tokens/s) | llama.cpp decode (tokens/s) |
 |---|---:|---:|---:|---:|---:|---:|
