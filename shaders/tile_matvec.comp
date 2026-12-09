@@ -6,7 +6,7 @@ layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
 const uint IQ1_Q3=9, Q2=10, Q5=11;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
@@ -105,7 +105,22 @@ void main() {
 
     bool expert=(first_format&256u)!=0;
     uint slot=expert ? gl_WorkGroupID.z : 0;
-    uint expert_id=expert ? w[p.ids+token*p.used+slot] : 0;
+    uint job=token*p.used+slot;
+#ifdef EXPERT_PAIRS
+    uint rank=gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y;
+    job=w[p.order+rank];
+    uint expert_id=w[p.ids+job], second_job=job;
+    bool paired=false;
+    if((rank&1)!=0) {
+        if(w[p.ids+w[p.order+rank-1]]==expert_id) return;
+    } else if(rank+1<gl_NumWorkGroups.z*gl_NumWorkGroups.y) {
+        second_job=w[p.order+rank+1];
+        paired=w[p.ids+second_job]==expert_id;
+    }
+    row=(128/width)*gl_WorkGroupID.x+gl_LocalInvocationID.x/width;
+#else
+    uint expert_id=expert ? w[p.ids+job] : 0;
+#endif
     uint first=p.a, second=p.b;
     if(expert) {
         first+=expert_id*p.first_stride;
@@ -117,14 +132,27 @@ void main() {
     for(uint i=lane;i<blocks;i+=width) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-            xbase=p.x+(token+t)*p.cols;
-            uint q=p.qx+((expert && p.slot_input!=0 ? token*p.used+slot : token+t)*blocks+col/32)*10;
+#ifdef EXPERT_PAIRS
+            if(t!=0 && !paired) continue;
+            uint item=t==0 ? job : second_job;
+            uint input_row=p.slot_input!=0 ? item : item/p.used;
+#else
+            uint input_row=expert && p.slot_input!=0 ? job : token+t;
+#endif
+            xbase=p.x+input_row*p.cols;
+            uint q=p.qx+(input_row*blocks+col/32)*10;
             float scale=uintBitsToFloat(w[q]);
             sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
             if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
         }
     }
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+#ifdef EXPERT_PAIRS
+        if(t!=0 && !paired) continue;
+        uint output_row=t==0 ? job : second_job;
+#else
+        uint output_row=expert ? job : token+t;
+#endif
         vec2 value;
         if(width==8) value=subgroupClusteredAdd(sum[t],8);
         else if(width==16) value=subgroupClusteredAdd(sum[t],16);
@@ -133,7 +161,7 @@ void main() {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
             if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
-            w[p.outvec+(expert ? token*p.used+slot : token+t)*p.rows+row]=floatBitsToUint(v);
+            w[p.outvec+output_row*p.rows+row]=floatBitsToUint(v);
         }
     }
 }

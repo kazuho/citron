@@ -59,6 +59,8 @@ module Hamaguri
     end
 
     def projection_workspace
+      jobs = @batch * meta('expert_used_count')
+      @expert_order = reserve(jobs) if @batch >= 8 && jobs <= 256 && meta('expert_count') == 256
       stride = 4 * meta('ssm.time_step_rank')
       @delta_coefficients = reserve(@batch * stride)
       @strides[@delta_coefficients] = stride
@@ -101,6 +103,16 @@ module Hamaguri
 
     def schedule_projection(kernel, groups, args, staging)
       return super unless groups.is_a?(Array)
+      if @expert_order
+        if args[13].zero?
+          sort = [37,args[10],@expert_order,@batch*args[14]]
+          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+        end
+        first, second = @variants.key(kernel)
+        kernel = prompt_kernel('qwen4_expert_prompt',[first,second])
+        args = args.dup
+        args[15] = @expert_order
+      end
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
     end
 

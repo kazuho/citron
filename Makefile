@@ -129,3 +129,8 @@ build/decode_qwen4_prompt.spv: shaders/decode.comp shaders/qwen4_ops.glsl shader
 
 build/qwen4_attention_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -DPROMPT -O $< -o $@
+
+all: build/qwen4_expert_prompt.spv
+
+build/qwen4_expert_prompt.spv: shaders/tile_matvec.comp | build
+	glslc --target-env=vulkan1.3 -O -DEXPERT_PAIRS -DTOKEN_TILE=2 $< -o $@

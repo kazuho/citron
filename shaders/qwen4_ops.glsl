@@ -219,7 +219,29 @@ void route_qwen4() {
     if(lane<8) put(p.c+lane,weight/total);
 }
 
+// Permute token/slot jobs by expert once, before the gate/up and down
+// projections. Every job writes its original output row.
+void order_experts() {
+    for(uint i=lane;i<256;i+=64) sort_id[i]=0;
+    barrier();
+    uint rank[4];
+    for(uint j=0;64*j+lane<p.c;j++)
+        rank[j]=atomicAdd(sort_id[w[p.a+64*j+lane]],1);
+    barrier();
+    if(lane==0) {
+        uint offset=0;
+        for(uint i=0;i<256;i++) {
+            uint count=sort_id[i]; sort_id[i]=offset; offset+=count;
+        }
+    }
+    barrier();
+    for(uint j=0;64*j+lane<p.c;j++) {
+        uint job=64*j+lane;
+        w[p.b+sort_id[w[p.a+job]]+rank[j]]=job;
+    }
+}
 void qwen4_op() {
+    if(p.op==37) { order_experts(); return; }
     if(p.op==36) {
         float ss=0;
         for(uint i=lane;i<p.c;i+=64) {
