@@ -236,8 +236,7 @@ module Hamaguri
 
     def forward(ids,mode,head)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      xs, rows = ids.map { |id| @embedding.next_token(id) }.transpose
-      data,ple = xs.join,rows.join
+      data,ple = @embedding.tokens(ids)
       positions = (@position...@position+ids.size).to_a.pack('L<*')
       @active.first.last[@active.first.first.input*4,data.bytesize] = data
       @active.each do |g,_,arena|

@@ -7,6 +7,9 @@ module Hamaguri
     llama = ENV.fetch('LLAMA_BUILD', File.expand_path('../../../3p/llama.cpp/build/vulkan', __dir__))
     dlload File.join(llama, 'bin/libggml-base.so'), File.expand_path('../../build/libpack.so', __dir__)
     extern 'void hm_pack_tiles(int, void *, void *, int, int)'
+    extern 'void *hm_map_weights(int,size_t)'
+    extern 'void hm_unmap_weights(void *,size_t)'
+    extern 'int hm_gather_rows(void *,int,int,unsigned int,void *,int,int,void *)'
     extern 'size_t ggml_row_size(int, int64_t)'
     extern 'void ggml_bf16_to_fp32_row(void *, void *, int64_t)'
     extern 'void ggml_fp32_to_fp16_row(void *, void *, int64_t)'
@@ -55,6 +58,31 @@ module Hamaguri
     def self.decoder(tensor)
       return method(:ggml_bf16_to_fp32_row) if tensor.type == 'BF16'
       method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
+    end
+
+    class MappedRows
+      def initialize(path,tensor)
+        @cols,@rows = tensor.dims
+        @type = GGUF::TYPES.index(tensor.type)
+        @size = File.size(path)
+        raise EOFError if tensor.offset + Weights.row_size(tensor)*@rows > @size
+        @mapping = File.open(path,'rb') { |io| Weights.hm_map_weights(io.fileno,@size) }
+        raise IOError, 'could not map embedding table' if @mapping.null?
+        @data = @mapping + tensor.offset
+      end
+
+      def gather(ids,copies=1)
+        data = "\0" * (ids.size*copies*@cols*4)
+        ids = ids.pack('L*')
+        status = Weights.hm_gather_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,copies,data)
+        raise RangeError, 'invalid embedding row or type' unless status.zero?
+        data
+      end
+
+      def close
+        Weights.hm_unmap_weights(@mapping,@size) if @mapping
+        @mapping = nil
+      end
     end
 
     def self.embedding(io, tensor, token)

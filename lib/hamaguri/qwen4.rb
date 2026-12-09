@@ -281,8 +281,8 @@ module Hamaguri
       @table = shard.tensors.fetch('per_layer_token_embd.weight')
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
       @history = Array.new(@multipliers.size-1, @eos)
-      @main = File.open(model.path, 'rb')
-      @shard = File.open(shard_path, 'rb')
+      @main = Weights::MappedRows.new(model.path,@embedding)
+      @shard = Weights::MappedRows.new(shard_path,@table)
     rescue StandardError
       @main&.close
       raise
@@ -291,19 +291,24 @@ module Hamaguri
     def checkpoint = @history.dup
     def restore(history) = @history.replace(history)
 
-    def next_token(id)
-      input = Weights.embedding(@main, @embedding, id) * @copies
-      mixed = id * @multipliers.first
-      rows = @history.each_with_index.map do |previous,i|
-        mixed ^= previous * @multipliers[i+1]
-        mixed &= 0xffffffffffffffff
-        @per_gram.times.map do |j|
-          head = i*@per_gram+j
-          Weights.embedding(@shard, @table, @offsets[head] + mixed % @sizes[head])
-        end.join
-      end.join
-      advance_history(id)
-      [input, rows]
+    def next_token(id) = tokens([id])
+
+    def tokens(ids)
+      raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
+      rows = []
+      ids.each do |id|
+        mixed = id * @multipliers.first
+        @history.each_with_index do |previous,i|
+          mixed ^= previous * @multipliers[i+1]
+          mixed &= 0xffffffffffffffff
+          @per_gram.times do |j|
+            head = i*@per_gram+j
+            rows << @offsets[head] + mixed % @sizes[head]
+          end
+        end
+        advance_history(id)
+      end
+      [@main.gather(ids,@copies),@shard.gather(rows)]
     end
 
     def advance_history(id)

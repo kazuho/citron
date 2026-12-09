@@ -2,6 +2,7 @@
 // Each lane owns 32 weights. Corresponding words from all lanes are adjacent.
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "ggml.h"
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
@@ -208,4 +209,28 @@ void hm_pack_tiles(int type, const uint8_t *src, uint32_t *dst, int cols, int ro
             }
             memcpy(dst+tile*32*stride, packed, 32*stride*sizeof(*packed));
     }
+}
+
+// File-backed embedding rows share the OS page cache with the model loader.
+void *hm_map_weights(int fd, size_t bytes) {
+    void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    return base == MAP_FAILED ? NULL : base;
+}
+void hm_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+
+int hm_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
+                   const uint32_t *ids, int count, int copies, float *out) {
+    ggml_to_float_t decode = ggml_get_type_traits(type)->to_float;
+    if (!decode && type != GGML_TYPE_F32) return -1;
+    size_t stride = ggml_row_size(type, cols);
+    for (int i = 0; i < count; ++i) {
+        if (ids[i] >= rows) return -1;
+        const uint8_t *src = table + ids[i] * stride;
+        if (decode) decode(src, out, cols);
+        else memcpy(out, src, cols * sizeof(float));
+        for (int j = 1; j < copies; ++j)
+            memcpy(out + (size_t)j * cols, out, cols * sizeof(float));
+        out += (size_t)copies * cols;
+    }
+    return 0;
 }

@@ -50,10 +50,8 @@ begin
     warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
     pos = generated = 0
     while batch > 1 && pos+batch < ids.size
-      inputs, rows = ids.slice(pos,batch).map { |token| embedding.next_token(token) }.transpose
-      data = inputs.join
+      data, ple = embedding.tokens(ids.slice(pos,batch))
       active.first.last[graphs.first.input*4,data.bytesize] = data
-      ple = rows.join
       positions = (pos...pos+batch).to_a.pack('L<*')
       active[0...-1].each do |g,_,arena|
         arena[g.position*4,positions.bytesize] = positions
