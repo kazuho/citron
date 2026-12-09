@@ -180,8 +180,8 @@ module Hamaguri
           n = [slots,first+count-start].min
           if n >= 32
             _,query,pooled,_,position,keep = score_args
-            params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores)]
-            @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),64,n]
+            params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
+            @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),512,(n+31)/32]
             params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
             @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
           else

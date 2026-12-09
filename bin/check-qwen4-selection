@@ -161,3 +161,33 @@ end
   end
 end
 puts 'pooled keys and final raw history matched scalar replay at all four alignments'
+
+# Compare a partial final query tile and a second pass over the key grid.
+count = 35
+pools = 8213
+query = 0
+keys = count*512
+position = keys+pools*64
+scalar = position+count
+tiled = scalar+count*pools
+vk.open((tiled+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  code = File.binread(File.expand_path('../build/qwen4_scores_prompt.spv', __dir__))
+  vk.check(vk.hm_add_kernel(ctx,code,code.bytesize))
+  arena[query*4,count*512*4] = Array.new(count*512) { rng.rand-0.5 }.pack('e*')
+  arena[keys*4,pools*64*4] = Array.new(pools*64) { rng.rand(2**32)&0xbbffbbff }.pack('L*')
+  positions = (pools*4-count...pools*4).to_a
+  arena[position*4,count*4] = positions.pack('L*')
+  # The unwritten causal tail must retain its initial contents.
+  sentinel = [0xdeadbeef].pack('L')*(count*pools)
+  [scalar,tiled].each { |at| arena[at*4,sentinel.bytesize] = sentinel }
+  count.times do |t|
+    params = [30,query+t*512,keys,scalar+t*pools,position+t,512]
+    vk.hm_record(ctx,0,params.pack('L*').ljust(64,"\0"),512)
+  end
+  params = [query,keys,tiled,position,512,pools,count]
+  vk.hm_record_grid(ctx,1,params.pack('L*').ljust(64,"\0"),512,(count+31)/32,1)
+  vk.check(vk.hm_finish(ctx))
+  vk.check(vk.hm_run(ctx))
+  abort 'tiled pool scores differ from scalar replay' unless arena[tiled*4,sentinel.bytesize] == arena[scalar*4,sentinel.bytesize]
+end
+puts 'tiled pool scores and causal tails matched scalar replay'

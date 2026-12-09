@@ -1,5 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 // Gather Q8 values for four heads and accumulate every fourth tile in order.
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
@@ -8,6 +9,10 @@ layout(push_constant) uniform Params {
 } p;
 shared vec4 maxima[8], factors[33*16], correction[33], totals[33];
 shared uint pools[33*4];
+float read_value(uint addr,uint channel) {
+    int packed=int(w[addr+1+channel%32/4]);
+    return unpackHalf2x16(w[addr]).x*float(bitfieldExtract(packed,int(channel%4)*8,8));
+}
 void main() {
     uint sub=gl_WorkGroupID.y,head=gl_WorkGroupID.z*4,part=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
     uint token=p.first+sub,last=w[p.last+token],n=last/16+1,base=p.scratch+sub*p.scratch_stride;
@@ -44,10 +49,15 @@ void main() {
     for(uint t=0;t<count;t++) {
         uint tile=t*4+part;
         vec4 acc=vec4(0);
-        for(uint j=0;j<min(16,last-tile*16+1);j++) {
-            uint at=pools[t*4+j/4]+j%4*p.kvheads*72+lane/32*9;
-            float v=unpackHalf2x16(w[at]).x*float(bitfieldExtract(int(w[at+1+lane%32/4]),int(lane%4)*8,8));
-            acc+=factors[t*16+j]*v;
+        uint valid=min(16,last-tile*16+1),j=0;
+        for(;j+4<=valid;j+=4) {
+            uint addr=pools[t*4+j/4]+lane/32*9;
+            [[unroll]] for(uint i=0;i<4;i++)
+                acc+=factors[t*16+j+i]*read_value(addr+i*p.kvheads*72,lane);
+        }
+        for(;j<valid;j++) {
+            uint addr=pools[t*4+j/4]+(j%4)*p.kvheads*72+lane/32*9;
+            acc+=factors[t*16+j]*read_value(addr,lane);
         }
         sum+=correction[t]*acc;
         if(lane==0) denom+=correction[t]*totals[t];
