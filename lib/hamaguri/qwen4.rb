@@ -48,7 +48,7 @@ module Hamaguri
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 33=>[1,2,3,7], 34=>[1,7,8]
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -78,6 +78,27 @@ module Hamaguri
       prompt_op(0, groups, update, 0, @batch)
     end
 
+    def prompt_op(kernel, groups, args, first, count)
+      # Independent prompt positions already occupy many waves; the additional
+      # cross-workgroup histogram pays off only for single-token decode.
+      return if kernel.zero? && args.first == 35
+      super
+    end
+
+    def projection_layout(cols, rows, first, second)
+      # One lane consumes 32 columns. Pack several short rows into a wave.
+      if cols == 256 && rows % 16 == 0
+        first |= 1024
+        groups = rows/16
+      elsif cols == 512 && rows % 8 == 0
+        first |= 512
+        groups = rows/8
+      else
+        return super
+      end
+      [@variants[[first,second]] ||= KERNELS.size + @variants.size, groups]
+    end
+
     def schedule_projection(kernel, groups, args, staging)
       return super unless groups.is_a?(Array)
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
@@ -105,7 +126,10 @@ module Hamaguri
       record(0, [(blocks+3)/4,512].min, 30, query, pooled, scores, @position, budget/pool)
       selected = alloc(budget/pool+1)
       last = alloc(1)
-      record(0, 1, 31, scores, selected, last, @position, budget/pool)
+      tiles = (blocks+511)/512
+      bins = reserve(tiles*256)
+      record(0, tiles, 35, scores, bins, @position, budget/pool)
+      record(0, 1, 31, scores, selected, last, @position, budget/pool, bins)
       [selected,last,budget+pool-1]
     end
 
@@ -116,7 +140,15 @@ module Hamaguri
     end
 
     def mix(x, prefix, head: false)
-      normalized = grouped_norm(x, "#{prefix}_norm")
+      # The down projection and stream mixer consume quantized and float
+      # versions of the same weighted RMS-normalized residual.
+      inverse = alloc(streams)
+      record(0, streams, 36, x, inverse, @emb, @eps)
+      normalized = alloc(input_width)
+      blocks = input_width/32
+      quantized = @quantized[normalized] = alloc(10*blocks)
+      record(2, blocks, x, 0, 0, weight("#{prefix}_norm.weight").first, normalized,
+             quantized, 0, inverse, @emb)
       down = matrix(head ? "#{prefix}_down" : "#{prefix}_down_inject", normalized)
       rank = meta('hyper_connection.low_rank')
       low = alloc(rank)
@@ -202,9 +234,9 @@ module Hamaguri
         record(2, n, x, 0, 0, 0, 0, dest, 0)
         dest
       end
-      kernel = @variants[[fmt|256,up_fmt]] ||= KERNELS.size + @variants.size
+      kernel, groups = projection_layout(cols, rows, fmt|256, up_fmt)
       y = alloc(rows*used)
-      record(kernel, [rows/4,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
+      record(kernel, [groups,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
              rows, ids, rows*blocks*words, rows*blocks*up_words, per_slot ? 1 : 0, used)
       y
     end

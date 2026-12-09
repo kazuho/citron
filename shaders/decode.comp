@@ -1,5 +1,6 @@
 #version 450
 #ifdef QWEN4
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
@@ -337,6 +338,7 @@ void argmax() {
 #endif
 void execute_token() {
 #ifdef QWEN4
+    if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
     if(p.op>=21) { qwen4_op(); return; }
 #endif
     switch(p.op) {

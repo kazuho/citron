@@ -7,13 +7,13 @@
 layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
-struct TokenParams { uint x,addend,residual,weight,weighted,qx,sums; uint pad[9]; };
+struct TokenParams { uint x,addend,residual,weight,weighted,qx,sums,inverse,width; uint pad[7]; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
 #define p parameters[schedule.start + token]
 #else
-layout(push_constant) uniform Params { uint x,addend,residual,weight,weighted,qx,sums; } p;
+layout(push_constant) uniform Params { uint x,addend,residual,weight,weighted,qx,sums,inverse,width; } p;
 #endif
 void execute_token() {
     uint block=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,i=32*block+lane;
@@ -21,7 +21,11 @@ void execute_token() {
     if(p.addend!=0) {
         val+=uintBitsToFloat(w[p.addend+i]); w[p.residual+i]=floatBitsToUint(val);
     }
-    if(p.weight!=0) {
+    if(p.inverse!=0) {
+        val*=uintBitsToFloat(w[p.inverse+i/p.width]);
+        val*=uintBitsToFloat(w[p.weight+i]);
+        w[p.weighted+i]=floatBitsToUint(val);
+    } else if(p.weight!=0) {
         float ss=subgroupAdd(val*val);
         if(lane==0) w[p.sums+block]=floatBitsToUint(ss);
         val*=uintBitsToFloat(w[p.weight+i]); w[p.weighted+i]=floatBitsToUint(val);

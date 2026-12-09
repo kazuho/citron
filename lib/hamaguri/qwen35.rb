@@ -229,6 +229,10 @@ module Hamaguri
       end
     end
 
+    def projection_layout(cols, rows, first, second)
+      [@variants[[first,second]] ||= KERNELS.size + @variants.size, rows/4]
+    end
+
     def fused_projection(x, first, second: nil, residual: 0)
       offset, t = first
       cols, rows = t.dims
@@ -245,9 +249,9 @@ module Hamaguri
         raise 'incompatible gate and up projections' unless t.dims == u.dims
         formats[1] = tile_formats.fetch(u.type, [1]).first
       end
-      kernel = @variants[formats] ||= KERNELS.size + @variants.size
+      kernel, groups = projection_layout(cols, rows, *formats)
       y = alloc(rows)
-      record(kernel, rows/4, x, qx, y, cols, offset, other, residual, @normalizer.fetch(x, 0), @table_offset)
+      record(kernel, groups, x, qx, y, cols, offset, other, residual, @normalizer.fetch(x, 0), @table_offset, rows)
       y
     end
 

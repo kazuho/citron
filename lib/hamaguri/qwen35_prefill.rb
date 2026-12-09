@@ -141,7 +141,6 @@ module Hamaguri
     def schedule_projection(kernel, groups, args, staging)
       chunk,splits_k,stage_x,stage_w,stage_y = staging
       params = args.dup
-      params[9] = groups * 4
       formats = @variants.key(kernel)
       if stage_x && params[9] % 32 == 0 && !formats.include?(1) && params[9] >= 256
         gemm = prompt_kernel(params[5].zero? ? 'prompt_gemm' : 'prompt_gemm_dual')
@@ -172,7 +171,7 @@ module Hamaguri
       fields = case kernel
                when 0 then token_fields(args.first)
                when 1 then [0,3,4,9]
-               when 2 then [0,1,2,4,5,6]
+               when 2 then [0,1,2,4,5,6,7]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
       serial = kernel.zero? && serial_op?(args.first)

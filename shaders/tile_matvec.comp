@@ -99,9 +99,11 @@ void main() {
     // Adjacent workgroups reuse one weight tile across prompt tokens.
     uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint token=(group%gl_NumWorkGroups.y)*TOKEN_TILE;
-    uint lane=gl_LocalInvocationID.x%32, row=4*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/32;
+    uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
+    uint lane=gl_LocalInvocationID.x%width;
+    uint row=(128/width)*(group/gl_NumWorkGroups.y)+gl_LocalInvocationID.x/width;
 
-    bool expert=first_format>=256;
+    bool expert=(first_format&256u)!=0;
     uint slot=expert ? gl_WorkGroupID.z : 0;
     uint expert_id=expert ? w[p.ids+token*p.used+slot] : 0;
     uint first=p.a, second=p.b;
@@ -112,7 +114,7 @@ void main() {
     uint blocks=p.cols/32;
     vec2 sum[TOKEN_TILE];
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
-    for(uint i=lane;i<blocks;i+=32) {
+    for(uint i=lane;i<blocks;i+=width) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
             xbase=p.x+(token+t)*p.cols;
@@ -123,7 +125,10 @@ void main() {
         }
     }
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
-        vec2 value=subgroupClusteredAdd(sum[t],32);
+        vec2 value;
+        if(width==8) value=subgroupClusteredAdd(sum[t],8);
+        else if(width==16) value=subgroupClusteredAdd(sum[t],16);
+        else value=subgroupClusteredAdd(sum[t],32);
         if(lane==0) {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;

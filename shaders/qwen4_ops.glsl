@@ -52,6 +52,27 @@ void score_pools() {
     }
 }
 
+#ifndef PROMPT
+// Coarse, monotonic bins for nonnegative finite scores. Saturating the end
+// bins changes their population only; the final cutoff uses all float bits.
+uint score_bin(uint bits) {
+    return uint(clamp(int(bits>>20)-111*8,0,255));
+}
+shared uint buckets[256], boundary[1024], bucket_size, cutoff_bin;
+
+void count_pool_bins() {
+    uint n=(w[p.c]+1)/4, first=row*512;
+    if(n<=p.d || first>=n) return;
+    for(uint b=lane;b<256;b+=64) buckets[b]=0;
+    barrier();
+    for(uint i=first+lane;i<min(first+512,n);i+=64)
+        atomicAdd(buckets[score_bin(w[p.a+i])],1);
+    barrier();
+    for(uint b=lane;b<256;b+=64) w[p.b+row*256+b]=buckets[b];
+}
+
+#endif
+
 // Radix-select the kth nonnegative score. Emit all scores above the cutoff,
 // then as many ties as needed in cache order, followed by the live tail.
 void select_pools() {
@@ -61,13 +82,51 @@ void select_pools() {
         for(uint i=lane;i<=n;i+=64) w[p.b+i]=i;
         return;
     }
+#ifndef PROMPT
+    // Independent workgroups counted 512-score tiles. Only scores in the
+    // bucket containing rank K need refinement. A crowded bin uses the
+    // unrestricted radix path, including when every score is the same.
+    uint tiles=(n+511)/512;
+    for(uint b=lane;b<256;b+=64) {
+        uint count=0;
+        for(uint i=0;i<tiles;i++) count+=w[p.f+i*256+b];
+        buckets[b]=count;
+    }
+    barrier();
+    if(lane==0) {
+        uint k=keep;
+        for(int b=255;b>=0;b--) {
+            if(k<=buckets[b]) {
+                cutoff_bin=b; bucket_size=buckets[b]; remaining=k;
+                break;
+            }
+            k-=buckets[b];
+        }
+        threshold=0; hist[0]=0;
+        if(bucket_size>1024) remaining=keep;
+    }
+    barrier();
+    bool compact=bucket_size<=1024;
+    if(compact) {
+        for(uint i=lane;i<n;i+=64) {
+            uint s=w[p.a+i];
+            if(score_bin(s)==cutoff_bin) boundary[atomicAdd(hist[0],1)]=s;
+        }
+    }
+#else
     if(lane==0) { threshold=0; remaining=keep; }
+#endif
     barrier();
     uint mask=0;
     for(int shift=30;shift>=0;shift-=6) {
         hist[lane]=0; barrier();
+#ifndef PROMPT
+        for(uint i=lane;i<(compact ? bucket_size : n);i+=64) {
+            uint s=compact ? boundary[i] : w[p.a+i];
+#else
         for(uint i=lane;i<n;i+=64) {
             uint s=w[p.a+i];
+#endif
             if((s&mask)==threshold) atomicAdd(hist[(s>>shift)&63],1);
         }
         barrier();
@@ -129,7 +188,51 @@ void top_candidates() {
     }
 }
 
+// The 256 router logits fit in four registers per lane. Removing a winner
+// only touches its owning lane. Preserve lowest-ID ties and slot-order weights.
+void route_qwen4() {
+    vec4 logits;
+    for(uint j=0;j<4;j++) logits[j]=readf(p.a+64*j+lane);
+    float peak=0, weight=0;
+    for(uint slot=0;slot<8;slot++) {
+        float best=subgroupMax(max(max(logits.x,logits.y),max(logits.z,logits.w)));
+        uint id=0xffffffffu;
+        for(uint j=0;j<4;j++) if(logits[j]==best) id=min(id,64*j+lane);
+        id=subgroupMin(id);
+        if(gl_SubgroupSize==32) {
+            if(gl_SubgroupInvocationID==0) {
+                candidates[gl_SubgroupID]=best;
+                expert_ids[gl_SubgroupID]=id;
+            }
+            barrier();
+            bool left=candidates[0]>candidates[1] ||
+                (candidates[0]==candidates[1] && expert_ids[0]<expert_ids[1]);
+            best=candidates[left ? 0 : 1];
+            id=expert_ids[left ? 0 : 1];
+            barrier();
+        }
+        if(slot==0) peak=best;
+        if(lane==slot) { w[p.b+slot]=id; weight=exp(best-peak); }
+        if(lane==id%64) logits[id/64]=-1.0/0.0;
+    }
+    float total=sum64(weight);
+    if(lane<8) put(p.c+lane,weight/total);
+}
+
 void qwen4_op() {
+    if(p.op==36) {
+        float ss=0;
+        for(uint i=lane;i<p.c;i+=64) {
+            float x=readf(p.a+row*p.c+i);
+            ss+=x*x;
+        }
+        float inv=inversesqrt(sum64(ss)/float(p.c)+uintBitsToFloat(p.d));
+        if(lane==0) put(p.b+row,inv);
+        return;
+    }
+#ifndef PROMPT
+    if(p.op==35) { count_pool_bins(); return; }
+#endif
     if(p.op==34) { delta(); return; }
     if(p.op==33) {
         uint q=p.a+(row%p.k)*128, k=q+p.k*128;

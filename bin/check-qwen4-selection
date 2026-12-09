@@ -7,24 +7,55 @@ keep = 512
 rng = Random.new(17)
 scores = Array.new(13301) { rng.rand(1500).to_f }
 sel, last, position = scores.size, scores.size + keep + 1, scores.size + keep + 2
-vk.open((position+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+tiles = (scores.size+511)/512
+bins = position+1
+vk.open((bins+tiles*256)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.hm_device_name(ctx).to_s
   abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
   puts name
-  arena[0,scores.size*4] = scores.pack('e*')
-  vk.hm_record(ctx,0,[31,0,sel,last,position,keep].pack('L*').ljust(64,"\0"),1)
+  vk.hm_record(ctx,0,[35,0,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
+  vk.hm_record(ctx,0,[31,0,sel,last,position,keep,bins].pack('L*').ljust(64,"\0"),1)
   vk.check(vk.hm_finish(ctx))
-  [1,2047,2048,2049,2051,2052,2053,53199].each do |length|
-    arena[position*4,4] = [length-1].pack('L')
-    vk.check(vk.hm_run(ctx))
-    full,tail = length.divmod(4)
-    count = [full,keep].min
-    abort "wrong selected length at #{length}" unless arena[last*4,4].unpack1('L') == count*4+tail-1
-    actual = arena[sel*4,(count+1)*4].unpack('L*')
-    expected = (0...full).sort_by { |i| [-scores[i],i] }.first(count)
-    abort "wrong selected pools at #{length}" unless actual.first(count).sort == expected.sort && actual[count] == full
+  # Include a cutoff bin too crowded to compact, ends of the coarse histogram
+  # and an all-tied array. Verify the exact emitted order as consumed by Q.K.
+  [scores, scores.map { |v| 1+v/16384 }, scores.map { |v| v*65536 }, Array.new(scores.size,0.0)].each do |input|
+    arena[0,scores.size*4] = input.pack('e*')
+    [1,2047,2048,2049,2051,2052,2053,53199].each do |length|
+      arena[position*4,4] = [length-1].pack('L')
+      vk.check(vk.hm_run(ctx))
+      full,tail = length.divmod(4)
+      count = [full,keep].min
+      abort "wrong selected length at #{length}" unless arena[last*4,4].unpack1('L') == count*4+tail-1
+      actual = arena[sel*4,(count+1)*4].unpack('L*')
+      expected = (0...full).to_a
+      if full>keep
+        top = expected.sort_by { |i| [-input[i],i] }.first(keep)
+        above,tied = top.partition { |i| input[i]>input[top.last] }
+        expected = above.sort + tied.sort
+      end
+      abort "wrong selected pools at #{length}" unless actual == expected+[full]
+    end
   end
-  puts 'pooled top-k and tail matched at eight context lengths'
+  puts 'pooled top-k ordering and tail matched at eight context lengths on four score distributions'
+end
+
+# Ties at the router cutoff prefer the lowest expert ID.
+router = Array.new(256) { rng.rand(5).to_f }
+vk.open(272*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  vk.hm_record(ctx,0,[8,0,256,264,256,8].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.hm_finish(ctx))
+  [router, Array.new(256) { rng.rand*2-1 }].each do |values|
+    arena[0,1024] = values.pack('e*')
+    logits = arena[0,1024].unpack('e*')
+    vk.check(vk.hm_run(ctx))
+    ids = logits.each_index.sort_by { |i| [-logits[i],i] }.first(8)
+    abort 'router expert IDs differ' unless arena[1024,32].unpack('L*') == ids
+    exp = ids.map { |i| Math.exp(logits[i]-logits[ids.first]) }
+    weights = arena[1056,32].unpack('e*')
+    abort 'router weights differ' unless exp.zip(weights).all? { |e,w| (w-e/exp.sum).abs < 1e-6 }
+  end
+  puts 'expert IDs and normalized weights matched the CPU router'
+
 end
 
 # Sampling uses the same reduction recursively on score/ID pairs.
