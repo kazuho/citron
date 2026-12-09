@@ -85,6 +85,9 @@ begin
         active[0...-1].each { |graph, _, arena| arena[graph.position * 4, positions.bytesize] = positions }
         Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos + batch == ids.size ? active.size : active.size-1, 1))
         pos += batch
+        if ENV['HAMAGURI_PROGRESS'] && pos / 2048 != (pos-batch) / 2048
+          warn "prefill %d/%d, %.1f s" % [pos, ids.size, clock-ready]
+        end
       end
       id = ids[pos]
       loop do

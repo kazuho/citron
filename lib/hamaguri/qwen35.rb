@@ -93,7 +93,7 @@ module Hamaguri
           Compute.hm_input(ctx, @position * 4, 4)
         end
         @dispatches.each do |kernel, groups, params|
-          Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
+          record_grid(ctx, kernel, params.pack('L16'), groups, 1)
         end
         Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.hm_finish(ctx))
@@ -106,7 +106,7 @@ module Hamaguri
           end
           Compute.hm_input(ctx, @position * 4, @batch * 4)
           @prompt_dispatches.each do |kernel, params, groups, batch|
-            Compute.hm_record_batch(ctx, kernel, params, groups, batch)
+            record_grid(ctx, kernel, params, groups, batch)
           end
           Compute.check(Compute.hm_finish(ctx))
         end
@@ -114,7 +114,7 @@ module Hamaguri
           Compute.check(Compute.hm_begin_prompt(ctx))
           Compute.hm_link(ctx, previous.first, @input * 4, (previous.last + last_prompt_lane * @emb) * 4, @emb * 4)
           @dispatches.each do |kernel, groups, params|
-            Compute.hm_record(ctx, kernel, params.pack('L16'), groups)
+            record_grid(ctx, kernel, params.pack('L16'), groups, 1)
           end
           Compute.hm_output(ctx, @output * 4, @output_size * 4)
           Compute.check(Compute.hm_finish(ctx))
@@ -136,6 +136,11 @@ module Hamaguri
     end
 
     private
+
+    def record_grid(ctx, kernel, params, groups, batch)
+      x, depth = groups
+      Compute.hm_record_grid(ctx, kernel, params, x, batch, depth || 1)
+    end
 
     def bits(x) = [x].pack('e').unpack1('L<')
     def meta(key) = @model.metadata.fetch("qwen35.#{key}")
@@ -336,7 +341,7 @@ module Hamaguri
       partial = reserve(stride * slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots
-      record(1, heads * tiles, qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
+      record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
       if tiles >= 64
         record(0, heads * (dim/16), 13, partial, qg, out, dim, @position, tiles)
       else

@@ -19,7 +19,7 @@ float cached(uint base,uint at) {
     return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
 }
 void execute_token() {
-    uint tile=gl_WorkGroupID.x%p.tiles, head=gl_WorkGroupID.x/p.tiles;
+    uint tile=gl_WorkGroupID.x, head=gl_WorkGroupID.z;
     uint first=tile*16, last=w[p.pos];
     if(first>last) return;
     uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
@@ -33,7 +33,7 @@ void execute_token() {
     if(lane%16==0) scores[lane/16]=pos<=last ? score : -1.0/0.0;
     barrier();
     float mx=scores[0],sum=0,acc=0;
-    uint count=min(16,last-first+1),out_at=p.partial+gl_WorkGroupID.x*(p.dim+2);
+    uint count=min(16,last-first+1),out_at=p.partial+(head*p.tiles+tile)*(p.dim+2);
     for(uint i=1;i<count;i++) mx=max(mx,scores[i]);
     for(uint i=0;i<count;i++) {
         float factor=exp(scores[i]-mx);
