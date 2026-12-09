@@ -1,0 +1,65 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// One wave handles 64 cached positions for three queries with a common K/V head.
+// Each lane owns two groups of four channels. Keep query vectors and weighted
+// values in registers and exchange only softmax scores through shared memory.
+const uint GROUP=3, TILE=64;
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeats,tiles; } p;
+shared float scores[GROUP*TILE];
+vec4 unpack4(uint base,uint lane) {
+    uint b=base+(lane/8)*9;
+    int bits=int(w[b+1+lane%8]);
+    return unpackHalf2x16(w[b]).x*vec4(bitfieldExtract(bits,0,8),bitfieldExtract(bits,8,8),
+                                       bitfieldExtract(bits,16,8),bitfieldExtract(bits,24,8));
+}
+vec4 query(uint at) {
+    return uintBitsToFloat(uvec4(w[at],w[at+1],w[at+2],w[at+3]));
+}
+void main() {
+    uint head=gl_WorkGroupID.z*GROUP, kvhead=head/p.repeats, tile=gl_WorkGroupID.x;
+    uint first=tile*TILE, last=w[p.pos], lane=gl_LocalInvocationID.x;
+    if(first>last) return;
+    uint count=min(uint(TILE),last-first+1), pitch=p.kvheads*72, src=(first*p.kvheads+kvhead)*72;
+    vec4 q0[GROUP],q1[GROUP];
+    [[unroll]] for(uint h=0;h<GROUP;h++) {
+        uint at=p.q+(head+h)*256+lane*4;
+        q0[h]=query(at); q1[h]=query(at+128);
+    }
+    for(uint t=0;t<count;t++) {
+        vec4 a=unpack4(p.k+src+t*pitch,lane), b=unpack4(p.k+src+t*pitch+36,lane);
+        [[unroll]] for(uint h=0;h<GROUP;h++) {
+            float v=subgroupAdd(dot(a,q0[h])+dot(b,q1[h]))*(1.0/16);
+            if(lane==0) scores[h*TILE+t]=v;
+        }
+    }
+    barrier();
+    uint dst=p.partial+(head*p.tiles+tile)*258;
+    [[unroll]] for(uint h=0;h<GROUP;h++) {
+        float mx=-1.0/0.0;
+        for(uint t=lane;t<count;t+=32) mx=max(mx,scores[h*TILE+t]);
+        mx=subgroupMax(mx);
+        float sum=0;
+        for(uint t=lane;t<count;t+=32) {
+            float v=exp(scores[h*TILE+t]-mx); scores[h*TILE+t]=v; sum+=v;
+        }
+        sum=subgroupAdd(sum);
+        if(lane==0) { w[dst+h*p.tiles*258+256]=floatBitsToUint(mx); w[dst+h*p.tiles*258+257]=floatBitsToUint(sum); }
+    }
+    barrier();
+    vec4 acc0[GROUP],acc1[GROUP];
+    [[unroll]] for(uint h=0;h<GROUP;h++) { acc0[h]=vec4(0); acc1[h]=vec4(0); }
+    for(uint t=0;t<count;t++) {
+        vec4 a=unpack4(p.v+src+t*pitch,lane), b=unpack4(p.v+src+t*pitch+36,lane);
+        [[unroll]] for(uint h=0;h<GROUP;h++) {
+            float s=scores[h*TILE+t]; acc0[h]+=a*s; acc1[h]+=b*s;
+        }
+    }
+    [[unroll]] for(uint h=0;h<GROUP;h++) for(uint j=0;j<4;j++) {
+        uint at=dst+h*p.tiles*258+lane*4+j;
+        w[at]=floatBitsToUint(acc0[h][j]); w[at+128]=floatBitsToUint(acc1[h][j]);
+    }
+}

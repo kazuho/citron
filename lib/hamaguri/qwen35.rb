@@ -53,11 +53,24 @@ module Hamaguri
         end
       end
       build_prompt_schedule if @batch > 1
+      # Prompt replay already has its own dispatch grid and packed arguments.
+      # Scalar replay groups queries in threes and merges 64 positions per tile.
+      if @grouped_decode
+        @dispatches.each_with_index do |(kernel, _, args), i|
+          next unless kernel == 1
+          tiles = (@capacity + 63) / 64
+          @dispatches[i][1] = [tiles, args[6] * args[7] / 3]
+          args[8] = tiles
+          merge = @dispatches.fetch(i + 1).last
+          merge[6, 2] = [tiles, 64]
+        end
+      end
       place_temporaries unless @temporary.empty?
     end
 
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
       paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
+      paths[1] = File.expand_path('../../build/decode_attention.spv', __dir__) if @grouped_decode
       Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
@@ -278,6 +291,7 @@ module Hamaguri
 
     def attention(x)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
+      @grouped_decode = @capacity >= 1024 && dim == 256 && (heads/kvheads) % 3 == 0
       raise 'unsupported attention head width' unless dim <= 256 && dim % 32 == 0
       qg = matrix('attn_q', x)
       k = matrix('attn_k', x)
@@ -300,10 +314,17 @@ module Hamaguri
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
+      matrix_prompt = dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      # The matrix prompt uses its own windowed partials. Only scalar decode
+      # needs this buffer when there is no 16-position prompt replay.
+      if @grouped_decode && (matrix_prompt || @batch == 1)
+        stride = heads * ((@capacity + 63) / 64) * (dim + 2)
+        slots = 1
+      end
       partial = reserve(stride * slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots
-      if dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      if matrix_prompt
         splits = (@capacity + 127) / 128
         window = [32, splits].min
         stride = heads * window * (dim+2)

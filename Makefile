@@ -106,3 +106,8 @@ all: build/prompt_delta.spv
 
 build/prompt_delta.spv: shaders/prompt_delta.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/decode_attention.spv
+
+build/decode_attention.spv: shaders/decode_attention.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
