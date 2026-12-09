@@ -118,6 +118,38 @@ void attention() {
         put(p.c+row*dim+t,acc/sum*sigmoid(readf(p.b+(row*2+1)*dim+t)));
     }
 }
+// For deeper contexts, split each head over 16-channel output tiles.
+shared float denominators[4];
+void attention_long() {
+    uint dim=p.d, head=row/(dim/16), channel=(row%(dim/16))*16+lane%16;
+    uint part=lane/16, count=w[p.e]/16+1, stride=dim+2;
+    uint base=p.a+head*p.f*stride;
+    float mx=-1.0/0.0;
+    for(uint i=lane;i<count;i+=64) mx=max(mx,readf(base+i*stride+dim));
+    scratch[lane]=mx;
+    barrier();
+    for(uint step=32;step>0;step/=2) {
+        if(lane<step) scratch[lane]=max(scratch[lane],scratch[lane+step]);
+        barrier();
+    }
+    mx=scratch[0];
+    barrier();
+    float acc=0, denom=0;
+    for(uint i=part;i<count;i+=4) {
+        uint at=base+i*stride;
+        float factor=exp(readf(at+dim)-mx);
+        acc+=factor*readf(at+channel);
+        denom+=factor*readf(at+dim+1);
+    }
+    scratch[lane]=acc;
+    if(lane%16==0) denominators[part]=denom;
+    barrier();
+    if(lane<16) {
+        acc=scratch[lane]+scratch[16+lane]+scratch[32+lane]+scratch[48+lane];
+        denom=denominators[0]+denominators[1]+denominators[2]+denominators[3];
+        put(p.c+head*dim+channel,acc/denom*sigmoid(readf(p.b+(head*2+1)*dim+channel)));
+    }
+}
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
 // softmax denominator.
@@ -181,6 +213,7 @@ void execute_token() {
     case 5: rope_norm(); break;
     case 6: cache_write(); break;
     case 7: attention(); break;
+    case 13: attention_long(); break;
     case 8: route(); break;
     case 12: {
         float ss=0;

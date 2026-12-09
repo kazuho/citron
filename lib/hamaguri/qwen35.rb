@@ -208,7 +208,7 @@ module Hamaguri
     # Address operands that refer to token-local scratch. Weights, causal state
     # and the K/V cache are shared. Recurrent updates replay in token order.
     TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
-                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 12 => [1,2] }.freeze
+                   5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 13 => [1,2,3,5], 12 => [1,2] }.freeze
 
     def build_prompt_schedule
       @words = (@words + 15) & ~15
@@ -220,7 +220,7 @@ module Hamaguri
         kernel, groups, args = ops.next
         if kernel == 1
           merge_kernel, heads, merge = ops.next
-          raise 'expected tiled attention merge' unless merge_kernel.zero? && merge.first == 7
+          raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
           slots = @partial_slots.fetch(args[3])
           (0...@batch).step(slots) do |first|
             count = [slots, @batch-first].min
@@ -337,7 +337,11 @@ module Hamaguri
       @strides[partial] = stride
       @partial_slots[partial] = slots
       record(1, heads * tiles, qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
-      record(0, heads, 7, partial, qg, out, dim, @position, tiles)
+      if tiles >= 64
+        record(0, heads * (dim/16), 13, partial, qg, out, dim, @position, tiles)
+      else
+        record(0, heads, 7, partial, qg, out, dim, @position, tiles)
+      end
       matrix('attn_output', out)
     end
   end
