@@ -11,40 +11,37 @@ uint gg_word(uint base,uint off) {
     if((off&2)==0) return a;
     return (a>>16)|(w[base+off/4+1]<<16);
 }
-uint sign_parity(uint value) { return value|(uint(bitCount(value)&1)<<7); }
-
-float compact_grid(uint base,uint fmt,uint idx,uint q,float scale) {
+// Adjacent lanes read consecutive words from a quant plane. One scale d
+// serves eight lanes. Narrow metadata retains its checkpoint bit width.
+float compact_grid(uint weight,uint fmt,uint idx,uint q,float scale) {
     uint size=fmt==G_IQ2XXS ? 66 : fmt==G_IQ2XS ? 74 : fmt==G_IQ3XXS ? 98 : fmt==G_IQ3S ? 110 : 82;
-    uint b=(idx/8)*size,g=idx%8;
-    uint header=gg_half(base,b), lo,hi=0,signs=0, legacy;
+    bool three=fmt==G_IQ3S || fmt==G_IQ3XXS;
+    uint tile=weight+(idx/32)*size,lane=idx%32;
+    uint meta=tile+(three ? 96 : 64);
+    uint lo=w[tile+lane], signs=w[tile+32+lane],hi=three ? w[tile+64+lane] : 0;
+    uint header=gg_half(meta,2*(lane/8)),grid;
     if(fmt==G_IQ3S || fmt==G_IQ2S) {
-        bool three=fmt==G_IQ3S;
-        uint sc=three ? (gg_byte(base,b+106+g/2)>>(4*(g%2)))&15 : gg_byte(base,b+74+g);
-        header|=(sc<<16)|(gg_byte(base,b+66+g)<<24);
-        lo=gg_word(base,b+2+(three ? 8 : 4)*g);
-        if(three) hi=gg_word(base,b+6+8*g);
-        signs=gg_word(base,b+(three ? 74 : 34)+4*g);
-        legacy=three ? IQ3_S : 8;
-    } else if(fmt==G_IQ2XS) {
-        header|=gg_byte(base,b+66+g)<<16;
-        lo=0;
-        for(uint j=0;j<4;j++) {
-            uint code=gg_half(base,b+2+8*g+2*j);
-            lo|=(code&255)<<(8*j);
-            signs|=sign_parity(code>>9)<<(8*j);
-            header|=((code>>8)&1)<<(24+2*j);
-        }
-        legacy=7;
+        uint sc=three ? (gg_byte(meta,40+lane/2)>>(4*(lane%2)))&15 : gg_byte(meta,40+lane);
+        header|=(sc<<16)|(gg_byte(meta,8+lane)<<24);
+        grid=three ? IQ3_S : 8;
     } else {
-        bool three=fmt==G_IQ3XXS;
-        lo=gg_word(base,b+2+8*g);
-        if(three) hi=gg_word(base,b+6+8*g);
-        uint aux=gg_word(base,b+(three ? 66+4*g : 6+8*g));
-        header|=(aux>>28)*0x110000;
-        for(uint j=0;j<4;j++) signs|=sign_parity((aux>>(7*j))&127)<<(8*j);
-        legacy=three ? IQ3_XXS : IQ2;
+        uint extra=(((signs>>7)&0x01010101u)*0x01020408u)>>24;
+        signs&=0x7f7f7f7fu;
+        uint parity=signs^(signs>>4);
+        parity^=parity>>2;
+        parity^=parity>>1;
+        signs|=(parity&0x01010101u)<<7;
+        if(fmt==G_IQ2XS) {
+            extra=(extra|(extra<<2))&0x33;
+            extra=(extra|(extra<<1))&0x55;
+            header|=(extra<<24)|(gg_byte(meta,8+lane)<<16);
+            grid=7;
+        } else {
+            header|=extra*0x110000;
+            grid=three ? IQ3_XXS : IQ2;
+        }
     }
-    return grid_values(legacy,header,signs,lo,hi,q,scale);
+    return grid_values(grid,header,signs,lo,hi,q,scale);
 }
 
 // The original dot kernels consume per-group scales rounded to binary16
@@ -99,50 +96,52 @@ float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
     if(fmt==G_IQ1M || fmt==G_IQ1S) return compact_iq1(base,fmt,idx,q,scale);
     if(fmt>=G_IQ2XXS && fmt!=G_IQ4XS) return compact_grid(base,fmt,idx,q,scale);
     if(fmt==G_Q8) {
-        uint b=idx*34;
+        uint b=base+(idx/32)*272,lane=idx%32;
         int total=0;
-        for(uint j=0;j<8;j++) total+=dotPacked4x8EXT(int(gg_word(base,b+2+4*j)),int(w[q+1+j]));
-        return scale*unpackHalf2x16(gg_half(base,b)).x*float(total);
+        for(uint j=0;j<8;j++) total+=dotPacked4x8EXT(int(w[b+lane+32*j]),int(w[q+1+j]));
+        return scale*unpackHalf2x16(gg_half(b+256,2*lane)).x*float(total);
     }
     uint g=idx%8;
     if(fmt==G_IQ4XS) {
-        uint b=(idx/8)*136;
-        uint sc=((gg_byte(base,b+4+g/2)>>(4*(g%2)))&15)|(((gg_half(base,b+2)>>(2*g))&3)<<4);
+        uint b=base+(idx/32)*136,lane=idx%32,meta=b+128+2*(lane/8);
+        uint sc=((gg_byte(meta,4+g/2)>>(4*(g%2)))&15)|(((gg_half(meta,2)>>(2*g))&3)<<4);
         int total=0;
         for(uint j=0;j<4;j++) {
-            uint v=gg_word(base,b+8+16*g+4*j);
+            uint v=w[b+32*j+lane];
             total+=dotPacked4x8EXT(int(iq4_levels(v)),int(w[q+1+j]))+
                    dotPacked4x8EXT(int(iq4_levels(v>>4)),int(w[q+5+j]));
         }
-        return scale*(unpackHalf2x16(gg_half(base,b)).x*float(int(sc)-32))*float(total);
+        return scale*(unpackHalf2x16(w[meta]).x*float(int(sc)-32))*float(total);
     }
     if(fmt==G_Q4 || fmt==G_Q5) {
         bool five=fmt==G_Q5;
-        uint b=(idx/8)*(five ? 176 : 144);
-        uint s=gg_byte(base,b+4+g),m=gg_byte(base,b+8+g);
+        uint b=base+(idx/32)*(five ? 176 : 144),lane=idx%32;
+        uint meta=b+(five ? 160 : 128)+4*(lane/8);
+        uint s=gg_byte(meta,4+g),m=gg_byte(meta,8+g);
         if(g<4) { s&=63; m&=63; }
         else {
             uint extra=m;
             m=(extra>>4)|((s>>6)<<4);
-            s=(extra&15)|((gg_byte(base,b+g)>>6)<<4);
+            s=(extra&15)|((gg_byte(meta,g)>>6)<<4);
         }
-        vec2 factors=half_round(unpackHalf2x16(gg_word(base,b))*vec2(s,-int(m)));
+        vec2 factors=half_round(unpackHalf2x16(w[meta])*vec2(s,-int(m)));
         int total=0;
         for(uint j=0;j<8;j++) {
-            uint v=(gg_word(base,b+(five ? 48 : 16)+32*(g/2)+4*j)>>(4*(g%2)))&0x0f0f0f0fu;
-            if(five) v|=((gg_word(base,b+16+4*j)>>g)&0x01010101u)<<4;
+            uint v=(w[b+32*(j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
+            if(five) v|=((w[b+128+lane]>>j)&0x01010101u)<<4;
             total+=dotPacked4x8EXT(int(v),int(w[q+1+j]));
         }
         return scale*dot(factors,vec2(total,int(w[q+9])));
     }
-    uint b=(idx/8)*(fmt==G_Q6 ? 210 : fmt==G_Q3 ? 110 : 84);
+    uint b=(idx/8)*(fmt==G_Q3 ? 110 : 84);
+    uint lane=idx%32,tile=base+(idx/32)*210;
     ivec2 sums=ivec2(0),xsums=ivec2(0);
     vec2 factors,mins=vec2(0);
     for(uint h=0;h<2;h++) {
         uint k=2*g+h;
         if(fmt==G_Q6) {
-            int s=bitfieldExtract(int(gg_byte(base,b+192+k)),0,8);
-            factors[h]=unpackHalf2x16(gg_half(base,b+208)).x*s;
+            int s=bitfieldExtract(int(gg_byte(tile+192,2*lane+h)),0,8);
+            factors[h]=unpackHalf2x16(gg_half(tile+208,2*(lane/8))).x*s;
         } else if(fmt==G_Q3) {
             uint s=((gg_byte(base,b+96+k%8)>>(4*(k/8)))&15)|(((gg_byte(base,b+104+k%4)>>(2*(k/4)))&3)<<4);
             factors[h]=unpackHalf2x16(gg_half(base,b+108)).x*(int(s)-32);
@@ -154,8 +153,8 @@ float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {
         for(uint j=0;j<4;j++) {
             uint pos=16*h+4*j,v;
             if(fmt==G_Q6) {
-                uint lo=(gg_word(base,b+64*(g/4)+32*(g%2)+pos)>>(4*((g/2)%2)))&0x0f0f0f0fu;
-                uint hi=(gg_word(base,b+128+32*(g/4)+pos)>>(2*(g%4)))&0x03030303u;
+                uint lo=(w[tile+32*(2*h+j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
+                uint hi=(w[tile+128+32*h+lane]>>(2*j))&0x03030303u;
                 v=(((lo|(hi<<4))|0x80808080u)-0x20202020u)^0x80808080u;
             } else {
                 v=(gg_word(base,b+(fmt==G_Q3 ? 32 : 16)+32*(g/4)+pos)>>(2*(g%4)))&0x03030303u;

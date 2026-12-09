@@ -6,6 +6,7 @@ module Hamaguri
     extend Fiddle::Importer
     llama = ENV.fetch('LLAMA_BUILD', File.expand_path('../../../3p/llama.cpp/build/vulkan', __dir__))
     dlload File.join(llama, 'bin/libggml-base.so'), File.expand_path('../../build/libpack.so', __dir__)
+    extern 'int hm_compact_tiles(int, void *, void *, int, int)'
     extern 'void hm_pack_tiles(int, void *, void *, int, int)'
     extern 'void *hm_map_weights(int,size_t)'
     extern 'void hm_unmap_weights(void *,size_t)'
@@ -44,7 +45,10 @@ module Hamaguri
       (0...rows).step(chunk) do |start|
         count = [chunk, rows - start].min
         data = read_exact(io, count * stride, buffer)
-        if tile_words
+        if tile_words == :compact
+          status = hm_compact_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*stride, cols, count)
+          raise "invalid compact tile for #{tensor.name}" unless status.zero?
+        elsif tile_words
           hm_pack_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*cols/32*tile_words*4, cols, count)
         elsif expand
           convert.call(data, floats, count * cols)

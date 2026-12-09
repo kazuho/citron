@@ -4,7 +4,8 @@ module Hamaguri
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Qwen35
     QWEN4_TILES = (TILES.keys + %w[Q5_K Q6_K]).to_h do |type|
-      [type, [32 + GGUF::TYPES.index(type), nil]]
+      layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
+      [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input

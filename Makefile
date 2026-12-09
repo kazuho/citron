@@ -61,8 +61,8 @@ build/attention_tile.spv: shaders/attention_tile.comp | build
 
 all: build/libpack.so build/tile_matvec.spv
 
-build/libpack.so: native/pack.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
-	$(CC) $(CFLAGS) -O3 -fopenmp -fPIC -shared -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/ggml/src $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lggml-base
+build/libpack.so: native/pack.c native/compact.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+	$(CC) $(CFLAGS) -O3 -fopenmp -fPIC -shared -I$(LLAMA_SRC)/ggml/include -I$(LLAMA_SRC)/ggml/src $(filter %.c,$^) -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lggml-base
 
 build/tile_matvec.spv: shaders/tile_matvec.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

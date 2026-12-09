@@ -27,14 +27,16 @@ File.open(model.path, 'rb') do |io|
     x = tables.size/4
     qx = x + cols
     w = qx + cols/32*10
-    out = w + (words ? rows*cols/32*words : rows*stride/4)
+    out = w + (words.is_a?(Integer) ? rows*cols/32*words : rows*stride/4)
     vk.open((out+rows)*4, File.join(build,'prepare.spv')) do |ctx, arena|
       abort 'expected RX 7900 XTX' unless vk.hm_device_name(ctx).to_s.include?('7900 XTX')
       code = File.binread(File.join(build,'tile_matvec.spv'))
       vk.check(vk.hm_add_variant(ctx, code, code.size, 2, [format,0].pack('L2')))
       arena[0,tables.size] = tables
       arena[x*4,input.size] = input
-      if words
+      if words == :compact
+        abort "invalid compact tile" unless weights.hm_compact_tiles(type_id,raw,arena+w*4,cols,rows).zero?
+      elsif words
         weights.hm_pack_tiles(type_id, raw, arena+w*4, cols, rows)
       else
         arena[w*4,raw.bytesize] = raw
