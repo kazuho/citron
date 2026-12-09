@@ -132,7 +132,7 @@ module Hamaguri
       @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
       @expert_order = reserve(@ordered_jobs) if @batch >= 8 && meta('expert_count') == 256
       stride = 4 * meta('ssm.time_step_rank')
-      @delta_coefficients = reserve(@batch * stride)
+      @delta_coefficients ||= reserve(@batch * stride)
       @strides[@delta_coefficients] = stride
       nil
     end
@@ -253,6 +253,13 @@ module Hamaguri
       end
       unless groups.is_a?(Array)
         first, second = @variants.key(kernel)
+        if @saving_prefix && [3,5,6,7].include?(@batch)
+          tile = prompt_kernel('qwen4_verify_partial',[first,second])
+          params = args.dup
+          params[14] = @batch
+          @prompt_dispatches << [tile,params.pack('L16'),groups,1]
+          return
+        end
         if [2,4].include?(@batch)
           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]

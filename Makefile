@@ -77,7 +77,10 @@ all: build/decode_prompt.spv build/attention_tile_prompt.spv build/prepare_promp
 build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
-all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv
+all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv build/qwen4_verify_partial.spv
+
+build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@
 
 build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@

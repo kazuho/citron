@@ -13,7 +13,8 @@ module Hamaguri
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
                 elsif shader == 'decode_prompt' || shader == 'decode_qwen4_prompt'
-                  op = params_buffer.unpack1('L', offset: (params.unpack1('L') - base/16)*64)
+                  address = params.unpack1('L')
+                  op = @shared_opcodes&.[](address) || params_buffer.unpack1('L',offset:(address-base/16)*64)
                   "prompt op #{op}"
                 else
                   shader || 'projection'
@@ -182,9 +183,23 @@ module Hamaguri
                when 2 then [0,1,2,4,5,6,7]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
+      # Verification widths can read the same prefix of immutable token rows.
+      reused = false
+      if @param_prefixes
+        key = [kernel,args,fields,first]
+        previous = @param_prefixes[key]
+        if previous && previous.last >= count
+          start = previous.first
+          reused = true
+        else
+          @param_prefixes[key] = [start,count]
+          (@shared_opcodes ||= {})[start] = args.first if kernel.zero?
+        end
+      end
       serial = kernel.zero? && serial_op?(args.first)
       schedule = [start, serial ? count : 0].pack('L2').ljust(64, "\0")
       @prompt_dispatches << [prompt_kernel(prompt_shader(kernel)), schedule, groups, serial ? 1 : count]
+      return if reused
       (first...first+count).each do |token|
         params = args.dup
         params[15] = @position + token if serial

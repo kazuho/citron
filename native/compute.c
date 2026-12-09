@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 14
+#define EXTRA_COMMANDS 18
 
 typedef struct { uint32_t device, bytes, host; } TransferSpan;
 
@@ -243,10 +243,10 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     c->profile_mode = getenv("HAMAGURI_PROFILE_PROMPT") ? 1 : 0;
     const char *width = getenv("HAMAGURI_PROFILE_VERIFY_WIDTH");
     if (width) {
-        if (strcmp(width, "2") == 0) c->profile_mode = 2;
-        else if (strcmp(width, "4") == 0) c->profile_mode = 3;
-        else if (strcmp(width, "8") == 0) c->profile_mode = 4;
-        else { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
+        static const uint8_t modes[] = {2,16,3,17,18,19,4};
+        if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        c->profile_mode = modes[width[0] - '2'];
     }
     if (timestamps && (getenv("HAMAGURI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,

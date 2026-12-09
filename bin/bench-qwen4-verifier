@@ -13,13 +13,13 @@ vocab = Vocab.hm_vocab_open(path)
 abort 'vocabulary unavailable' if vocab.null?
 begin
   ids = Vocab.tokens(vocab,File.binread(prompt))
-  suffix = Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 20)
+  suffix = Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 40)
 ensure
   Vocab.hm_vocab_close(vocab)
 end
 capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT',262144))
 batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
-widths = [1,2,4,8]
+widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
 Hamaguri::Qwen4Verifier.open(model,capacity,batch:batch,split_ffn:true) do |v|

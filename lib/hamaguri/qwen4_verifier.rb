@@ -4,7 +4,7 @@ require_relative 'vocab'
 module Hamaguri
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
-    WIDTH_MODES = {1=>0, 2=>2, 4=>3, 8=>4}.freeze
+    WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
     PREFIX_BASE = 6
@@ -114,7 +114,8 @@ module Hamaguri
       main = [@prompt_base,@prompt_params,@prompt_dispatches]
       @verify = {}
       @saving_prefix = true
-      WIDTH_MODES.each_key do |width|
+      @param_prefixes = {}
+      WIDTH_MODES.keys.reverse_each do |width|
         next if width == 1
         @batch = width
         @expert_order = nil
@@ -125,6 +126,7 @@ module Hamaguri
           @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
         end
       end
+      @param_prefixes = nil
       @saving_prefix = false
       if max_batch > TAIL_WIDTH
         @batch = TAIL_WIDTH

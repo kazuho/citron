@@ -34,7 +34,8 @@ begin
   raise 'cannot open prepared DFlash2 model on Vulkan' if handle.null?
   taps = d.hm_draft_taps(handle)[0,20].unpack('l<5')
   batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
-  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:k,taps:taps,batch:batch) do |v|
+  candidates = temp.zero? ? 1 : k
+  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch) do |v|
     warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
     start = clock
     inject = lambda do |pos,n,features|
@@ -64,7 +65,7 @@ begin
     live = emit.call(anchor)
     while live
       pos = v.position
-      if pos+8>capacity
+      if pos+width>capacity
         anchor = d.draw(d.target(v.step(anchor),temp,top_p),rng)
         live = emit.call(anchor)
         next
@@ -74,9 +75,7 @@ begin
       elapsed[:draft] += clock-t
       t = clock
       block = [anchor]+proposals.map(&:first)
-      lanes = [1,2,4,8].find { |n| n>=block.size }
-      inputs = block + [anchor]*(lanes-block.size)
-      rows = v.verify(inputs, minimum_keep:1).first(block.size)
+      rows = v.verify(block,minimum_keep:1)
       good,next_id = d.accept(proposals,rows,temp,top_p,rng)
       elapsed[:verify] += clock-t
       t = clock
