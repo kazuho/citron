@@ -23,6 +23,15 @@ The verifier now groups up to eight layers per arena and keeps each of the five 
 
 On the full RFC, DFlash2 with the BF16 draft took 22.394 s to first token (2,373 input tok/s) and emitted 204.99 tok/s, up from 1,906 and 180.68 respectively. Both runs accepted 273 of 493 proposals in 97 rounds and emitted the same 368 tokens. A separate check exercised all 13 rollback cases at widths 1, 2, 4 and 8 against sequential candidate rows and full next-token logits.
 
+The verifier processes the remaining prompt in complete groups of 32 before stepping the final positions. Full-batch target features stay on device until the drafter requests them. With these changes the same BF16 RFC run took 19.642 s to first token (2,706 input tok/s) and emitted 207.30 tok/s with identical output and acceptance.
+
+| 65,024-token greedy prompt | Q8 draft emitted tok/s, trials 0 / 1 / 2 | Median | Published Strata median |
+|---|---|---:|---:|
+| English | 122.19 / 91.46 / 95.63 | 95.63 | 227.5 |
+| Python | 212.60 / 159.20 / 181.32 | 181.32 | 269.8 |
+
+Each run reproduced the ordinary runner’s 256 output tokens. The English trials emitted 2.06–2.53 tokens per round and the Python trials 3.81–4.11. These are measured end-to-end rates including draft, target verification, rollback and feature transfer. The Q8 draft used 912.70 MiB in the llama.cpp Vulkan model buffer, compared with 1,151.76 MiB for BF16. Reproduce the Q8 draft from the BF16 draft with `llama-quantize --tensor-type 'selector_.*=bf16' DRAFT_BF16.gguf DRAFT_Q8.gguf q8_0`, then run `bin/prepare-dflash2 DRAFT_Q8.gguf TARGET.gguf DRAFT_Q8_HEAD.gguf` to attach the target embedding and output head.
+
 ### Compact projections and shared prompt reads
 
 Partial BF16 weight planes and the corresponding activation transpose cut a 2,048-by-512 projection from 0.244 to 0.064 ms in GPU replay. The model runner pays for both activation transposes. Sparse index scoring now shares each 16-key tile among 32 queries. The router shares each weight tile across eight input positions and eight output rows. The residual stream normalization writes the floating-point and quantized outputs in one dispatch. Packed resident weights still occupy 13.060 GiB. Target arenas use 16.643 GiB at 262,144 tokens and 14.415 GiB at 65,536.

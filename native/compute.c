@@ -4,6 +4,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
+#define EXTRA_COMMANDS 14
 
 typedef struct { uint32_t device, bytes, host; } TransferSpan;
 
@@ -31,7 +32,7 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[12];
+    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -460,7 +461,7 @@ int hm_begin_prompt(Compute *c) {
 // Extra reusable schedules share the resident arena (verification widths and
 // state copies). Each chain submission selects the same slot in every group.
 int hm_begin_extra(Compute *c, unsigned slot) {
-    if (slot >= 12 || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
+    if (slot >= EXTRA_COMMANDS || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
     if (!c->decode_cmd) c->decode_cmd = c->cmd;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -492,7 +493,7 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
     uint32_t total = 0;
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
-        if (!length || length > count || mode > 13) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t i = 0; i < length; ++i) {
             Compute *c = groups[i];
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :

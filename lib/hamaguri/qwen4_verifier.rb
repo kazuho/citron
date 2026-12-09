@@ -8,6 +8,9 @@ module Hamaguri
     SAVE = 5
     RESTORE = 6
     PREFIX_BASE = 6
+    PREFILL_TAIL = 14
+    PROMPT_FEATURES = 15
+    TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
@@ -91,7 +94,10 @@ module Hamaguri
     end
 
     def record_aux_outputs(ctx,width)
-      Compute.hm_output(ctx,@tap*4,width*@emb*4) if @tap
+      return unless @tap
+      # Full-batch features stay in their pinned device ranges until requested.
+      return if width == @batch && width > TAIL_WIDTH
+      Compute.hm_output(ctx,@tap*4,width*@emb*4)
     end
 
     def select_output(greedy)
@@ -120,6 +126,12 @@ module Hamaguri
         end
       end
       @saving_prefix = false
+      if max_batch > TAIL_WIDTH
+        @batch = TAIL_WIDTH
+        @expert_order = nil
+        super
+        @verify[TAIL_WIDTH] = [@prompt_base,@prompt_params,@prompt_dispatches]
+      end
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
     end
@@ -130,10 +142,16 @@ module Hamaguri
 
     def record_extra_schedules(ctx, previous, readback)
       @verify.each do |width,(_,_,dispatches)|
-        Compute.check(Compute.hm_begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
+        mode = width == TAIL_WIDTH ? PREFILL_TAIL : WIDTH_MODES.fetch(width)
+        Compute.check(Compute.hm_begin_extra(ctx, mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
         Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
+        Compute.check(Compute.hm_finish(ctx))
+      end
+      if @batch > TAIL_WIDTH
+        Compute.check(Compute.hm_begin_extra(ctx,PROMPT_FEATURES-2))
+        Compute.hm_output(ctx,@tap*4,@batch*@emb*4) if @tap
         Compute.check(Compute.hm_finish(ctx))
       end
       (SAVE..PREFIX_BASE+7).each do |mode|
@@ -193,14 +211,22 @@ module Hamaguri
     def prefill(ids)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      tail = Qwen4VerifierGraph::TAIL_WIDTH
       ids.each_slice(@batch) do |chunk|
         if chunk.size == @batch
           forward(chunk,1,false)
           yield(@position-@batch,@batch) if block_given?
-        else
-          chunk.each do |id|
-            forward([id],0,false)
-            yield(@position-1,1) if block_given?
+          next
+        end
+        chunk.each_slice(tail) do |part|
+          if @batch > tail && part.size == tail
+            forward(part,Qwen4VerifierGraph::PREFILL_TAIL,false)
+            yield(@position-tail,tail) if block_given?
+          else
+            part.each do |id|
+              forward([id],0,false)
+              yield(@position-1,1) if block_given?
+            end
           end
         end
       end
@@ -215,6 +241,10 @@ module Hamaguri
     end
 
     def features(count)
+      if @pending_prompt_features
+        Compute.check(Compute.hm_run_chain(@chain,@active.size-1,Qwen4VerifierGraph::PROMPT_FEATURES))
+        @pending_prompt_features = false
+      end
       layers = @active.filter_map { |g,_,arena| arena[g.tap*4,count*8192] if g.tap }
       raise 'expected five target feature taps' unless layers.size==5
       count.times.map { |i| layers.map { |data| data.byteslice(i*8192,8192) }.join }.join
@@ -281,6 +311,7 @@ module Hamaguri
         arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
       end
       run(mode,head,checkpoint:checkpoint)
+      @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @position += ids.size
       return unless head
       graph,_,arena = @active.last
