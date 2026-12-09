@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=304;
+layout(constant_id=1) const uint second_format=48;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#include "tile_dot.glsl"
+
+vec2 reduce_pair(vec2 v,uint width) {
+    if(width==16) return subgroupClusteredAdd(v,16);
+    return subgroupClusteredAdd(v,32);
+}
+
+// The down projection has one 32-weight block per lane. Gate and up
+// have two. Keep them in registers for the entire run of this expert.
+void main() {
+    uint descriptor=w[p.order+gl_WorkGroupID.y];
+    uint count=descriptor>>24;
+    if(count==0) return;
+    uint offset=p.order+gl_NumWorkGroups.y+(descriptor&0xffffffu);
+    uint id=w[p.ids+w[offset]];
+    uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
+    uint fmt=(first_format&255u)-32,uf=second_format-32;
+    uint width=second_format==0 ? 16 : 32;
+    uint step=128/width,lane=gl_LocalInvocationIndex%width,blocks=p.cols/32;
+    uint row=gl_WorkGroupID.x*(2*step)+gl_LocalInvocationIndex/width;
+    // Each pair holds the two output rows computed by this lane cluster.
+    QuantBlock a0,b0,u0,v0,a1,b1,u1,v1;
+    uint i=row*blocks+lane;
+    uint i2=i+step*blocks;
+    load_quant_block(first,fmt,i,a0);
+    load_quant_block(first,fmt,i2,b0);
+    if(second_format!=0) {
+        load_quant_block(first,fmt,i+32,a1);
+        load_quant_block(first,fmt,i2+32,b1);
+        load_quant_block(second,uf,i,u0);
+        load_quant_block(second,uf,i2,v0);
+        load_quant_block(second,uf,i+32,u1);
+        load_quant_block(second,uf,i2+32,v1);
+    }
+    for(uint t=0;t<count;t+=4) {
+        [[unroll]] for(uint m=0;m<4;m++) {
+            if(t+m>=count) break;
+            uint job=w[offset+t+m],token=p.slot_input!=0 ? job : job/p.used;
+            uint q=p.qx+(token*blocks+lane)*10;
+            float scale=uintBitsToFloat(w[q]);
+            vec2 gate=vec2(quant_dot(a0,fmt,q,scale),quant_dot(b0,fmt,q,scale));
+            if(second_format!=0) {
+                vec2 up=vec2(quant_dot(u0,uf,q,scale),quant_dot(v0,uf,q,scale));
+                q+=320;
+                scale=uintBitsToFloat(w[q]);
+                gate+=vec2(quant_dot(a1,fmt,q,scale),quant_dot(b1,fmt,q,scale));
+                up+=vec2(quant_dot(u1,uf,q,scale),quant_dot(v1,uf,q,scale));
+                gate=reduce_pair(gate,width);
+                gate=gate/(1.0+exp(-gate))*reduce_pair(up,width);
+            } else gate=reduce_pair(gate,width);
+            if(lane==0) {
+                uint at=p.outvec+job*p.rows+row;
+                w[at]=floatBitsToUint(gate.x);
+                w[at+step]=floatBitsToUint(gate.y);
+            }
+        }
+    }
+}

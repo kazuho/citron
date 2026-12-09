@@ -233,6 +233,20 @@ module Hamaguri
           @prompt_dispatches << [prompt_kernel('qwen4_iq4_matrix_prompt'),args.pack('L16'),args[9]/64,@batch/64]
           return
         end
+        if @batch >= 64 && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
+          panel = case args[3]
+                  when 256 then [1,2,32] if (first & 1024) != 0
+                  when 512 then [1,2,32] if (first & 512) != 0
+                  when 2048 then [2,4,64]
+                  when 4096 then [4,2,64]
+                  end
+          if panel
+            blocks,rows,tokens = panel
+            projection = prompt_kernel("qwen4_panel#{blocks}_prompt",[first,second])
+            @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
+            return
+          end
+        end
         # Wider projections amortize each weight load across 32 prompt positions.
         if @batch >= 64 && (first & 255) >= 32 && second.zero?
           wide = args[3] >= 1024 && args[9] >= 512
@@ -244,11 +258,27 @@ module Hamaguri
         return super
       end
       if @expert_order
-        if args[13].zero?
-          sort = [37,args[10],@expert_order,@batch*args[14],@expert_tile,@ordered_jobs]
-          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
-        end
         first, second = @variants.key(kernel)
+        segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
+                    args[6].zero? && args[7].zero? &&
+                    ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
+                     (args[3] == 512 && second.zero? && (first & 1536) == 512))
+        order = [args[10],segmented]
+        jobs = @batch*args[14]
+        segments = (jobs+256*63)/64
+        if args[13].zero? || @previous_order != order
+          sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
+                             [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
+          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+          @previous_order = order
+        end
+        if segmented
+          args = args.dup
+          args[15] = @expert_order
+          projection = prompt_kernel('qwen4_segment_prompt',[first,second])
+          @prompt_dispatches << [projection,args.pack('L16'),groups.first/2,segments]
+          return
+        end
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
         groups_x = groups.first
         if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&

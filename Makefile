@@ -207,3 +207,18 @@ all: build/qwen4_projection32_prompt.spv
 
 build/qwen4_projection32_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=32 $< -o $@
+
+all: build/qwen4_segment_prompt.spv
+
+build/qwen4_segment_prompt.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+QWEN4_PANELS = build/qwen4_panel1_prompt.spv build/qwen4_panel2_prompt.spv build/qwen4_panel4_prompt.spv
+
+all: $(QWEN4_PANELS)
+
+build/qwen4_panel1_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=1 -DPANEL_ROWS=2 -DPANEL_TOKENS=32
+build/qwen4_panel2_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=2 -DPANEL_ROWS=4 -DPANEL_TOKENS=64
+build/qwen4_panel4_prompt.spv: PANEL_FLAGS = -DBLOCKS_PER_LANE=4 -DPANEL_ROWS=2 -DPANEL_TOKENS=64
+$(QWEN4_PANELS): shaders/qwen4_panel_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O $(PANEL_FLAGS) $< -o $@

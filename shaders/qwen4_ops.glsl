@@ -275,7 +275,32 @@ void order_experts() {
         w[p.b+dest]=job;
     }
 }
+// Emit a descriptor per nonempty segment and one original job ID per route.
+void segment_experts() {
+    for(uint i=lane;i<256;i+=64) sort_id[i]=0;
+    for(uint i=lane;i<p.e;i+=64) w[p.b+i]=0;
+    memoryBarrierBuffer();
+    barrier();
+    for(uint job=lane;job<p.c;job+=64) atomicAdd(sort_id[w[p.a+job]],1);
+    barrier();
+    if(lane==0) {
+        uint offset=0,tile=0;
+        for(uint id=0;id<256;id++) {
+            uint count=sort_id[id];
+            sort_id[id]=offset;
+            for(uint j=0;j<count;j+=p.d)
+                w[p.b+tile++]=(offset+j)|(min(count-j,p.d)<<24);
+            offset+=count;
+        }
+    }
+    barrier();
+    for(uint job=lane;job<p.c;job+=64) {
+        uint dest=atomicAdd(sort_id[w[p.a+job]],1);
+        w[p.b+p.e+dest]=job;
+    }
+}
 void qwen4_op() {
+    if(p.op==38) { segment_experts(); return; }
 #ifndef PROMPT
     if(p.op==39 || p.op==40) { scatter_pools(); return; }
 #endif

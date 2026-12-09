@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint first_format=40;
+layout(constant_id=1) const uint second_format=0;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+#include "tile_dot.glsl"
+
+float reduce_dot(float v,uint width) {
+    if(width==8) return subgroupClusteredAdd(v,8);
+    if(width==16) return subgroupClusteredAdd(v,16);
+    return subgroupClusteredAdd(v,32);
+}
+
+// Keep the complete set of quant blocks assigned to this lane in registers.
+// Four consecutive prompt rows consume them before moving to the next four.
+void main() {
+    // Adjacent workgroups process different token panels of the same rows.
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint first=(linear%gl_NumWorkGroups.y)*PANEL_TOKENS;
+    uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
+    uint step=128/width,lane=gl_LocalInvocationIndex%width;
+    uint row0=(linear/gl_NumWorkGroups.y)*PANEL_ROWS*step+gl_LocalInvocationIndex/width;
+    uint blocks=p.cols/32;
+    uint fmt=(first_format&255u)-32,uf=second_format-32;
+    QuantBlock weights[PANEL_ROWS][BLOCKS_PER_LANE],up[PANEL_ROWS][BLOCKS_PER_LANE];
+    [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
+        uint i=min(row0+r*step,p.rows-1)*blocks+lane+k*width;
+        load_quant_block(p.a,fmt,i,weights[r][k]);
+        if(second_format!=0) load_quant_block(p.b,uf,i,up[r][k]);
+    }
+    for(uint t=first;t<first+PANEL_TOKENS;t+=4) {
+        [[unroll]] for(uint m=0;m<4;m++) {
+            float result[PANEL_ROWS],aux[PANEL_ROWS];
+            [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                result[r]=0;
+                aux[r]=0;
+            }
+            [[unroll]] for(uint k=0;k<BLOCKS_PER_LANE;k++) {
+                uint q=p.qx+((t+m)*blocks+lane+k*width)*10;
+                float scale=uintBitsToFloat(w[q]);
+                [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                    result[r]+=quant_dot(weights[r][k],fmt,q,scale);
+                    if(second_format!=0) aux[r]+=quant_dot(up[r][k],uf,q,scale);
+                }
+            }
+            [[unroll]] for(uint r=0;r<PANEL_ROWS;r++) {
+                float value=reduce_dot(result[r],width);
+                if(second_format!=0) {
+                    float u=reduce_dot(aux[r],width);
+                    if(p.inv!=0) {
+                        float inv=uintBitsToFloat(w[p.inv+t+m]);
+                        value*=inv;
+                        u*=inv;
+                    }
+                    value=value/(1+exp(-value))*u;
+                } else if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+t+m]);
+                uint row=row0+r*step,index=(t+m)*p.rows+row;
+                if(lane==0 && row<p.rows) {
+                    if(p.residual!=0) value+=uintBitsToFloat(w[p.residual+index]);
+                    w[p.outvec+index]=floatBitsToUint(value);
+                }
+            }
+        }
+    }
+}

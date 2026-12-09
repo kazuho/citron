@@ -55,13 +55,25 @@ ensure
   embedding&.close
 end
 
-def ordered_jobs(ids, used, experts, chunk, tile)
+def ordered_jobs(ids, used, experts, chunk, tile, segmented)
   order = []
   grids = []
   ids.each_slice(chunk*used).with_index do |jobs,i|
     start = order.size
     by_expert = Array.new(experts) { [] }
     jobs.each_with_index { |expert,j| by_expert.fetch(expert) << i*chunk*used+j }
+    if segmented
+      offset = 0
+      by_expert.each do |assigned|
+        assigned.each_slice(tile) do |segment|
+          order << (segment.size << 24 | offset)
+          offset += segment.size
+        end
+      end
+      grids << [start,order.size-start]
+      by_expert.each { |assigned| order.concat(assigned) }
+      next
+    end
     by_expert.each do |assigned|
       order.concat(assigned)
       order.concat([0xffffffff] * (-assigned.size % tile))
@@ -71,13 +83,13 @@ def ordered_jobs(ids, used, experts, chunk, tile)
   [order,grids]
 end
 
-def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1)
+def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmented: false)
   vk = Hamaguri::Compute
   gate,up = %w[gate up].map { |name| model.tensors.fetch("blk.7.ffn_#{name}_exps.weight") }
   raise 'expected matching IQ3_S experts' unless [gate,up].all? { |t| t.type == 'IQ3_S' && t.dims == gate.dims }
   cols,rows,experts = gate.dims
   used = model.metadata.fetch('qwen4exp.expert_used_count')
-  order,grids = ordered_jobs(ids,used,experts,chunk,tile)
+  order,grids = ordered_jobs(ids,used,experts,chunk,tile,segmented)
   tables = File.binread('build/iq-tables.bin')
   stride = Hamaguri::Weights.row_size(gate)*rows/4
   xi = tables.bytesize/4
@@ -111,7 +123,7 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1)
       buf.unpack('d*').sum
     end
     digest = Digest::SHA256.hexdigest(mem[output*4,output_bytes])
-    puts '%5d tokens, %2d rows/tile, %d channels/cluster, %d/%d assignments, %.2f ms, %s' %
+    puts '%5d tokens, %2d rows/tile, %d channels/cluster, %d assignments, %d order words, %.2f ms, %s' %
          [chunk,tile,rows_per_cluster,ids.size,order.size,times.last(5).sort[2],digest]
     digest
   end
@@ -148,5 +160,10 @@ Dir.mktmpdir do |dir|
     end
     reference ||= digest
     raise 'routed output changed' unless reference == digest
+  end
+  shader = File.binread('build/qwen4_segment_prompt.spv')
+  [768,8192].each do |chunk|
+    digest = replay(model,ids,input,chunk,64,shader,rows_per_cluster:2,segmented:true)
+    raise 'segmented routed output changed' unless digest == reference
   end
 end

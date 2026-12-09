@@ -70,6 +70,34 @@ vk.open(272*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,a
 
 end
 
+# Segment descriptors must cover every route exactly once, even when one expert
+# receives almost all the jobs or a new run reuses a much longer descriptor list.
+jobs = 768*8
+slots = (jobs+256*63)/64
+vk.open((2*jobs+slots)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  vk.hm_record(ctx,0,[38,0,jobs,jobs,64,slots].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.hm_finish(ctx))
+  [Array.new(jobs) { rng.rand(256) }, Array.new(jobs,255)].each do |ids|
+    arena[0,jobs*4] = ids.pack('L*')
+    vk.check(vk.hm_run(ctx))
+    descriptors = arena[jobs*4,slots*4].unpack('L*')
+    order = arena[(jobs+slots)*4,jobs*4].unpack('L*')
+    abort 'missing or duplicated route' unless order.sort == (0...jobs).to_a
+    offset = 0
+    ids.tally.sort.each do |expert,count|
+      while count.positive?
+        n = [count,64].min
+        abort 'invalid segment bounds' unless descriptors.shift == (n << 24 | offset)
+        abort 'mixed experts in segment' unless order[offset,n].all? { |job| ids[job] == expert }
+        offset += n
+        count -= n
+      end
+    end
+    abort 'stale segment' unless descriptors.all?(&:zero?)
+  end
+end
+puts '64-assignment expert segments matched the CPU grouping'
+
 # Sampling uses the same reduction recursively on score/ID pairs.
 vocab = 23017
 k = 20
