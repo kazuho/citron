@@ -20,6 +20,33 @@ module Hamaguri
 
     private
 
+    # Place large, simultaneously live prompt tensors first. Small intermediate
+    # rows can occupy gaps between them in different layers of the group.
+    def pack_temporaries(spans, base)
+      locations = {}
+      regions = []
+      stop = base
+      spans.sort_by { |addr,(first,_)| [-@temporary.fetch(addr),first] }.each do |addr,(first,last)|
+        size = @temporary.fetch(addr)
+        start = base
+        regions.each do |offset,limit,from,to|
+          next if last < from || first > to
+          break if start+size <= offset
+          start = [start,limit].max
+        end
+        finish = start+size
+        regions.insert(regions.bsearch_index { |r| r.first >= start } || regions.size,[start,finish,first,last])
+        locations[addr] = start
+        stop = [stop,finish].max
+      end
+      [locations,stop]
+    end
+
+    def attention_workspace(stride, slots)
+      return super unless @sparse && @batch >= 64
+      alloc(stride,rows:slots)
+    end
+
     def pinned_temporaries = super - [@input,@output]
 
     # Share weights, KV and token-local buffers across both prompt widths.

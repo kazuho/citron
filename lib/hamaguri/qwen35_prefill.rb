@@ -199,6 +199,26 @@ module Hamaguri
 
     def temporary_operands(_kernel, args) = args
 
+    def pack_temporaries(spans, base)
+      locations = {}
+      stop = base
+      active = []
+      spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
+        active.reject! { |x| x[2] < first }
+        start = base
+        size = @temporary.fetch(addr)
+        active.each do |used, length, _|
+          break if start+size <= used
+          start = [start,used+length].max
+        end
+        active << [start,size,last]
+        active.sort_by!(&:first)
+        locations[addr] = start
+        stop = [stop,start+size].max
+      end
+      [locations,stop]
+    end
+
     def place_temporaries
       ends = @temporary.map { |addr,size| addr+size }
       addrs = @temporary.keys
@@ -226,21 +246,10 @@ module Hamaguri
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end
       base = @words
-      active = []
-      spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
-        next if locations.key?(addr)
-        active.reject! { |x| x[2] < first }
-        start = base
-        size = @temporary.fetch(addr)
-        active.each do |used, length, _|
-          break if start+size <= used
-          start = [start, used+length].max
-        end
-        active << [start,size,last]
-        active.sort_by!(&:first)
-        locations[addr] = start
-        @words = [@words,start+size].max
-      end
+      movable = spans.reject { |addr,_| locations.key?(addr) }
+      placements,stop = pack_temporaries(movable,base)
+      locations.merge!(placements)
+      @words = stop
       resolve = lambda do |word|
         addr = owner.call(word)
         next word unless addr

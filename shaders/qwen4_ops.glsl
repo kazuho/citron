@@ -261,8 +261,7 @@ void order_experts() {
     memoryBarrierBuffer();
     barrier();
     for(uint job=lane;job<p.c;job+=64)
-        w[p.b+p.e+job]=atomicAdd(sort_id[w[p.a+job]],1);
-    memoryBarrierBuffer();
+        atomicAdd(sort_id[w[p.a+job]],1);
     barrier();
     if(lane==0) {
         uint offset=0;
@@ -272,7 +271,8 @@ void order_experts() {
     }
     barrier();
     for(uint job=lane;job<p.c;job+=64) {
-        w[p.b+sort_id[w[p.a+job]]+w[p.b+p.e+job]]=job;
+        uint dest=atomicAdd(sort_id[w[p.a+job]],1);
+        w[p.b+dest]=job;
     }
 }
 void qwen4_op() {

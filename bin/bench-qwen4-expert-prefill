@@ -132,7 +132,7 @@ ids,input = capture(model,tokens)
 ENV['HAMAGURI_PROFILE'] = '1'
 Dir.mktmpdir do |dir|
   reference = nil
-  [[256,4],[512,8],[8192,4],[8192,8],[8192,16],[8192,32]].each do |chunk,tile|
+  [[256,4],[512,8],[768,16],[8192,4],[8192,8],[8192,16],[8192,32]].each do |chunk,tile|
     spv = "build/qwen4_expert_tile#{tile}.spv"
     unless File.file?(spv)
       spv = File.join(dir,"tile#{tile}.spv")
@@ -140,8 +140,9 @@ Dir.mktmpdir do |dir|
              'shaders/tile_matvec.comp','-o',spv,exception:true)
     end
     digest = replay(model,ids,input,chunk,tile,File.binread(spv))
-    if chunk == 512 && tile == 8
-      paired = File.binread('build/qwen4_routed_prompt.spv')
+    if [8,16].include?(tile) && chunk <= 768
+      name = tile == 8 ? 'qwen4_routed_prompt' : 'qwen4_routed16_prompt'
+      paired = File.binread("build/#{name}.spv")
       check = replay(model,ids,input,chunk,tile,paired,rows_per_cluster:2)
       raise 'paired routed output changed' unless check == digest
     end

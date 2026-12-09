@@ -13,18 +13,21 @@ vec2 reduce_pair(vec2 x,uint width) {
     if(width==16) return subgroupClusteredAdd(x,16);
     return subgroupClusteredAdd(x,32);
 }
-// A lane cluster shares eight routed inputs across a pair of output rows.
+#ifndef TOKEN_TILE
+#define TOKEN_TILE 8
+#endif
+// Share one tile of routed inputs across a pair of output rows.
 void main() {
     uint fmt=(first_format&255u)-32, otherfmt=second_format-32;
     uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
     uint step=128/width, lane=gl_LocalInvocationIndex%width, blocks=p.cols/32;
     uint row=gl_WorkGroupID.x*step*2+gl_LocalInvocationIndex/width;
-    uint jobs[8];
-    [[unroll]] for(uint t=0;t<8;t++) jobs[t]=w[p.order+gl_WorkGroupID.y*8+t];
+    uint jobs[TOKEN_TILE];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) jobs[t]=w[p.order+gl_WorkGroupID.y*TOKEN_TILE+t];
     if(jobs[0]==0xffffffffu) return;
     uint id=w[p.ids+jobs[0]], first=p.a+id*p.first_stride, second=p.b+id*p.second_stride;
-    vec2 gate[8],up[8];
-    [[unroll]] for(uint t=0;t<8;t++) {gate[t]=vec2(0);up[t]=vec2(0);}
+    vec2 gate[TOKEN_TILE],up[TOKEN_TILE];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {gate[t]=vec2(0);up[t]=vec2(0);}
     for(uint k=lane;k<blocks;k+=width){
         uint i=row*blocks+k,i2=(row+step)*blocks+k;
         QuantBlock a,b,ua,ub;
@@ -34,7 +37,7 @@ void main() {
             load_quant_block(second,otherfmt,i,ua);
             load_quant_block(second,otherfmt,i2,ub);
         }
-        [[unroll]] for(uint t=0;t<8;t++) {
+        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
             if(jobs[t]==0xffffffffu) continue;
             uint token=p.slot_input!=0 ? jobs[t] : jobs[t]/p.used;
             uint q=p.qx+(token*blocks+k)*10;
@@ -43,7 +46,7 @@ void main() {
             if(second_format!=0) up[t]+=vec2(quant_dot(ua,otherfmt,q,scale),quant_dot(ub,otherfmt,q,scale));
         }
     }
-    [[unroll]] for(uint t=0;t<8;t++) {
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
         if(jobs[t]==0xffffffffu) continue;
         vec2 g=reduce_pair(gate[t],width);
         if(second_format!=0) g=(g/(1.0+exp(-g)))*reduce_pair(up[t],width);

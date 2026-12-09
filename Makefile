@@ -197,3 +197,13 @@ all: build/qwen4_routed_prompt.spv
 
 build/qwen4_routed_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/qwen4_routed16_prompt.spv
+
+build/qwen4_routed16_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=16 $< -o $@
+
+all: build/qwen4_projection32_prompt.spv
+
+build/qwen4_projection32_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=32 $< -o $@

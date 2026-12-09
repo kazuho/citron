@@ -13,12 +13,12 @@ module Hamaguri
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false)
-      default = verifier ? 128 : 512
+      default = verifier ? 128 : 768
       Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
     def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
-      raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 1024' unless batch.between?(1,32) || [64,128,256,512,1024].include?(batch)
+      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768 or 1024' unless batch.between?(1,32) || [64,128,256,512,768,1024].include?(batch)
       @pool_score_grids = {}
       @attention_workspaces = {}
       @ffns = []
@@ -107,10 +107,8 @@ module Hamaguri
 
     def projection_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_tile = if @batch >= 1024
+      @expert_tile = if @batch >= 512
                        16
-                     elsif @batch >= 512
-                       8
                      elsif @batch >= 64
                        4
                      else
@@ -119,7 +117,7 @@ module Hamaguri
       # Round each expert's run up to a whole tile when ordering the jobs.
       # Each of the 256 experts may need up to tile-1 padding slots.
       @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
-      @expert_order = reserve(@ordered_jobs+jobs) if @batch >= 8 && meta('expert_count') == 256
+      @expert_order = reserve(@ordered_jobs) if @batch >= 8 && meta('expert_count') == 256
       stride = 4 * meta('ssm.time_step_rank')
       @delta_coefficients = reserve(@batch * stride)
       @strides[@delta_coefficients] = stride
@@ -235,10 +233,12 @@ module Hamaguri
           @prompt_dispatches << [prompt_kernel('qwen4_iq4_matrix_prompt'),args.pack('L16'),args[9]/64,@batch/64]
           return
         end
-        # Each pair of output rows shares activations across sixteen prompt positions.
+        # Wider projections amortize each weight load across 32 prompt positions.
         if @batch >= 64 && (first & 255) >= 32 && second.zero?
-          projection = prompt_kernel('qwen4_projection_prompt', [first, second])
-          @prompt_dispatches << [projection, args.pack('L16'), (groups+1)/2, @batch/16]
+          wide = args[3] >= 1024 && args[9] >= 512
+          shader = wide ? 'qwen4_projection32_prompt' : 'qwen4_projection_prompt'
+          projection = prompt_kernel(shader, [first,second])
+          @prompt_dispatches << [projection,args.pack('L16'),(groups+1)/2,@batch/(wide ? 32 : 16)]
           return
         end
         return super
@@ -251,9 +251,9 @@ module Hamaguri
         first, second = @variants.key(kernel)
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
         groups_x = groups.first
-        if @expert_tile == 8 && groups_x.even? && (first & 255) >= 32 &&
+        if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&
            (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
-          shader = 'qwen4_routed_prompt'
+          shader = 'qwen4_routed16_prompt'
           groups_x /= 2
         end
         kernel = prompt_kernel(shader,[first,second])
