@@ -2,7 +2,30 @@
 
 Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 header, about 205 kB per prompt. The prose question asks for multiplexing, flow control, safe retries and the H2O representation. The code question asks for a function that caps a DATA payload by both windows and debits them. The prompt builder renders the checkpoint’s reasoning-off chat template. [Prompt builder](qwen4-reading-prompt)
 
-## Three-dispatch FFN on the RX 7900 XTX
+## Compact target on the RX 7900 XTX
+
+The ordinary Qwen4 runner keeps all 256 experts per layer and the backbone at the checkpoint's storage density. The target weights occupy **14,022,996,480 bytes (13.060 GiB)**, down from 16.434 GiB. For the common quantization formats, a load-time permutation puts the words read by a wave next to each other and keeps scales and codes at their original bit widths. Each 1,024-weight tile has exactly the same byte count as its source blocks. The GPU unpacks a lane's 32 weights into registers and reuses them across prompt positions. BF16 tensors use FP16 at the same byte width. [Compact tile layout](../native/compact.c) · [GPU projection](../shaders/compact_dot.glsl)
+
+At a 262,144-token allocation and prefill batch 256, target device arenas total **17.609 GiB**, including weights, Q8 K/V, recurrent state, attention indices and scratch. The previous graph used 20.984 GiB. Loading uses one temporary upload arena per group, released before the next group loads. During generation the graph retains 10.01 MiB of host-cached transfer buffers. The embedding tables are file-backed on the host. During ordinary RFC generation the AMD driver's device-wide GTT usage was about 29 MB, down from about 18.9 GB with the full upload buffers retained. GTT and device VRAM are separate measurements.
+
+The wide prefill runs a recurrent column through the batch in registers, with the same multiply-add rounding as sequential GPU decode. A router workgroup reuses each router weight across eight known prompt tokens. Scalar decode uses a 256-lane workgroup to find the sparse-attention cutoff, then scatters the selected positions in the original order. [Recurrent prefill](../shaders/qwen4_delta_prompt.comp) · [Router prefill](../shaders/qwen4_router_prompt.comp) · [Attention cutoff](../shaders/qwen4_cutoff.comp)
+
+| Ordinary workload | Previous input tokens/s | Compact input tokens/s | Previous emitted tokens/s | Compact emitted tokens/s |
+|---|---:|---:|---:|---:|
+| RFC explanation | 1,170 | 1,416 | 111.94 | 140.47 |
+| H2O C function | 1,178 | 1,415 | 112.54 | 137.98 |
+| Strata English | 1,163 | 1,420 | 109.58 | 136.89 |
+| Strata Python | 1,168 | 1,416 | 108.66 | 140.49 |
+
+The 53k-token RFC and H2O tasks use prefill batch 256 for ordinary runs, 128 for DFlash2, temperature 1, seed 42 and a 262,144-token allocation. Both generated answers matched the previous ordinary runner byte for byte. The unedited C function passed all nine window-accounting tests. On the two frozen Strata trial-zero prompts, both ordinary runners used the same 65,024 input IDs, greedy sampling, a 65,536-token allocation and a 256-token output limit. Each continuation matched its previous run. The published Strata emitted rates are 227.5 and 269.8 tokens/s respectively, with DFlash2 and another weight quantization. The prefill target is 5,900 input tokens/s. [Strata workload details and sources](#earlier-three-dispatch-ffn-with-expanded-tiles)
+
+At 53,145 active positions a median ordinary verifier step took 6.961 ms. The active weights total 2.292 GB per token, including the eight selected experts per layer. Dividing by step time gives 329.3 GB/s, or 48.5% of the card's measured 678.5 GB/s sequential bandwidth. This counts one read per active weight and excludes K/V, activations and physical cache effects. Using the same 2.292 GB numerator, the previous 8.771 ms step delivered 261.4 GB/s.
+
+In a separate instrumented 256-token batch near the end of the RFC, backbone and shared-expert projections took 59.0 ms and routed projections took 41.0 ms. Sparse attention took 25.1 ms, the recurrent update 7.7 ms and router projections 3.3 ms. The prefill target allows 43.4 ms for the entire batch.
+
+All eleven quantized projection formats in the checkpoint passed the GPU comparison with GGML dequantization. Three full-vocabulary output vectors on fixed inputs matched the previous runner bit for bit. All thirteen long-context acceptance and rollback cases reproduced the sequential candidate rows and the full next-token logits. A separate integration run with DFlash2 read the C prompt at 1,397.3 input tokens/s and reproduced its previous 368-token answer at 181.98 emitted tokens/s. The device arena figures above cover ordinary inference. Host-cached feature buffers kept commit and injection at 1.025 ms per round. [Reproduction commands](#reproduction)
+
+## Earlier three-dispatch FFN with expanded tiles
 
 The target runs the router and all nine expert paths inside a recorded GPU command chain. Every routed gate workgroup selects its expert directly from the scores. Ruby receives the results after the final target layer and output projection. The feed-forward path has three dispatches and two internal GPU barriers per layer. The split control used twelve dispatches. Combining accepted-prefix restoration with the next verification also removes one host wait on a partial acceptance. [Dataflow and tensor dependencies](../qwen-vulkan-implementation-plan.md#qwen4-decode-dataflow)
 
@@ -21,13 +44,13 @@ At 53,145 active tokens the new path matched the independent split-path referenc
 
 The packed GPU layout expands the 2.292 GB of active GGUF weights to 3.084 GB. The expansion is 545 MB in the non-routed backbone, 155 MB in the output head and 91 MB in the selected routed experts. By format, Q5_K, IQ4_XS and Q6_K account for 250, 229 and 178 MB of that difference. The following single-token bandwidth budget assumes one read per active weight. The compact column uses the GGUF block sizes and includes scale and quantization metadata.
 
-| Ordinary decode goal | Current GPU layout, GB/s | Compact GGUF layout, GB/s |
+| Ordinary decode goal | Earlier expanded layout, GB/s | Compact GGUF layout, GB/s |
 |---|---:|---:|
 | 173.6 tokens/s | 535 | 398 |
 | 227.5 tokens/s | 702 | 522 |
 | 269.8 tokens/s | 832 | 619 |
 
-At the measured sequential read rate the weight-only ceilings are 220 and 296 tokens/s respectively. Compact execution would have to unpack those blocks fast enough while also performing routing, recurrence, attention and sampling. The compact column is a feasibility calculation. The measured ordinary runner uses the current GPU layout.
+At the measured sequential read rate the weight-only ceilings are 220 and 296 tokens/s respectively. This historical budget assumed one ideal read of the active weights. The compact-target measurements above include unpacking, routing, recurrence, attention and sampling.
 
 In a separate instrumented scalar step at 53k active tokens, the router and input preparation took 0.418 ms, selecting experts and evaluating their gate/up projections took 0.744 ms, and the down projection and residual took 0.391 ms, summed over all 40 layers. Other matrix projections took 3.453 ms. Together those stages and the other matrix projections took 5.006 ms. The entire target step would have to fit in 4.396 ms for 227.5 tokens/s or 3.706 ms for 269.8.
 
@@ -150,7 +173,7 @@ done
 
 ## GPU placement and accuracy checks
 
-Hamaguri’s device arenas total 20.44 GiB at this allocation and batch size. They hold the backbone and output weights, all routed experts, recurrent state, Q8_0 K/V, pooled index keys and working buffers. The 20.27 GiB per-layer embedding table stays in the second GGUF shard on the host. The host performs tokenization, row lookups and the random draw. The GPU evaluates the network, routes tokens to experts, selects attention positions and ranks the output candidates. The arena total is calculated from the graph layout.
+The original expanded-layout run used 20.44 GiB of device arenas at this allocation and a prefill batch of 32. They hold the backbone and output weights, all routed experts, recurrent state, Q8_0 K/V, pooled index keys and working buffers. The 20.27 GiB per-layer embedding table stays in the second GGUF shard on the host. The host performs tokenization, row lookups and the random draw. The GPU evaluates the network, routes tokens to experts, selects attention positions and ranks the output candidates. The arena total is calculated from the graph layout.
 
 For the fixed input IDs 38617, 346 and 5880, Hamaguri and Vulkan llama.cpp agreed on all three top-1 predictions. Top-20 overlap was 20, 19 and 20. Relative L2 across the entire vocabulary was 3.37%, 3.07% and 2.38%. An independent GPU selector check matched a CPU sort at eight sequence lengths through 53,199, including cutoff ties and incomplete pools. The GPU sampler’s candidate IDs and logits matched a CPU sort. The optimized selector preserved the exact pool order on four score distributions, including all ties and saturated histogram bins. The optimized runner reproduced the original three full float32 logit vectors byte for byte.
 
