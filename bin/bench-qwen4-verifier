@@ -52,18 +52,22 @@ Hamaguri::Qwen4Verifier.open(model,capacity) do |v|
       [width,verify,restore,width*1000/verify]
   end
   offset = 0
+  partial_ms = []
   cases.each_with_index do |(width,keep),n|
     expected,next_row,digest = reference[n]
     # Deliberately make the rejected suffix different from the subsequent replay.
     candidates = suffix.slice(offset,keep) + suffix.slice(offset+32,width-keep)
     rows = v.verify(candidates)
     abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
+    t = clock
     v.commit(keep)
+    partial_ms << 1000*(clock-t) if keep.positive? && keep<width
     abort 'position mismatch' unless v.position == ids.size+offset+keep
     row = v.step(suffix[offset+keep])
     abort "rollback mismatch at width #{width}, keep #{keep}" unless row==next_row && Digest::SHA256.digest(v.audit_logits)==digest
     offset += keep+1
   end
+  puts "partial accepted-prefix restore median %.3f ms" % median(partial_ms)
   steps = suffix.first(21).map do |id|
     start = clock
     v.step(id)

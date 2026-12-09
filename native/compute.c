@@ -26,7 +26,7 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
-    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[5];
+    VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[12];
     int recording_extra;
     VkQueryPool timers;
     float timestamp_ns;
@@ -384,7 +384,7 @@ int hm_begin_prompt(Compute *c) {
 // Extra reusable schedules share the resident arena (verification widths and
 // state copies). Each chain submission selects the same slot in every group.
 int hm_begin_extra(Compute *c, unsigned slot) {
-    if (slot >= 5 || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
+    if (slot >= 12 || c->extra[slot]) return VK_ERROR_INITIALIZATION_FAILED;
     if (!c->decode_cmd) c->decode_cmd = c->cmd;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -406,7 +406,7 @@ void hm_local_copy(Compute *c, unsigned src, unsigned dst, unsigned bytes) {
 }
 
 int hm_run_chain(Compute **groups, uint32_t count, int prompt) {
-    if (!count || prompt < 0 || prompt > 6) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!count || prompt < 0 || prompt > 13) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[count];
     for (uint32_t i = 0; i < count; ++i) {
         Compute *c = groups[i];

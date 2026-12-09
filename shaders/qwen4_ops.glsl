@@ -7,6 +7,10 @@ shared uint hist[64], above[64], equal[64], threshold, remaining;
 void pool_index_key() {
     uint pos=w[p.d], slot=pos%4;
     for(uint i=lane;i<128;i+=64) w[p.b+slot*128+i]=w[p.a+i];
+#ifdef PROMPT
+    if(p.m!=0 && token<p.n)
+        for(uint i=lane;i<512;i+=64) w[p.m+i]=w[p.b+i];
+#endif
     if(slot!=3) return;
     float ss=0;
     for(uint i=lane;i<128;i+=64) {
@@ -319,6 +323,10 @@ void qwen4_op() {
         float conv=dot(w0,vec2(readf(hist),readf(hist+3)))+dot(w1,vec2(readf(hist+6),cur));
         for(uint i=0;i<8;i++) w[hist+i]=w[hist+i+1];
         put(hist+8,cur);
+#ifdef PROMPT
+        if(p.m!=0 && token<p.n)
+            for(uint i=0;i<9;i++) w[p.m+idx*9+i]=w[hist+i];
+#endif
         put(p.f+idx,readf(p.a+idx)+(readf(p.b+idx)+silu(conv)));
     }
 }

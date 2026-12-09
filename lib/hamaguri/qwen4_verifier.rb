@@ -7,9 +7,12 @@ module Hamaguri
     WIDTH_MODES = {1=>0, 2=>2, 4=>3, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
+    PREFIX_BASE = 6
+    STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
     def initialize(*args, taps: [], **kwargs)
+      @prefix_states = {}
       @tap_layers = taps
       super(*args, **kwargs)
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
@@ -37,7 +40,27 @@ module Hamaguri
       super
     end
 
-    def token_fields(op) = op==38 ? [1,2] : super
+    def state(words)
+      live = super
+      saved = reserve(7*words)
+      @prefix_states[live] = saved
+      @strides[saved] = words
+      live
+    end
+
+    def prompt_op(kernel,groups,args,first,count)
+      if @saving_prefix && kernel.zero? && (operand=STATE_OPERANDS[args.first])
+        args = args.dup
+        args[13] = @prefix_states.fetch(args[operand])
+        args[14] = @batch-1
+      end
+      super
+    end
+
+    def token_fields(op)
+      return [1,2] if op==38
+      @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
+    end
 
     def record_aux_outputs(ctx,width)
       Compute.hm_output(ctx,@tap*4,width*@emb*4) if @tap
@@ -56,17 +79,19 @@ module Hamaguri
       super
       main = [@prompt_base,@prompt_params,@prompt_dispatches]
       @verify = {}
+      @saving_prefix = true
       WIDTH_MODES.each_key do |width|
         next if width == 1
         @batch = width
         @expert_order = nil
-        if width == max_batch
+        if width == max_batch && @zero.empty?
           @verify[width] = main
         else
           super
           @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
         end
       end
+      @saving_prefix = false
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
     end
@@ -90,10 +115,16 @@ module Hamaguri
         Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.hm_finish(ctx))
       end
-      [SAVE,RESTORE].each do |mode|
+      (SAVE..PREFIX_BASE+7).each do |mode|
         Compute.check(Compute.hm_begin_extra(ctx,mode-2))
         @copies.each do |live,saved,words|
-          src,dst = mode == SAVE ? [live,saved] : [saved,live]
+          src,dst = if mode == SAVE
+                      [live,saved]
+                    elsif mode == RESTORE
+                      [saved,live]
+                    else
+                      [@prefix_states.fetch(live)+(mode-PREFIX_BASE-1)*words,live]
+                    end
           Compute.hm_local_copy(ctx,src*4,dst*4,words*4)
         end
         # Only the explicit logits audit submits SAVE on the output head.
@@ -175,12 +206,12 @@ module Hamaguri
       pos, history, ids = @pending
       raise RangeError, 'invalid accepted prefix' unless count.between?(0,ids.size)
       if count < ids.size
-        run(Qwen4VerifierGraph::RESTORE,false)
-        @position = pos
+        run(Qwen4VerifierGraph::PREFIX_BASE+count,false)
+        @position = pos+count
         @embedding.restore(history)
         # KV and pooled-key rows are indexed by absolute position. The causal
         # bound hides the discarded suffix until new tokens overwrite it.
-        count.times { |i| forward([ids[i]],0,false) }
+        count.times { |i| @embedding.advance_history(ids[i]) }
       end
       @pending = nil
     end

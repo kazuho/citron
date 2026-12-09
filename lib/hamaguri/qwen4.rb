@@ -302,9 +302,13 @@ module Hamaguri
           Weights.embedding(@shard, @table, @offsets[head] + mixed % @sizes[head])
         end.join
       end.join
+      advance_history(id)
+      [input, rows]
+    end
+
+    def advance_history(id)
       @history.unshift(id).pop
       @history.fill(@eos) if id == @eos
-      [input, rows]
     end
 
     def close

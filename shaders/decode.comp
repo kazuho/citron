@@ -67,6 +67,10 @@ void convolution() {
     float val = x * readf(filter_at+3);
     for (uint t=0; t<3; ++t) val += readf(hist+t)*readf(filter_at+t);
     w[hist] = w[hist+1]; w[hist+1] = w[hist+2]; put(hist+2,x);
+#if defined(QWEN4) && defined(PROMPT)
+    if(p.m!=0 && token<p.n)
+        for(uint i=0;i<3;i++) w[p.m+3*idx+i]=w[hist+i];
+#endif
     put(p.d+idx,silu(val));
 }
 #ifdef PROMPT
@@ -121,6 +125,9 @@ void delta() {
     for(uint t=lane;t<width;t+=64) {
         float next=readf(state+t)*decay+err*readf(key+t)*kscale;
         put(state+t,next); outval+=next*readf(q+t)*qscale;
+#if defined(QWEN4) && defined(PROMPT)
+        if(p.m!=0 && token<p.n) put(p.m+row*width+t,next);
+#endif
     }
     float total=sum64(outval);
     if(lane==0) put(p.g+row,total);
