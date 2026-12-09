@@ -241,6 +241,13 @@ void order_experts() {
     }
 }
 void qwen4_op() {
+    if(p.op==38) {
+        if(idx<p.c) {
+            uint a=p.a+idx;
+            put(p.b+idx,0.25*(((readf(a)+readf(a+p.c))+readf(a+2*p.c))+readf(a+3*p.c)));
+        }
+        return;
+    }
     if(p.op==37) { order_experts(); return; }
     if(p.op==36) {
         float ss=0;

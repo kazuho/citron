@@ -110,6 +110,7 @@ module Hamaguri
         @dispatches.each do |kernel, groups, params|
           record_grid(ctx, kernel, params.pack('L16'), groups, 1)
         end
+        record_aux_outputs(ctx,1) if resident
         Compute.hm_output(ctx, @output * 4, @output_size * 4) if resident && readback
         Compute.check(Compute.hm_finish(ctx))
         if @batch > 1
@@ -124,6 +125,7 @@ module Hamaguri
           @prompt_dispatches.each do |kernel, params, groups, batch|
             record_grid(ctx, kernel, params, groups, batch)
           end
+          record_aux_outputs(ctx,@batch) if resident
           Compute.check(Compute.hm_finish(ctx))
         end
         if last_prompt_lane
@@ -175,6 +177,7 @@ module Hamaguri
       @output_size = 1
     end
 
+    def record_aux_outputs(ctx,width); end
     def upload_extra_parameters(arena); end
     def record_extra_schedules(ctx, previous, readback); end
     def matrix_prompt_enabled? = true

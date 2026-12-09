@@ -137,3 +137,8 @@ build/qwen4_expert_prompt.spv: shaders/tile_matvec.comp | build
 
 build/read_bandwidth.spv: shaders/read_bandwidth.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/libdflash2.so
+
+build/libdflash2.so: native/dflash2.cpp | build
+	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama -lggml

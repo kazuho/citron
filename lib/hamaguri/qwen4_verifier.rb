@@ -7,10 +7,11 @@ module Hamaguri
     WIDTH_MODES = {1=>0, 2=>2, 4=>3, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
-    attr_reader :raw_logits, :vocab_size
+    attr_reader :raw_logits, :vocab_size, :tap
 
-    def initialize(*args, **kwargs)
-      super
+    def initialize(*args, taps: [], **kwargs)
+      @tap_layers = taps
+      super(*args, **kwargs)
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
 
@@ -26,6 +27,21 @@ module Hamaguri
     end
 
     private
+
+    def build_layer(x, layer)
+      if @tap_layers.include?(layer)
+        raise 'multiple feature taps in one group' if @tap
+        @tap = alloc(@emb)
+        record(0,(@emb+63)/64,38,x,@tap,@emb)
+      end
+      super
+    end
+
+    def token_fields(op) = op==38 ? [1,2] : super
+
+    def record_aux_outputs(ctx,width)
+      Compute.hm_output(ctx,@tap*4,width*@emb*4) if @tap
+    end
 
     def select_output(greedy)
       @raw_logits, @vocab_size = @output, @output_size
@@ -70,6 +86,7 @@ module Hamaguri
         Compute.hm_input(ctx, @position*4, width*4)
         extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, width*words*4) }
         dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
+        record_aux_outputs(ctx,width)
         Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.hm_finish(ctx))
       end
@@ -89,11 +106,11 @@ module Hamaguri
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, &work)
+    def self.open(model, capacity, candidates: 20, taps: [], &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:32) }
+      groups = (0...layers).step(4).map { |i| Qwen4VerifierGraph.new(model,i...[layers,i+4].min,capacity,batch:32,taps:taps) }
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
@@ -126,10 +143,20 @@ module Hamaguri
       ids.each_slice(32) do |chunk|
         if chunk.size == 32
           forward(chunk,1,false)
+          yield(@position-32,32) if block_given?
         else
-          chunk.each { |id| forward([id],0,false) }
+          chunk.each do |id|
+            forward([id],0,false)
+            yield(@position-1,1) if block_given?
+          end
         end
       end
+    end
+
+    def features(count)
+      layers = @active.filter_map { |g,_,arena| arena[g.tap*4,count*8192] if g.tap }
+      raise 'expected five target feature taps' unless layers.size==5
+      count.times.map { |i| layers.map { |data| data.byteslice(i*8192,8192) }.join }.join
     end
 
     # Rows describe the distribution AFTER each input (anchor first). Keep

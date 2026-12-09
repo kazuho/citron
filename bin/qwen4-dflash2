@@ -1,0 +1,89 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/dflash2'
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+abort "usage: #{$0} TARGET-first-shard.gguf PREPARED-DRAFT.gguf PROMPT.txt LIMIT" unless ARGV.size==4
+path,draft,prompt,limit = ARGV
+limit = Integer(limit)
+abort 'limit must be positive' unless limit.positive?
+model = Hamaguri::GGUF.new(path)
+vocab = Vocab.hm_vocab_open(path)
+abort 'tokenizer unavailable' if vocab.null?
+d = Hamaguri::DFlash2
+begin
+  ids = Vocab.tokens(vocab,File.binread(prompt))
+  # Leave room for an entire speculative window at the final position.
+  capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT',ids.size+limit+8))
+  raise 'context too small for prompt and generation' if capacity<ids.size+limit
+  temp = Float(ENV.fetch('HAMAGURI_TEMP',1))
+  top_p = Float(ENV.fetch('HAMAGURI_TOP_P',0.95))
+  k = Integer(ENV.fetch('HAMAGURI_TOP_K',20))
+  width = Integer(ENV.fetch('HAMAGURI_VERIFY_WIDTH',8))
+  abort 'invalid sampler settings' unless temp.finite? && temp>=0 && top_p>0 && top_p<=1 && k.between?(1,64)
+  abort 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
+  seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
+  rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
+  handle = d.hm_draft_open(draft,capacity)
+  raise 'cannot open prepared DFlash2 model on Vulkan' if handle.null?
+  taps = d.hm_draft_taps(handle)[0,20].unpack('l<5')
+  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:k,taps:taps) do |v|
+    warn "#{v.device}, DFlash2 width #{width}, target input layers #{taps.join(',')}"
+    start = clock
+    inject = lambda do |pos,n,features|
+      raise 'draft feature injection failed' unless d.hm_draft_inject(handle,pos,n,features).zero?
+    end
+    v.prefill(ids[0...-1]) do |pos,n|
+      inject.call(pos,n,v.features(n)) if pos+n>ids.size-2048
+    end
+    first_row = v.step(ids.last)
+    inject.call(ids.size-1,1,v.features(1))
+    anchor = d.draw(d.target(first_row,temp,top_p),rng)
+    first = clock
+    rounds = emitted = proposed = accepted = 0
+    elapsed = Hash.new(0.0)
+    emit = lambda do |id|
+      break false if Vocab.hm_eog(vocab,id)!=0
+      STDOUT.write(Vocab.piece(vocab,id))
+      STDOUT.flush
+      emitted += 1
+      emitted<limit
+    end
+    live = emit.call(anchor)
+    while live
+      pos = v.position
+      if pos+8>capacity
+        anchor = d.draw(d.target(v.step(anchor),temp,top_p),rng)
+        live = emit.call(anchor)
+        next
+      end
+      t = clock
+      proposals = d.propose(handle,pos,anchor,width,temp,draft_rng)
+      elapsed[:draft] += clock-t
+      t = clock
+      rows = v.verify([anchor]+proposals.map(&:first))
+      good,next_id = d.accept(proposals,rows,temp,top_p,rng)
+      elapsed[:verify] += clock-t
+      t = clock
+      features = v.features(1+good)
+      v.commit(1+good)
+      inject.call(pos,1+good,features)
+      elapsed[:commit_and_inject] += clock-t
+      rounds += 1
+      accepted += good
+      proposed += proposals.size
+      proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
+      anchor = next_id
+      live=emit.call(anchor) if live
+    end
+    secs = clock-first
+    warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
+      [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
+    if rounds>0
+      warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
+      elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
+    end
+  end
+ensure
+  d.hm_draft_close(handle) if handle && !handle.null?
+  Vocab.hm_vocab_close(vocab)
+end
