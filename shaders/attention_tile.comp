@@ -5,18 +5,25 @@
 layout(local_size_x=256) in;
 layout(binding=0, std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
-struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles; uint pad[7]; };
+struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; uint pad[6]; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
 #define p parameters[schedule.start + token]
 #else
-layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles; } p;
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
 #endif
 shared float scores[16];
 float cached(uint base,uint at) {
     uint block=base+(at/32)*9;
     return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
+}
+uint cache_position(uint i) {
+#ifdef QWEN4_SPARSE
+    return w[p.selection+i/4]*4+i%4;
+#else
+    return i;
+#endif
 }
 void execute_token() {
     uint tile=gl_WorkGroupID.x, head=gl_WorkGroupID.z;
@@ -25,7 +32,7 @@ void execute_token() {
     uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
     float score=0;
     if(pos<=last) {
-        uint base=(pos*p.kvheads+kvhead)*p.dim;
+        uint base=(cache_position(pos)*p.kvheads+kvhead)*p.dim;
         for(uint i=lane%16;i<p.dim;i+=16)
             score+=cached(p.k,base+i)*uintBitsToFloat(w[p.q+head*p.dim+i]);
     }
@@ -37,7 +44,7 @@ void execute_token() {
     for(uint i=1;i<count;i++) mx=max(mx,scores[i]);
     for(uint i=0;i<count;i++) {
         float factor=exp(scores[i]-mx);
-        if(lane<p.dim) acc+=factor*cached(p.v,((first+i)*p.kvheads+kvhead)*p.dim+lane);
+        if(lane<p.dim) acc+=factor*cached(p.v,(cache_position(first+i)*p.kvheads+kvhead)*p.dim+lane);
         sum+=factor;
     }
     if(lane<p.dim) w[out_at+lane]=floatBitsToUint(acc);

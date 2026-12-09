@@ -1,0 +1,8 @@
+#!/usr/bin/env ruby
+abort "usage: #{$0} RFC9113.txt HTTP2_COMMON.h prose|code" unless ARGV.size == 3
+task = {
+  'prose' => 'In four short numbered points, explain multiplexing, the two flow-control windows, safe retries after GOAWAY, and how the attached H2O header represents a flow-control window. Cite RFC sections and name the relevant H2O functions.',
+  'code' => 'Write a small C function using the attached H2O window API. Given a stream window, a connection window and a requested payload size, return the permitted DATA payload size and debit both windows by exactly that amount. Handle exhausted and negative windows. Explain your choice in two sentences.'
+}.fetch(ARGV[2])
+puts "<|im_start|>system\nReasoning effort is set to off.<|im_end|>", '<|im_start|>user', task, '', 'RFC 9113', File.binread(ARGV[0]), '', 'H2O http2_common.h', File.binread(ARGV[1]).rstrip
+print "<|im_end|>\n<|im_start|>assistant\n<think></think>"

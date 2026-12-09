@@ -30,6 +30,10 @@ module Hamaguri
     TOKEN_ARGS = { 0 => [1,3], 1 => [1,4], 2 => [1,2,3,7], 3 => [1,2,3],
                    5 => [1,3,7], 6 => [1,3], 7 => [1,2,3,5], 19 => [1,4], 18 => [1,2,3], 13 => [1,2,3,5], 15 => [1,3,5], 12 => [1,2] }.freeze
 
+    def prompt_shader(kernel) = KERNELS.fetch(kernel) + '_prompt'
+    def token_fields(op) = TOKEN_ARGS.fetch(op)
+    def serial_op?(op) = [1,2].include?(op)
+
     def prompt_kernel(shader, formats = nil)
       @prompt_kernels[[shader, formats]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
     end
@@ -130,7 +134,7 @@ module Hamaguri
       prepared[0] = 18
       vh = groups / 128
       prompt_op(0, vh, prepared, 0, @batch)
-      update = [args[1],args[2],args[3],args[6],args[7],args[11],vh,@batch,@position]
+      update = [args[1],args[2],args[3],args[6],args[7],args[11],vh,@batch,@position,@strides.fetch(args[2])]
       @prompt_dispatches << [prompt_kernel('prompt_delta'), update.pack('L*').ljust(64, "\0"), groups/4, 1]
     end
 
@@ -166,14 +170,14 @@ module Hamaguri
 
     def prompt_op(kernel, groups, args, first, count)
       fields = case kernel
-               when 0 then TOKEN_ARGS.fetch(args.first)
-               when 1 then [0,3,4]
+               when 0 then token_fields(args.first)
+               when 1 then [0,3,4,9]
                when 2 then [0,1,2,4,5,6]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
-      serial = kernel.zero? && [1,2].include?(args.first)
+      serial = kernel.zero? && serial_op?(args.first)
       schedule = [start, serial ? count : 0].pack('L2').ljust(64, "\0")
-      @prompt_dispatches << [prompt_kernel("#{KERNELS.fetch(kernel)}_prompt"), schedule, groups, serial ? 1 : count]
+      @prompt_dispatches << [prompt_kernel(prompt_shader(kernel)), schedule, groups, serial ? 1 : count]
       (first...first+count).each do |token|
         params = args.dup
         params[15] = @position + token if serial

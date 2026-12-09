@@ -6,7 +6,7 @@ layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used; } p;
 const uint IQ1_Q3=9, Q2=10;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
@@ -103,7 +103,7 @@ void main() {
 
     bool expert=first_format>=256;
     uint slot=expert ? gl_WorkGroupID.z : 0;
-    uint expert_id=expert ? w[p.ids+slot] : 0;
+    uint expert_id=expert ? w[p.ids+token*p.used+slot] : 0;
     uint first=p.a, second=p.b;
     if(expert) {
         first+=expert_id*p.first_stride;
@@ -116,7 +116,7 @@ void main() {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
             xbase=p.x+(token+t)*p.cols;
-            uint q=p.qx+((token+t+(expert ? slot*p.slot_input : 0))*blocks+col/32)*10;
+            uint q=p.qx+((expert && p.slot_input!=0 ? token*p.used+slot : token+t)*blocks+col/32)*10;
             float scale=uintBitsToFloat(w[q]);
             sum[t].x+=block_dot(first,first_format&255u,row,col,packed_lane,tile,q,scale);
             if(second_format!=0) sum[t].y+=block_dot(second,second_format,row,col,packed_lane,tile,q,scale);
@@ -128,7 +128,7 @@ void main() {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
             if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
-            w[p.outvec+(token+t+slot)*p.rows+row]=floatBitsToUint(v);
+            w[p.outvec+(expert ? token*p.used+slot : token+t)*p.rows+row]=floatBitsToUint(v);
         }
     }
 }

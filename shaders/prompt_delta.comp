@@ -3,7 +3,7 @@
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
-    uint vec, alpha, beta, state, result, kh, vh, batch, position;
+    uint vec, alpha, beta, state, result, kh, vh, batch, position, coefficient_stride;
 } p;
 float readf(uint at) { return uintBitsToFloat(w[at]); }
 void main() {
@@ -17,9 +17,9 @@ void main() {
         uint q=base+(head%p.kh)*128+lane, k=q+p.kh*128;
         vec4 key,query;
         for(uint i=0;i<4;i++) { key[i]=readf(k+32*i); query[i]=readf(q+32*i); }
-        s*=readf(p.alpha+t*p.vh+head);
+        s*=readf(p.alpha+t*p.coefficient_stride+head);
         float pred=subgroupClusteredAdd(dot(s,key),32);
-        float err=(readf(base+2*p.kh*128+row)-pred)*readf(p.beta+t*p.vh+head);
+        float err=(readf(base+2*p.kh*128+row)-pred)*readf(p.beta+t*p.coefficient_stride+head);
         s+=err*key;
         float outval=subgroupClusteredAdd(dot(s,query),32);
         if(lane==0) w[p.result+t*128*p.vh+row]=floatBitsToUint(outval);

@@ -1,0 +1,51 @@
+#!/usr/bin/env ruby
+require_relative '../lib/hamaguri/compute'
+
+# Independent cutoff, tie, boundary and partial-pool checks for Qwen4's GPU selector.
+vk = Hamaguri::Compute
+keep = 512
+rng = Random.new(17)
+scores = Array.new(13301) { rng.rand(1500).to_f }
+sel, last, position = scores.size, scores.size + keep + 1, scores.size + keep + 2
+vk.open((position+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  name = vk.hm_device_name(ctx).to_s
+  abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
+  puts name
+  arena[0,scores.size*4] = scores.pack('e*')
+  vk.hm_record(ctx,0,[31,0,sel,last,position,keep].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.hm_finish(ctx))
+  [1,2047,2048,2049,2051,2052,2053,53199].each do |length|
+    arena[position*4,4] = [length-1].pack('L')
+    vk.check(vk.hm_run(ctx))
+    full,tail = length.divmod(4)
+    count = [full,keep].min
+    abort "wrong selected length at #{length}" unless arena[last*4,4].unpack1('L') == count*4+tail-1
+    actual = arena[sel*4,(count+1)*4].unpack('L*')
+    expected = (0...full).sort_by { |i| [-scores[i],i] }.first(count)
+    abort "wrong selected pools at #{length}" unless actual.first(count).sort == expected.sort && actual[count] == full
+  end
+  puts 'pooled top-k and tail matched at eight context lengths'
+end
+
+# Sampling uses the same reduction recursively on score/ID pairs.
+vocab = 23017
+k = 20
+values = Array.new(vocab) { rng.rand(2000).to_f }
+vk.open(vocab*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  arena[0,vocab*4] = values.pack('e*')
+  n, src, dest = vocab, 0, vocab
+  loop do
+    groups = (n+255)/256
+    vk.hm_record(ctx,0,[32,src,dest,n,k,src.zero? ? 0 : 1].pack('L*').ljust(64,"\0"),groups)
+    src = dest
+    n = groups*k
+    dest += 2*n
+    break if groups == 1
+  end
+  vk.check(vk.hm_finish(ctx))
+  vk.check(vk.hm_run(ctx))
+  actual = arena[src*4,k*8].unpack('L<e'*k).each_slice(2).to_a
+  expected = (0...vocab).sort_by { |i| [-values[i],i] }.first(k).map { |i| [i,values[i]] }
+  abort 'GPU sampling candidates differ' unless actual == expected
+  puts 'sampling candidates and logits matched the CPU sort'
+end

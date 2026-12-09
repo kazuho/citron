@@ -1,37 +1,58 @@
 #!/usr/bin/env ruby
-require_relative '../lib/hamaguri/qwen35'
+require_relative '../lib/hamaguri/qwen4'
 
 abort "usage: #{$0} MODEL.gguf" unless ARGV.size == 1
 model = Hamaguri::GGUF.new(ARGV.first)
-embedding = model.tensors.fetch('token_embd.weight')
-vectors = File.open(model.path, 'rb') do |io|
-  Array.new(73) { |i| Hamaguri::Weights.embedding(io, embedding, 1000+127*i) }
+qwen4 = model.metadata.fetch('general.architecture') == 'qwen4exp'
+if qwen4
+  reader = Hamaguri::Qwen4Embedding.new(model)
+  begin
+    # The second period has the correct predecessors across the wraparound.
+    vectors, ple = Array.new(146) { |i| reader.next_token(1000+127*(i%73)) }.transpose
+  ensure
+    reader.close
+  end
+  probes = [64,130,2047,2053,4101]
+  width = 32
+  implementation = Hamaguri::Qwen4
+else
+  embedding = model.tensors.fetch('token_embd.weight')
+  vectors = File.open(model.path, 'rb') do |io|
+    Array.new(73) { |i| Hamaguri::Weights.embedding(io, embedding, 1000+127*i) }
+  end
+  probes = [64,130,4101]
+  width = 64
+  implementation = Hamaguri::Qwen35
 end
 size = vectors.first.bytesize
-# Each probe is an ordinary decode step following a possibly padded prompt.
-# The late probe spans two 4,096-key attention windows.
-probes = [64, 130, 4101]
+sample = ->(i) { qwen4 && i >= 73 ? 73+i%73 : i%73 }
 expected = {}
-[1, 64].each do |batch|
-  graph = Hamaguri::Qwen35.new(model, 0...4, probes.last+1, batch: batch)
+[1, width].each do |batch|
+  graph = implementation.new(model, 0...4, probes.last+1, batch: batch)
   graph.run(resident: true) do |ctx, arena, device|
     puts device if batch == 1
     chain = [ctx.to_i].pack('J')
     pos = 0
     probes.each do |probe|
       while pos < probe
-        n = [batch,probe-pos].min
+        step = qwen4 && probe-pos < batch ? 1 : batch
+        n = [step,probe-pos].min
         ids = (pos...pos+n).to_a
-        data = ids.map { |i| vectors[i % vectors.size] }.join
-        data << "\0" * ((batch-n)*size)
-        positions = (ids+[ids.last]*(batch-n)).pack('L*')
+        data = ids.map { |i| vectors[sample.call(i)] }.join
+        data << "\0" * ((step-n)*size)
+        positions = (ids+[ids.last]*(step-n)).pack('L*')
         arena[graph.input*4,data.bytesize] = data
+        if qwen4
+          rows = ids.map { |i| ple[sample.call(i)] }.join
+          arena[graph.ple_input*4,rows.bytesize] = rows
+        end
         arena[graph.position*4,positions.bytesize] = positions
-        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, 1, batch > 1 ? 1 : 0))
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, 1, step > 1 ? 1 : 0))
         pos += n
       end
       arena[graph.position*4,4] = [pos].pack('L')
-      arena[graph.input*4,size] = vectors[pos % vectors.size]
+      arena[graph.input*4,size] = vectors[sample.call(pos)]
+      arena[graph.ple_input*4,ple.first.bytesize] = ple[sample.call(pos)] if qwen4
       Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, 1, 0))
       values = arena[graph.output*4,size].unpack('e*')
       if batch == 1

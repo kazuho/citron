@@ -116,3 +116,16 @@ all: build/decode_qwen4.spv
 
 build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DQWEN4 -O $< -o $@
+
+all: build/qwen4_attention.spv
+
+build/qwen4_attention.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -O $< -o $@
+
+all: build/decode_qwen4_prompt.spv build/qwen4_attention_prompt.spv
+
+build/decode_qwen4_prompt.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN4 -DPROMPT -O $< -o $@
+
+build/qwen4_attention_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DQWEN4_SPARSE -DPROMPT -O $< -o $@

@@ -43,14 +43,7 @@ module Hamaguri
         @output_size = model.tensors.fetch('output.weight').dims.last
         @layer = nil
         @output = matrix('output', head_input(@output))
-        if greedy
-          blocks = (@output_size + 255) / 256
-          values, ids = alloc(blocks), alloc(blocks)
-          record(0, blocks, 11, @output, values, ids, @output_size, 256, 0)
-          @output = alloc(1)
-          record(0, 1, 11, values, alloc(1), @output, blocks, blocks, ids)
-          @output_size = 1
-        end
+        select_output(greedy)
       end
       build_prompt_schedule if @batch > 1
       # Prompt replay already has its own dispatch grid and packed arguments.
@@ -69,9 +62,7 @@ module Hamaguri
     end
 
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
-      paths = KERNELS.map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
-      paths[1] = File.expand_path('../../build/decode_attention.spv', __dir__) if @grouped_decode
-      paths[0] = File.expand_path("../../build/#{decode_shader}.spv", __dir__)
+      paths = [decode_shader, attention_shader, 'prepare'].map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
       Compute.open(@words * 4, paths.shift, parent: previous&.first) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
@@ -128,6 +119,7 @@ module Hamaguri
             Compute.hm_input(ctx, @input * 4, @batch * input_width * 4)
           end
           Compute.hm_input(ctx, @position * 4, @batch * 4)
+          extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, @batch*words*4) }
           @prompt_dispatches.each do |kernel, params, groups, batch|
             record_grid(ctx, kernel, params, groups, batch)
           end
@@ -171,9 +163,21 @@ module Hamaguri
       Compute.hm_record_grid(ctx, kernel, params, x, batch, depth || 1)
     end
 
+    def select_output(greedy)
+      return unless greedy
+      blocks = (@output_size + 255) / 256
+      values, ids = alloc(blocks), alloc(blocks)
+      record(0, blocks, 11, @output, values, ids, @output_size, 256, 0)
+      @output = alloc(1)
+      record(0, 1, 11, values, alloc(1), @output, blocks, blocks, ids)
+      @output_size = 1
+    end
+
     def input_width = @emb
     def extra_inputs = []
     def decode_shader = 'decode'
+    def attention_shader = @grouped_decode ? 'decode_attention' : 'attention_tile'
+    def attention_selection(_x) = [0, @position, @capacity]
     def head_input(x) = prepared_norm(x, 'output_norm').last
 
     def bits(x) = [x].pack('e').unpack1('L<')
@@ -321,13 +325,14 @@ module Hamaguri
         record(0, blocks, 6, vec, cache, @position, blocks)
         cache
       end
+      selected, selected_pos, visible = attention_selection(x)
       out = alloc(dim * heads)
-      tiles = (@capacity + 15) / 16
+      tiles = (visible + 15) / 16
       # Reuse the partials after each tile-and-merge pair. Long contexts can
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
-      matrix_prompt = dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       # The matrix prompt uses its own windowed partials. Only scalar decode
       # needs this buffer when there is no 16-position prompt replay.
       if @grouped_decode && (matrix_prompt || @batch == 1)
@@ -350,11 +355,11 @@ module Hamaguri
         cache_words = window * 128 * kvheads * dim / 2
         @matrix_partials[partial] = [dest, splits, window, reserve(cache_words), reserve(cache_words), merged]
       end
-      record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles)
+      record(1, [tiles, heads], qrot, kc, vc, partial, selected_pos, dim, kvheads, heads/kvheads, tiles, selected)
       if tiles >= 64
-        record(0, heads * (dim/16), 13, partial, qg, out, dim, @position, tiles)
+        record(0, heads * (dim/16), 13, partial, qg, out, dim, selected_pos, tiles)
       else
-        record(0, heads, 7, partial, qg, out, dim, @position, tiles)
+        record(0, heads, 7, partial, qg, out, dim, selected_pos, tiles)
       end
       matrix('attn_output', out)
     end

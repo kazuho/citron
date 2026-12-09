@@ -25,18 +25,39 @@ vocab = Vocab.hm_vocab_open(path)
 abort 'could not load vocabulary' if vocab.null?
 begin
   ids = Vocab.tokens(vocab, File.binread(prompt))
-  capacity = ids.size + limit
-  abort 'requested context exceeds the dense-equivalent QSA budget' if capacity > model.metadata.fetch('qwen4exp.attention.indexer.top_k')
+  capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT', ids.size + limit))
+  abort 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
   layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
   embedding = Hamaguri::Qwen4Embedding.new(model)
-  graphs = (0...layers).step(4).map { |i| Hamaguri::Qwen4.new(model, i...[i+4,layers].min, capacity) }
-  graphs << Hamaguri::Qwen4.new(model, [], capacity, logits: true, greedy: true)
+  batch = Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH',32))
+  abort 'batch must be between 1 and 32' unless batch.between?(1,32)
+  graphs = (0...layers).step(4).map { |i| Hamaguri::Qwen4.new(model, i...[i+4,layers].min, capacity, batch: batch) }
+  temp = Float(ENV.fetch('HAMAGURI_TEMP',0))
+  top_p = Float(ENV.fetch('HAMAGURI_TOP_P',0.95))
+  top_k = Integer(ENV.fetch('HAMAGURI_TOP_K',20))
+  abort 'invalid sampling parameters' unless temp.finite? && temp >= 0 && top_p > 0 && top_p <= 1 && top_k.between?(1,64)
+  rng = Random.new(Integer(ENV.fetch('HAMAGURI_SEED',1)))
+  graphs << Hamaguri::Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k)
   with_groups(graphs) do |active|
     chain = active.map { |_,ctx,_| ctx.to_i }.pack('J*')
     ready = clock
-    warn 'ready after %.3f s, %d prompt tokens' % [ready-start, ids.size]
+    warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
     pos = generated = 0
-    id = ids.first
+    while batch > 1 && pos+batch < ids.size
+      inputs, rows = ids.slice(pos,batch).map { |token| embedding.next_token(token) }.transpose
+      data = inputs.join
+      active.first.last[graphs.first.input*4,data.bytesize] = data
+      ple = rows.join
+      positions = (pos...pos+batch).to_a.pack('L<*')
+      active[0...-1].each do |g,_,arena|
+        arena[g.position*4,positions.bytesize] = positions
+        arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
+      end
+      Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain,active.size-1,1))
+      pos += batch
+      warn "prefill #{pos}/#{ids.size}" if ENV['HAMAGURI_PROGRESS'] && pos % 2048 < batch
+    end
+    id = ids[pos]
     first = last = nil
     loop do
       input, ple = embedding.next_token(id)
@@ -52,7 +73,19 @@ begin
         id = ids[pos]
         next
       end
-      id = active.last.last[graphs.last.output*4,4].unpack1('L<')
+      addr = graphs.last.output*4
+      if temp.zero?
+        id = active.last.last[addr,4].unpack1('L<')
+      else
+        pairs = active.last.last[addr,8*top_k].unpack('L<e'*top_k).each_slice(2).to_a
+        peak = pairs.first.last
+        probs = pairs.map { |_,v| Math.exp((v-peak)/temp) }
+        total = probs.sum
+        cumulative = 0.0
+        last_kept = probs.index { |v| (cumulative += v) >= total*top_p } || probs.size-1
+        draw = rng.rand*cumulative
+        id = pairs.fetch((0..last_kept).find { |i| (draw -= probs[i]) < 0 } || last_kept).first
+      end
       break unless Vocab.hm_eog(vocab,id).zero?
       STDOUT.write(Vocab.piece(vocab,id))
       STDOUT.flush

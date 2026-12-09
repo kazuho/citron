@@ -1,5 +1,143 @@
 // Qwen4's residual is four independently normalized streams.
+shared float pooled_dims[128];
+shared uint hist[64], above[64], equal[64], threshold, remaining;
+
+// Keep the last four raw index keys until the pool is complete. Rotate its
+// normalized mean to the first member's position and store it as FP16.
+void pool_index_key() {
+    uint pos=w[p.d], slot=pos%4;
+    for(uint i=lane;i<128;i+=64) w[p.b+slot*128+i]=w[p.a+i];
+    if(slot!=3) return;
+    float ss=0;
+    for(uint i=lane;i<128;i+=64) {
+        float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
+        pooled_dims[i]=v; ss+=v*v;
+    }
+    float inv=inversesqrt(sum64(ss)/128.0+uintBitsToFloat(p.f));
+    for(uint i=lane;i<128;i+=64) pooled_dims[i]*=inv*readf(p.e+i);
+    barrier();
+    vec2 r;
+    for(uint j=0;j<2;j++) {
+        uint i=2*lane+j;
+        r[j]=pooled_dims[i];
+        if(i<p.g) {
+            uint pair=i%(p.g/2), other=i<p.g/2 ? i+p.g/2 : i-p.g/2;
+            float angle=float(pos-3)*pow(uintBitsToFloat(p.h),-2.0*float(pair)/float(p.g));
+            r[j]=r[j]*cos(angle)+(i<p.g/2 ? -1 : 1)*pooled_dims[other]*sin(angle);
+        }
+    }
+    w[p.c+pos/4*64+lane]=packHalf2x16(r);
+}
+
+void score_pools() {
+    uint n=(w[p.d]+1)/4;
+    if(n<=p.e) return;
+    for(uint first=row*4;first<n;first+=gl_NumWorkGroups.x*4) {
+        uint block=first+lane/16, t=lane%16;
+        vec4 s=vec4(0);
+        if(block<n) for(uint j=t;j<64;j+=16) {
+            vec2 key=unpackHalf2x16(w[p.b+block*64+j]);
+            for(uint h=0;h<4;h++) {
+                uint q=p.a+h*128+2*j;
+                s[h]+=dot(key,vec2(readf(q),readf(q+1)));
+            }
+        }
+        float score=0;
+        for(uint h=0;h<4;h++) {
+            scratch[lane]=s[h]; barrier();
+            for(uint step=8;step>0;step/=2) {
+                if(t<step) scratch[lane]+=scratch[lane+step];
+                barrier();
+            }
+            score+=max(scratch[(lane/16)*16],0);
+            barrier();
+        }
+        if(t==0 && block<n) put(p.c+block,score);
+    }
+}
+
+// Radix-select the kth nonnegative score. Emit all scores above the cutoff,
+// then as many ties as needed in cache order, followed by the live tail.
+void select_pools() {
+    uint len=w[p.d]+1,n=len/4,keep=p.e;
+    if(lane==0) w[p.c]=4*min(n,keep)+len%4-1;
+    if(n<=keep) {
+        for(uint i=lane;i<=n;i+=64) w[p.b+i]=i;
+        return;
+    }
+    if(lane==0) { threshold=0; remaining=keep; }
+    barrier();
+    uint mask=0;
+    for(int shift=30;shift>=0;shift-=6) {
+        hist[lane]=0; barrier();
+        for(uint i=lane;i<n;i+=64) {
+            uint s=w[p.a+i];
+            if((s&mask)==threshold) atomicAdd(hist[(s>>shift)&63],1);
+        }
+        barrier();
+        if(lane==0) for(int b=63;b>=0;b--) {
+            if(remaining<=hist[b]) { threshold|=uint(b)<<shift; break; }
+            remaining-=hist[b];
+        }
+        mask|=63u<<shift;
+        barrier();
+    }
+    uint start=lane*n/64,end=(lane+1)*n/64,ng=0,ne=0;
+    for(uint i=start;i<end;i++) {
+        uint s=w[p.a+i]; ng+=uint(s>threshold); ne+=uint(s==threshold);
+    }
+    above[lane]=ng; equal[lane]=ne; barrier();
+    if(lane==0) {
+        uint a=0,b=0;
+        for(uint i=0;i<64;i++) {
+            uint g=above[i],e=equal[i];
+            above[i]=a; equal[i]=b; a+=g; b+=e;
+        }
+        for(uint i=0;i<64;i++) equal[i]+=a;
+        w[p.b+keep]=n;
+    }
+    barrier();
+    ng=above[lane]; ne=equal[lane];
+    for(uint i=start;i<end;i++) {
+        uint s=w[p.a+i];
+        if(s>threshold) w[p.b+ng++]=i;
+        else if(s==threshold && ne<keep) w[p.b+ne++]=i;
+    }
+}
+
+shared float sort_value[256];
+shared uint sort_id[256];
+void top_candidates() {
+    for(uint i=lane;i<256;i+=64) {
+        uint n=row*256+i;
+        sort_value[i]=n>=p.c ? -1.0/0.0 : readf(p.a+(p.e==0 ? n : 2*n+1));
+        sort_id[i]=n>=p.c ? 0xffffffffu : p.e==0 ? n : w[p.a+2*n];
+    }
+    barrier();
+    for(uint k=2;k<=256;k*=2) for(uint j=k/2;j>0;j/=2) {
+        for(uint pair=lane;pair<128;pair+=64) {
+            uint i=(pair/j)*2*j+pair%j, other=i+j;
+            float a=sort_value[i],b=sort_value[other];
+            uint ia=sort_id[i],ib=sort_id[other];
+            bool after=a<b || (a==b && ia>ib);
+            if(after==((i&k)==0)) {
+                sort_value[i]=b; sort_value[other]=a;
+                sort_id[i]=ib; sort_id[other]=ia;
+            }
+        }
+        barrier();
+    }
+    if(lane<p.d) {
+        uint dest=p.b+2*(row*p.d+lane);
+        w[dest]=sort_id[lane]; put(dest+1,sort_value[lane]);
+    }
+}
+
 void qwen4_op() {
+    if(p.op==32) { top_candidates(); return; }
+    if(p.op==29) { pool_index_key(); return; }
+    if(p.op==30) { score_pools(); return; }
+    if(p.op==31) { select_pools(); return; }
     if(p.op==21 && idx<p.d) {
         put(p.c+idx,silu(readf(p.a+idx)/float(p.e)));
     } else if(p.op==22 && idx<p.d) {

@@ -5,13 +5,85 @@ module Hamaguri
   class Qwen4 < Qwen35
     attr_reader :ple_input
 
+    def initialize(*args, candidates: 0, **kwargs)
+      @candidates = candidates
+      super(*args, **kwargs)
+    end
+
     private
+
+    def select_output(greedy)
+      return super if @candidates.zero?
+      n = @output_size
+      pairs = 0
+      loop do
+        groups = (n+255)/256
+        dest = alloc(groups*@candidates*2)
+        record(0, groups, 32, @output, dest, n, @candidates, pairs)
+        @output = dest
+        n = groups*@candidates
+        pairs = 1
+        break if groups == 1
+      end
+      @output_size = @candidates*2
+    end
 
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
     def extra_inputs = @ple_input ? [[@ple_input,@emb]] : []
     def decode_shader = 'decode_qwen4'
+
+    def attention_shader = @sparse ? 'qwen4_attention' : super
+
+    def prompt_shader(kernel)
+      return 'decode_qwen4_prompt' if kernel.zero?
+      return 'qwen4_attention_prompt' if kernel == 1 && @sparse
+      super
+    end
+
+    QWEN4_FIELDS = {
+      8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
+      25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4]
+    }.freeze
+    def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
+    def serial_op?(op) = op == 28 || op == 29 || super
+
+    def view(base, offset)
+      @strides[base+offset] = @strides.fetch(base)
+      base+offset
+    end
+
+    def schedule_projection(kernel, groups, args, staging)
+      return super unless groups.is_a?(Array)
+      @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
+    end
+
+    def attention_selection(x)
+      budget = meta('attention.indexer.top_k')
+      return super if @capacity <= budget
+      width = meta('attention.indexer.key_length')
+      heads = meta('attention.indexer.head_count')
+      pool = meta('attention.compress_ratios').fetch(@layer)
+      raise 'unsupported QSA geometry' unless pool == 4 && width == 128 && heads == 4 && budget % pool == 0
+      @sparse = true
+      blocks = (@capacity+pool-1)/pool
+      q = matrix('indexer.q_proj', x)
+      k = matrix('indexer.k_proj', x)
+      query = alloc(width*heads)
+      record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
+             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+      pooled = reserve(blocks*width/2)
+      record(0, 1, 29, k, state(pool*width), pooled, @position, weight('indexer.k_norm.weight').first,
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+      scores = alloc(blocks)
+      record(0, [(blocks+3)/4,512].min, 30, query, pooled, scores, @position, budget/pool)
+      selected = alloc(budget/pool+1)
+      last = alloc(1)
+      record(0, 1, 31, scores, selected, last, @position, budget/pool)
+      [selected,last,budget+pool-1]
+    end
 
     def grouped_norm(x, name)
       y = alloc(input_width)
@@ -28,7 +100,7 @@ module Hamaguri
       gates = matrix("#{prefix}_up", low)
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
-      [mixed, down+rank]
+      [mixed, view(down,rank)]
     end
 
     def combine(x, branch, inject)
@@ -58,9 +130,9 @@ module Hamaguri
       record(0, (channels+63)/64, 1, qkvz, weight('ssm_conv1d.weight').first,
              state(channels*3), conv, channels)
       core = alloc(width*vh)
-      record(0, width*vh, 2, conv, beta_alpha+vh, beta_alpha, weight('ssm_dt.bias').first,
+      record(0, width*vh, 2, conv, view(beta_alpha,vh), beta_alpha, weight('ssm_dt.bias').first,
              weight('ssm_a').first, state(width*width*vh), core, 0, 0, width, kh, @eps)
-      matrix('ssm_out', elementwise(24, qkvz+channels, norm(core, 'ssm_norm', width, vh), width*vh))
+      matrix('ssm_out', elementwise(24, view(qkvz,channels), norm(core, 'ssm_norm', width, vh), width*vh))
     end
 
     def ple(x)
@@ -109,7 +181,7 @@ module Hamaguri
       kernel = @variants[[fmt|256,up_fmt]] ||= KERNELS.size + @variants.size
       y = alloc(rows*used)
       record(kernel, [rows/4,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
-             rows, ids, rows*blocks*words, rows*blocks*up_words, per_slot ? 1 : 0)
+             rows, ids, rows*blocks*words, rows*blocks*up_words, per_slot ? 1 : 0, used)
       y
     end
 
