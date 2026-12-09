@@ -80,14 +80,14 @@ module Hamaguri
         end
         shader = File.binread(File.expand_path('../../build/tile_matvec.spv', __dir__))
         @variants.each_key do |formats|
-          Compute.check(Compute.hm_add_variant(ctx, shader, shader.bytesize, 2, formats.pack('L2')))
+          Compute.check(Compute.public_send(variant_loader('tile_matvec'),ctx,shader,shader.bytesize,2,formats.pack('L2')))
         end
         unless @prompt_kernels.empty?
           binaries = {}
           @prompt_kernels.each_key do |k, formats|
             code = binaries[k] ||= File.binread(File.expand_path("../../build/#{k}.spv", __dir__))
             status = if formats
-                       Compute.hm_add_variant(ctx, code, code.bytesize, 2, formats.pack('L2'))
+                       Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
                      elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_iq4_matrix_prompt].include?(k)
                        Compute.hm_add_matrix_kernel(ctx, code, code.bytesize, k.start_with?('prompt_gemm') ? 1 : 0)
                      else
@@ -199,6 +199,7 @@ module Hamaguri
     def record_extra_schedules(ctx, previous, readback); end
     def matrix_prompt_enabled? = true
     def attention_workspace(stride, slots) = reserve(stride*slots)
+    def variant_loader(_shader) = :hm_add_variant
     def tile_formats = TILES
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first

@@ -23,12 +23,12 @@ module Hamaguri
       @stream_prepares = {}
       @attention_workspaces = {}
       @ffns = []
-      @ffn_kernels = {}
+      @short_kernels = {}
       @split_ffn = split_ffn
       @candidates = candidates
       @keep_checkpoints = checkpoints
       super(*args, batch: batch, **kwargs)
-      @dispatches = streamed_ffn_operations unless @split_ffn
+      @dispatches = short_operations unless @split_ffn
       @dispatches.each do |op|
         op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op.last.first == 31
       end
@@ -80,6 +80,11 @@ module Hamaguri
       @ffns.each do |ffn|
         %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
       end
+    end
+
+    def variant_loader(shader)
+      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down].include?(shader)
+      super
     end
 
     def decode_shader = 'decode_qwen4'
@@ -243,11 +248,11 @@ module Hamaguri
     end
 
     def prompt_operations
-      @batch<=8 && !@split_ffn ? streamed_ffn_operations : super
+      @batch<=8 && !@split_ffn ? short_operations : super
     end
 
     def schedule_projection(kernel, groups, args, staging)
-      if @ffn_kernels.key?(kernel)
+      if @short_kernels.key?(kernel)
         @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
         return
       end
@@ -436,6 +441,27 @@ module Hamaguri
       output
     end
 
+    def short_operations
+      ops = streamed_ffn_operations
+      return ops unless @emb == 2048
+      # The scalar and short verification schedules share this kernel. Sixteen
+      # groups per stream keep more waves busy when only a few tokens are live.
+      ops.each_with_object([]) do |op,result|
+        kernel,_,args = op
+        previous = result.last
+        if kernel==2 && previous && previous.first.zero? && previous.last.first==36 &&
+           previous.last[1]==args[0] && previous.last[2]==args[7]
+          _,streams,norm = result.pop
+          shader = prompt_kernel('qwen4_norm_decode')
+          @short_kernels[shader] = true
+          params = [args[0],args[3],args[4],args[5],norm[4],streams]
+          result << [shader,streams*16,params.fill(0,params.size...16)]
+        else
+          result << op
+        end
+      end
+    end
+
     # One row for scalar decode and up to eight rows for target verification.
     # All layers in this arena reuse the same device scratch. Wide prefill has
     # enough jobs to group tokens by expert and uses its own projection path.
@@ -462,9 +488,9 @@ module Hamaguri
         ops[ffn.first...ffn.limit] = [
           [prompt_kernel('qwen4_ffn_input'),257+@emb/64,input],
           [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates],
-          [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/2,output]
+          [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
         ].map do |kernel,groups,args|
-          @ffn_kernels[kernel] = true
+          @short_kernels[kernel] = true
           [kernel,groups,args.fill(0,args.size...16)]
         end
       end

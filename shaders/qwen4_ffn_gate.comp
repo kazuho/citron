@@ -57,8 +57,8 @@ void main() {
     for(uint j=thread/32;j<32;j+=8) {
         uint row=chunk*32+j;
         vec2 sum=vec2(0);
-        for(uint block=lane;block<p.cols/32;block+=32) {
-            uint index=row*(p.cols/32)+block, q=p.quantized+10*(gl_WorkGroupID.y*(p.cols/32)+block);
+        for(uint block=lane;block<64;block+=32) {
+            uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
             float scale=uintBitsToFloat(w[q]);
             if(slot==8) {
                 sum.x+=block_dot(gate,shared_format,row,32*block,index%32,index/32,q,scale);

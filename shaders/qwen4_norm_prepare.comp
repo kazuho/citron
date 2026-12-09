@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=64) in;
@@ -9,18 +10,26 @@ shared float scratch[64];
 #define QWEN4
 #include "wave_sum64.glsl"
 
-// One group owns a 2,048-channel residual stream. Keep its RMS factor
-// on chip while producing both inputs to the hyperconnection projections.
+// Each group computes the RMS of a 2,048-channel stream and writes its
+// assigned range to both hyperconnection projection inputs.
+#ifndef STREAM_TILES
+#define STREAM_TILES 1
+#endif
 void main() {
-    uint stream=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+    uint stream=gl_WorkGroupID.x/STREAM_TILES, token=gl_WorkGroupID.y;
     uint first=(token*p.streams+stream)*2048;
     float ss=0;
+#if STREAM_TILES > 1
+    [[unroll]]
+#endif
     for(uint i=lane;i<2048;i+=64) {
         float x=uintBitsToFloat(w[p.x+first+i]);
         ss+=x*x;
     }
     float inverse=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
-    for(uint i=lane;i<2048;i+=64) {
+    uint tile=gl_WorkGroupID.x%STREAM_TILES;
+    for(uint k=lane;k<2048/STREAM_TILES;k+=64) {
+        uint i=tile*(2048/STREAM_TILES)+k;
         float x=uintBitsToFloat(w[p.x+first+i])*inverse*uintBitsToFloat(w[p.weight+stream*2048+i]);
         w[p.normalized+first+i]=floatBitsToUint(x);
         float scale=subgroupClusteredMax(abs(x),32)/127.0;
