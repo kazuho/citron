@@ -1,0 +1,16 @@
+#version 460
+// Combine the four value sums and apply the query gate once per channel.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint scratch,gate,result,stride,first,heads; } p;
+void main() {
+    uint sub=gl_WorkGroupID.y, token=sub+p.first,head=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
+    uint partial=p.scratch+sub*p.stride+head*4*257;
+    vec4 a,d;
+    for(uint j=0;j<4;j++) {
+        a[j]=uintBitsToFloat(w[partial+j*257+lane]);
+        d[j]=uintBitsToFloat(w[partial+j*257+256]);
+    }
+    float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+lane]);
+    w[p.result+(token*p.heads+head)*256+lane]=floatBitsToUint(((((a.x+a.y)+a.z)+a.w)/(((d.x+d.y)+d.z)+d.w))*(1.0/(1.0+exp(-gate))));
+}

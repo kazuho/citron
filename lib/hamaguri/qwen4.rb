@@ -136,7 +136,33 @@ module Hamaguri
         @prompt_dispatches << [prompt_kernel('qwen4_router_prompt'),params.pack('L*').ljust(64,"\0"),groups,count/8]
         return
       end
+      if kernel.zero? && args.first == 30 && count >= 32 && first.zero?
+        params = [*args[1,5],@strides.fetch(args[3])]
+        @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),[groups,64].min,count]
+        return
+      end
       super
+    end
+
+    # Retain each selected position's softmax weight once. Four value sums per
+    # channel preserve the scalar tile order while avoiding a 256-channel
+    # partial vector for every 16-position tile.
+    def schedule_prompt_attention(groups, args, head_groups, merge)
+      q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
+      return super unless @batch >= 32 && @sparse && dim == 256 && tiles <= 132 && merge.first == 13
+      heads = kvheads * repeats
+      factors = heads * tiles * 18
+      stride = factors + heads * 4 * 257
+      slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+      (0...@batch).step(slots) do |first|
+        count = [slots,@batch-first].min
+        params = [q,k,scratch,last,selected,tiles,heads,kvheads,repeats,@strides.fetch(selected),stride,first]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_qk'),params.pack('L*').ljust(64,"\0"),[tiles,heads/4],count]
+        params[1] = v
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_value'),params.pack('L*').ljust(64,"\0"),[4,heads/4],count]
+        final = [scratch+factors,merge[2],merge[3],stride,first,heads]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+      end
     end
 
     def projection_layout(cols, rows, first, second)

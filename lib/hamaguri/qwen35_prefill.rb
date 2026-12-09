@@ -52,16 +52,7 @@ module Hamaguri
         if kernel == 1
           merge_kernel, heads, merge = ops.next
           raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
-          if @matrix_partials.key?(args[3])
-            schedule_matrix_attention(args, merge)
-            next
-          end
-          slots = @partial_slots.fetch(args[3])
-          (0...@batch).step(slots) do |first|
-            count = [slots, @batch-first].min
-            prompt_op(kernel, groups, args, first, count)
-            prompt_op(merge_kernel, heads, merge, first, count)
-          end
+          schedule_prompt_attention(groups, args, heads, merge)
         elsif kernel.zero? && args[0] == 1 && @batch >= 64
           convolve = args.dup
           convolve[0] = 19
@@ -79,6 +70,19 @@ module Hamaguri
         end
       end
       reserve(@prompt_params.bytesize / 4)
+    end
+
+    def schedule_prompt_attention(groups, args, heads, merge)
+      if @matrix_partials.key?(args[3])
+        schedule_matrix_attention(args, merge)
+        return
+      end
+      slots = @partial_slots.fetch(args[3])
+      (0...@batch).step(slots) do |first|
+        count = [slots, @batch-first].min
+        prompt_op(1, groups, args, first, count)
+        prompt_op(0, heads, merge, first, count)
+      end
     end
 
     def projection_workspace

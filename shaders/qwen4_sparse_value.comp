@@ -1,0 +1,60 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Gather Q8 values for four heads and accumulate every fourth tile in order.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint q,cache,scratch,last,selected,tiles,heads,kvheads,repeat_heads,selection_stride,scratch_stride,first;
+} p;
+shared vec4 maxima[8], factors[33*16], correction[33], totals[33];
+shared uint pools[33*4];
+void main() {
+    uint sub=gl_WorkGroupID.y,head=gl_WorkGroupID.z*4,part=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
+    uint token=p.first+sub,last=w[p.last+token],n=last/16+1,base=p.scratch+sub*p.scratch_stride;
+    vec4 mx=vec4(-1.0/0.0);
+    if(lane<n) for(uint h=0;h<4;h++) mx[h]=uintBitsToFloat(w[base+((head+h)*p.tiles+lane)*18+16]);
+    mx=subgroupMax(mx);
+    if(subgroupElect()) maxima[gl_SubgroupID]=mx;
+    barrier();
+    mx=subgroupMax(gl_SubgroupInvocationID<gl_NumSubgroups ? maxima[gl_SubgroupInvocationID] : vec4(-1.0/0.0));
+    uint count=(n+3-part)/4;
+    uint k=lane*4+part;
+    if(lane<count) {
+        vec4 fi,ds;
+        for(uint h=0;h<4;h++) {
+            uint at=base+((head+h)*p.tiles+k)*18;
+            fi[h]=exp(uintBitsToFloat(w[at+16])-mx[h]);
+            ds[h]=uintBitsToFloat(w[at+17]);
+        }
+        correction[lane]=fi;
+        totals[lane]=ds;
+    }
+    for(uint i=lane;i<count*16;i+=256) {
+        uint tile=(i/16)*4+part;
+        vec4 f;
+        for(uint h=0;h<4;h++) f[h]=uintBitsToFloat(w[base+((head+h)*p.tiles+tile)*18+i%16]);
+        factors[i]=f;
+        if(i%4==0 && tile*16+i%16<=last) {
+            uint picked=w[p.selected+token*p.selection_stride+tile*4+(i%16)/4];
+            pools[i/4]=p.cache+(picked*4*p.kvheads+head/p.repeat_heads)*72;
+        }
+    }
+    barrier();
+    vec4 sum=vec4(0),denom=vec4(0);
+    for(uint t=0;t<count;t++) {
+        uint tile=t*4+part;
+        vec4 acc=vec4(0);
+        for(uint j=0;j<min(16,last-tile*16+1);j++) {
+            uint at=pools[t*4+j/4]+j%4*p.kvheads*72+lane/32*9;
+            float v=unpackHalf2x16(w[at]).x*float(bitfieldExtract(int(w[at+1+lane%32/4]),int(lane%4)*8,8));
+            acc+=factors[t*16+j]*v;
+        }
+        sum+=correction[t]*acc;
+        if(lane==0) denom+=correction[t]*totals[t];
+    }
+    for(uint h=0;h<4;h++) {
+        uint at=base+p.heads*p.tiles*18+((head+h)*4+part)*257;
+        w[at+lane]=floatBitsToUint(sum[h]);
+        if(lane==0) w[at+256]=floatBitsToUint(denom[h]);
+    }
+}

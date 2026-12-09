@@ -170,3 +170,10 @@ all: build/qwen4_projection_prompt.spv
 
 build/qwen4_projection_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+QWEN4_SPARSE_PROMPT = build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv build/qwen4_sparse_end.spv build/qwen4_scores_prompt.spv
+
+all: $(QWEN4_SPARSE_PROMPT)
+
+$(QWEN4_SPARSE_PROMPT): build/%.spv: shaders/%.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
