@@ -83,7 +83,6 @@ static void grid_tile(int type,const uint8_t *src,uint32_t *dst,int size) {
 }
 
 int hm_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) {
-    size_t bytes=ggml_type_size(type)*(type==GGML_TYPE_Q8_0 ? 8 : 1);
     switch (type) {
     case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
     case GGML_TYPE_Q8_0: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ2_XS:
@@ -91,9 +90,11 @@ int hm_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows
     default: return -1;
     }
     if (cols%256 || rows%4) return -1;
+    size_t block_bytes=ggml_type_size(type);
+    size_t tile_bytes=(1024/ggml_blck_size(type))*block_bytes;
     #pragma omp parallel for num_threads(4) if(rows >= 16) schedule(static)
     for (int tile=0;tile<rows*(cols/256)/4;tile++) {
-        const uint8_t *in=src+tile*(4*bytes);
+        const uint8_t *in=src+tile*tile_bytes;
         uint32_t packed[272];
         if (type==GGML_TYPE_Q8_0) {
             const block_q8_0 *b=(const block_q8_0 *)in;
@@ -109,11 +110,11 @@ int hm_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows
                     for (int j=0;j<4;j++) packed[32*j+8*r+g]=word(b[r].qs+16*g+4*j);
             }
         } else if (type==GGML_TYPE_Q4_K || type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K) {
-            k_tile(type,in,packed,bytes);
+            k_tile(type,in,packed,block_bytes);
         } else {
-            grid_tile(type,in,packed,bytes);
+            grid_tile(type,in,packed,block_bytes);
         }
-        memcpy(dst+tile*bytes,packed,4*bytes);
+        memcpy((uint8_t *)dst+tile*tile_bytes,packed,tile_bytes);
     }
     return 0;
 }

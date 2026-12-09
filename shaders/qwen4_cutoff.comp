@@ -9,7 +9,8 @@ layout(push_constant) uniform Params {
 
 shared uint waves[32],histogram[64],candidates[1024];
 shared uint bucket,count,rank_in_bucket,threshold,tail;
-uint lane=gl_LocalInvocationIndex;
+// Number bins in subgroup scan order.
+uint lane=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
 
 // Number of items in preceding lanes across the entire workgroup.
 uint prefix_count(uint count) {

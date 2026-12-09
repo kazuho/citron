@@ -3,6 +3,8 @@ require_relative 'qwen35'
 module Hamaguri
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
   class Qwen4 < Qwen35
+    # Compact projection IDs occupy the range starting at 32. A nil layout
+    # reads GGUF blocks directly. :compact interleaves an equal-size tile.
     QWEN4_TILES = (TILES.keys + %w[Q5_K Q6_K]).to_h do |type|
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
