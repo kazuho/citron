@@ -25,6 +25,13 @@ Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each
 
 Hamaguri divides input count by time from model readiness to first emission. Its ordinary first-token times were 18.528, 21.437 and 21.508 seconds in table order. llama.cpp reports prompt evaluation separately. Generation rates cover the subsequent output. On the RFC, Hamaguri emitted 302 ordinary and 368 speculative tokens. llama.cpp reported 289 single-token evaluations in ordinary mode and 258 predicted tokens in speculative mode. All four C functions passed the nine window-accounting cases. The two engines produced different greedy continuations on the frozen prompts.
 
+The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 tokens apiece. Hamaguri reproduced its scalar output byte for byte in all six runs. The published Strata figures use its UD-Q4_K_M target. At Hamaguri's English trial-zero yield of 2.056 emitted tokens per round, matching 227.5 tok/s would allow 9.04 ms for drafting, verification and commit together. Verification alone averaged 10.58 ms in that run.
+
+| Language | Hamaguri trials 0 / 1 / 2, emitted tok/s | Hamaguri median | llama.cpp trials 0 / 1 / 2, emitted tok/s | llama.cpp median | Published Strata median |
+|---|---|---:|---|---:|---:|
+| English | 129.07 / 140.90 / 150.13 | 140.90 | 51.38 / 58.00 / 60.25 | 58.00 | 227.5 |
+| Python | 216.63 / 200.93 / 211.82 | 211.82 | 72.21 / 78.80 / 74.75 | 74.75 | 269.8 |
+
 The embedding lookup now decodes GGUF rows directly into the mapped upload ranges. The ordinary RFC run retained the original answer and used 16.643 GiB of target arenas for the 262k allocation. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
 
 ```sh
