@@ -17,8 +17,8 @@ module Hamaguri
       ggml_row_size(GGUF::TYPES.index(t.type), t.dims.first)
     end
 
-    def self.read_exact(io, size)
-      data = io.read(size)
+    def self.read_exact(io, size, buffer = nil)
+      data = io.read(size, buffer)
       raise EOFError unless data && data.bytesize == size
       data
     end
@@ -28,16 +28,18 @@ module Hamaguri
       cols, rows = tensor.dims
       rows ||= 1
       stride = row_size(tensor)
-      # Bound temporary host allocations while converting bring-up weights.
-      chunk = [1, 524288 / cols].max
+      # Amortize parallel tile packing across a few MiB of input per read.
+      weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
+      chunk = [1, weights_per_chunk / cols].max
       chunk = [4, chunk / 4 * 4].max if tile_words
       if expand
         convert = method("dequantize_row_#{tensor.type.downcase.sub('_k', '_K')}")
         floats = Fiddle::Pointer.malloc(chunk * cols * 4, Fiddle::RUBY_FREE)
       end
+      buffer = String.new(encoding: Encoding::BINARY)
       (0...rows).step(chunk) do |start|
         count = [chunk, rows - start].min
-        data = read_exact(io, count * stride)
+        data = read_exact(io, count * stride, buffer)
         if tile_words
           hm_pack_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*cols/32*tile_words*4, cols, count)
         elsif expand
