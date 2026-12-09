@@ -344,6 +344,12 @@ module Hamaguri
       matrix('ssm_out', gated)
     end
 
+    def write_attention_cache(vec,blocks,_dim)
+      cache = reserve(@capacity * blocks * 9)
+      record(0, blocks, 6, vec, cache, @position, blocks)
+      cache
+    end
+
     def attention(x)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
       @grouped_decode = @capacity >= 1024 && dim == 256 && (heads/kvheads) % 3 == 0
@@ -358,11 +364,7 @@ module Hamaguri
         y
       end
       blocks = kvheads * dim / 32
-      kc, vc = [krot, v].map do |vec|
-        cache = reserve(@capacity * blocks * 9)
-        record(0, blocks, 6, vec, cache, @position, blocks)
-        cache
-      end
+      kc, vc = [krot,v].map { |vec| write_attention_cache(vec,blocks,dim) }
       selected, selected_pos, visible = attention_selection(x)
       out = alloc(dim * heads)
       tiles = (visible + 15) / 16

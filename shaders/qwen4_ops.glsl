@@ -299,7 +299,34 @@ void segment_experts() {
         w[p.b+p.e+dest]=job;
     }
 }
+#include "qwen4_kv.glsl"
+// One workgroup quantizes both blocks of a pair, so each scale word has one writer.
+void cache_write_pair() {
+#ifdef PROMPT
+    if(token>0 && w[p.c]==w[p.c-1]) return;
+#endif
+    uint source=p.a+row*64, pair=row%4;
+    uint head=p.b+(w[p.c]*(p.d/8)+row/4)*Q8_HEAD_WORDS;
+    scratch[lane]=abs(readf(source+lane));
+    barrier();
+    for(uint s=16;s>0;s/=2) {
+        if(lane%32<s) scratch[lane]=max(scratch[lane],scratch[lane+s]);
+        barrier();
+    }
+    vec2 scales=vec2(scratch[0],scratch[32])/127.0;
+    if(lane==0) w[head+Q8_SCALE_OFFSET+pair]=packHalf2x16(scales);
+    if(lane<16) {
+        float scale=scales[lane/8];
+        uint bits=0;
+        for(uint i=0;i<4;i++) {
+            float x=readf(source+lane*4+i);
+            bits|=(uint(int(roundEven(scale==0 ? 0 : x/scale)))&255u)<<(8*i);
+        }
+        w[head+pair*16+lane]=bits;
+    }
+}
 void qwen4_op() {
+    if(p.op==41) { cache_write_pair(); return; }
     if(p.op==38) { segment_experts(); return; }
 #ifndef PROMPT
     if(p.op==39 || p.op==40) { scatter_pools(); return; }

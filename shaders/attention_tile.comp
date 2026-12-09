@@ -14,11 +14,15 @@ uint token;
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
 #endif
 #ifdef QWEN4_SPARSE
+#include "qwen4_kv.glsl"
 shared vec4 factors[16], maximum;
 #else
 shared float scores[16];
 #endif
 float cached(uint base,uint at) {
+#ifdef QWEN4_SPARSE
+    if(p.dim==256) return cache_value(base+(at/256)*Q8_HEAD_WORDS,at%256);
+#endif
     uint block=base+(at/32)*9;
     return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
 }

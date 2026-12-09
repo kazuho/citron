@@ -9,10 +9,7 @@ layout(push_constant) uniform Params {
 } p;
 shared vec4 maxima[8], factors[33*16], correction[33], totals[33];
 shared uint pools[33*4];
-float read_value(uint addr,uint channel) {
-    int packed=int(w[addr+1+channel%32/4]);
-    return unpackHalf2x16(w[addr]).x*float(bitfieldExtract(packed,int(channel%4)*8,8));
-}
+#include "qwen4_kv.glsl"
 void main() {
     uint sub=gl_WorkGroupID.y,head=gl_WorkGroupID.z*4,part=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
     uint token=p.first+sub,last=w[p.last+token],n=last/16+1,base=p.scratch+sub*p.scratch_stride;
@@ -41,7 +38,7 @@ void main() {
         factors[i]=f;
         if(i%4==0 && tile*16+i%16<=last) {
             uint picked=w[p.selected+token*p.selection_stride+tile*4+(i%16)/4];
-            pools[i/4]=p.cache+(picked*4*p.kvheads+head/p.repeat_heads)*72;
+            pools[i/4]=p.cache+(picked*4*p.kvheads+head/p.repeat_heads)*Q8_HEAD_WORDS;
         }
     }
     barrier();
@@ -51,13 +48,13 @@ void main() {
         vec4 acc=vec4(0);
         uint valid=min(16,last-tile*16+1),j=0;
         for(;j+4<=valid;j+=4) {
-            uint addr=pools[t*4+j/4]+lane/32*9;
+            uint addr=pools[t*4+j/4];
             [[unroll]] for(uint i=0;i<4;i++)
-                acc+=factors[t*16+j+i]*read_value(addr+i*p.kvheads*72,lane);
+                acc+=factors[t*16+j+i]*cache_value(addr+i*p.kvheads*Q8_HEAD_WORDS,lane);
         }
         for(;j<valid;j++) {
-            uint addr=pools[t*4+j/4]+(j%4)*p.kvheads*72+lane/32*9;
-            acc+=factors[t*16+j]*read_value(addr,lane);
+            uint addr=pools[t*4+j/4]+(j%4)*p.kvheads*Q8_HEAD_WORDS;
+            acc+=factors[t*16+j]*cache_value(addr,lane);
         }
         sum+=correction[t]*acc;
         if(lane==0) denom+=correction[t]*totals[t];
