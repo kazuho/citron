@@ -127,16 +127,7 @@ module Hamaguri
         Compute.check(Compute.hm_finish(ctx))
         if @batch > 1
           Compute.check(Compute.hm_begin_prompt(ctx))
-          if previous
-            Compute.hm_link(ctx, previous.first, @input * 4, previous.last * 4, @batch * input_width * 4)
-          else
-            Compute.hm_input(ctx, @input * 4, @batch * input_width * 4)
-          end
-          Compute.hm_input(ctx, @position * 4, @batch * 4)
-          extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, @batch*words*4) }
-          @prompt_dispatches.each do |kernel, params, groups, batch|
-            record_grid(ctx, kernel, params, groups, batch)
-          end
+          record_prompt_rows(ctx,previous,@batch,@prompt_dispatches)
           record_aux_outputs(ctx,@batch) if resident
           Compute.check(Compute.hm_finish(ctx))
         end
@@ -173,6 +164,17 @@ module Hamaguri
     end
 
     private
+
+    def record_prompt_rows(ctx, previous, width, dispatches)
+      if previous
+        Compute.hm_link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
+      else
+        Compute.hm_input(ctx, @input*4, width*input_width*4)
+      end
+      Compute.hm_input(ctx, @position*4, width*4)
+      extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, width*words*4) }
+      dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
+    end
 
     def record_grid(ctx, kernel, params, groups, batch)
       x, depth = groups

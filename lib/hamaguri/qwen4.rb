@@ -13,16 +13,17 @@ module Hamaguri
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false)
-      default = verifier ? 128 : 256
+      default = verifier ? 128 : 512
       Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
-    def initialize(*args, candidates: 0, batch: 1, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or powers of two from 64 through 512' unless batch.between?(1,32) || [64,128,256,512].include?(batch)
       @ffns = []
       @ffn_kernels = {}
       @split_ffn = split_ffn
       @candidates = candidates
+      @keep_checkpoints = checkpoints
       super(*args, batch: batch, **kwargs)
       @dispatches = streamed_ffn_operations unless @split_ffn
       @dispatches.each do |op|
@@ -91,7 +92,13 @@ module Hamaguri
 
     def projection_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_tile = @batch >= 64 ? 4 : 1
+      @expert_tile = if @batch >= 512
+                       8
+                     elsif @batch >= 64
+                       4
+                     else
+                       1
+                     end
       # Round each expert's run up to a whole tile when ordering the jobs.
       # Each of the 256 experts may need up to tile-1 padding slots.
       @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
@@ -260,7 +267,8 @@ module Hamaguri
       output = combine(x, experts(mixed), inject)
       @ffns << FeedForward.new(layer:layer,first:first,limit:@dispatches.size,input:mixed,residual:x,
                                injection:inject,output:output,injection_stride:@strides.fetch(inject))
-      @checkpoints[layer] = output
+      @checkpoints[layer] = output if @keep_checkpoints
+      output
     end
 
     # One row for scalar decode and up to eight rows for target verification.

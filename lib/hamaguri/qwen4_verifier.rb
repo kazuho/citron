@@ -125,14 +125,7 @@ module Hamaguri
     def record_extra_schedules(ctx, previous, readback)
       @verify.each do |width,(_,_,dispatches)|
         Compute.check(Compute.hm_begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
-        if previous
-          Compute.hm_link(ctx, previous.first, @input*4, previous.last*4, width*input_width*4)
-        else
-          Compute.hm_input(ctx, @input*4, width*input_width*4)
-        end
-        Compute.hm_input(ctx, @position*4, width*4)
-        extra_inputs.each { |addr,words| Compute.hm_input(ctx, addr*4, width*words*4) }
-        dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
+        record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
         Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.hm_finish(ctx))

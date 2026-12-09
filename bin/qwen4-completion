@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/hamaguri/qwen4'
+require_relative '../lib/hamaguri/qwen4_completion'
 require_relative '../lib/hamaguri/vocab'
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -36,7 +36,7 @@ begin
   layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
   embedding = Hamaguri::Qwen4Embedding.new(model)
   batch = Hamaguri::Qwen4.prefill_batch(ids.size)
-  graphs = (0...layers).step(4).map { |i| Hamaguri::Qwen4.new(model, i...[i+4,layers].min, capacity, batch: batch) }
+  graphs = Hamaguri::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch)
   temp = Float(ENV.fetch('HAMAGURI_TEMP',0))
   top_p = Float(ENV.fetch('HAMAGURI_TOP_P',0.95))
   top_k = Integer(ENV.fetch('HAMAGURI_TOP_K',20))
@@ -52,19 +52,24 @@ begin
     ready = clock
     warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
     pos = generated = 0
-    while batch > 1 && pos+batch < ids.size
-      data, ple = embedding.tokens(ids.slice(pos,batch))
-      active.first.last[graphs.first.input*4,data.bytesize] = data
-      positions = (pos...pos+batch).to_a.pack('L<*')
-      active[0...-1].each do |g,_,arena|
-        arena[g.position*4,positions.bytesize] = positions
-        arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
+    widths = [[batch,1]]
+    tail = Hamaguri::Qwen4CompletionGraph::TAIL_WIDTH
+    widths << [tail,Hamaguri::Qwen4CompletionGraph::TAIL_MODE] if batch > tail
+    widths.each do |width, mode|
+      while width > 1 && pos+width < ids.size
+        data, ple = embedding.tokens(ids.slice(pos,width))
+        active.first.last[graphs.first.input*4,data.bytesize] = data
+        positions = (pos...pos+width).to_a.pack('L<*')
+        active[0...-1].each do |g,_,arena|
+          arena[g.position*4,positions.bytesize] = positions
+          arena[g.ple_input*4,ple.bytesize] = ple if g.ple_input
+        end
+        Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain,active.size-1,mode))
+        pos += width
+        warn "prefill #{pos}/#{ids.size}" if ENV['HAMAGURI_PROGRESS'] && pos % 2048 < width
       end
-      Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain,active.size-1,1))
-      pos += batch
-      warn "prefill #{pos}/#{ids.size}" if ENV['HAMAGURI_PROGRESS'] && pos % 2048 < batch
+      report_gpu_times(active[0...-1], :prompt_times, 'last batch') if mode == 1 && ENV['HAMAGURI_PROFILE_PROMPT'] && pos > 0
     end
-    report_gpu_times(active[0...-1], :prompt_times, 'last batch') if ENV['HAMAGURI_PROFILE_PROMPT'] && pos > 0
     id = ids[pos]
     first = last = nil
     loop do
