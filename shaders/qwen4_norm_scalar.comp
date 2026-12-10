@@ -4,8 +4,9 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=256) in;
 const uint TILES=4;
+layout(constant_id=0) const uint COMBINE=0;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams; } p;
+layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams,residual,branch,inject; } p;
 shared float values[2048];
 shared float partial[64];
 shared float inv;
@@ -14,11 +15,16 @@ void main() {
     uint tid=gl_LocalInvocationIndex;
     uint stream=gl_WorkGroupID.x/TILES, tile=gl_WorkGroupID.x%TILES;
     uint base=stream*2048;
+    float gate;
+    if(COMBINE!=0) gate=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+stream])*0.25)));
     // Issue the stream reads cooperatively, then reproduce the scalar RMS
     // reduction in LDS. Explicit FMA preserves the original rounding order.
     [[unroll]] for(uint j=0;j<2048/gl_WorkGroupSize.x;j++) {
         uint i=j*gl_WorkGroupSize.x+tid;
-        values[i]=uintBitsToFloat(w[p.x+base+i]);
+        if(COMBINE!=0)
+            values[i]=fma(gate,uintBitsToFloat(w[p.branch+i]),uintBitsToFloat(w[p.residual+base+i]));
+        else
+            values[i]=uintBitsToFloat(w[p.x+base+i]);
     }
     barrier();
     if(tid<64) {
@@ -42,6 +48,7 @@ void main() {
     barrier();
     for(uint k=tid;k<2048/TILES;k+=gl_WorkGroupSize.x) {
         uint i=tile*(2048/TILES)+k;
+        if(COMBINE!=0) w[p.x+base+i]=floatBitsToUint(values[i]);
         float x=values[i]*inv*uintBitsToFloat(w[p.weight+base+i]);
         w[p.normalized+base+i]=floatBitsToUint(x);
         float scale=subgroupClusteredMax(abs(x),32)/127.0;

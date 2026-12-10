@@ -639,15 +639,25 @@ module Citron
       # Batch-one normalization stages the stream in workgroup memory. The
       # short multi-row schedule uses the existing sixteen tiles per stream.
       ops.each_with_object([]) do |op,result|
-        kernel,_,args = op
+        kernel,groups,args = op
         previous = result.last
         if kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
            previous[2][1]==args[0] && previous[2][2]==args[7]
           _,streams,norm = result.pop
-          shader = prompt_kernel(scalar ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
-          @short_kernels[shader] = true
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
+          combine = result.last
+          if scalar && streams==4 && combine && combine[0].zero? && combine[2][0]==23 && combine[2][4]==args[0]
+            # The prefill arena planner already keeps these three inputs live
+            # through normalization. Each tile also stores its residual slice.
+            params.concat(result.pop[2][1,3])
+            shader = prompt_kernel('qwen4_norm_scalar',[1,0])
+          else
+            shader = prompt_kernel(scalar ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
+          end
+          @short_kernels[shader] = true
           result << [shader,streams*(scalar ? 4 : 16),params.fill(0,params.size...16)]
+        elsif scalar && kernel.zero? && args.first==2 && args[10]==128
+          result << [prompt_kernel('qwen4_delta_scalar'),groups/16,args]
         elsif scalar && (weight = @q8_mix_weights[op])
           # Replace SiLU, Q8 packing, the up projection and stream mixing.
           activation = result.pop(3).first
