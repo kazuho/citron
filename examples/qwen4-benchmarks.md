@@ -12,6 +12,8 @@ bin/bench-qwen4 verify --prompt rfc-code --label rollback
 
 ## Whole-model comparison with Strata
 
+The current RX 7900 XTX baseline is the official upstream Strata engine. Earlier comparisons with the RDNA3 fork below are historical. [Same-card results and output checks](#original-strata-on-the-same-rx-7900-xtx)
+
 The RTX 5090 report used UD-Q4_K_XL and short chat prompts. Its median 232.9 emitted tok/s allowed suffix proposals with the neural drafter disabled. Q8 MTP reached 293.2 emitted tok/s. The published RX 7900 XTX results used UD-Q4_K_M, 65,024 input tokens, int8 K/V and a Q8 DFlash2 model, reaching 227.5 emitted tok/s on English and 269.8 on Python. The respective fresh-prompt rates were 8,452 input tok/s at 32k on the 5090 and 6,916 near 64k on the 7900. [RTX 5090 report](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md) · [7900 XTX report](https://github.com/nicejunjie/Strata-rdna3/tree/05397852a) · [One-card configuration](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/docs/qwen4/strata-qwen4-best-1gpu.json)
 
 | Boundary | Strata implementation | Hamaguri implementation |
@@ -47,7 +49,7 @@ On a repeat with both UD-Q4_K_M shards checked against their published SHA-256 h
 | English | 126.67 | 102.38 |
 | Python | 100.28 | 103.17 |
 
-Both local Strata-rdna3 continuations were incoherent. Exclude these runs from speed comparisons on correct output. The fork's published 227.5 and 269.8 tok/s measure DFlash2.
+Neither fork run returned any of the three requested codes. The Python DFlash2 run also produced incoherent text and omitted all three codes. We exclude this build from performance comparisons.
 
 ### Original Strata on the same RX 7900 XTX
 

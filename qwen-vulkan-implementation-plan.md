@@ -1,10 +1,10 @@
 # Fast Qwen4 decoding on the RX 7900 XTX
 
-The goal is to reach roughly the single-request generation speed of Strata-rdna3 on one RX 7900 XTX, using Vulkan from Ruby with a minimal C binding. The intended workload is Qwen4-35B-A3B GSQ-RCO-IQ3_XXS generating prose and code with about 52k tokens in use in a 256k context, q8_0 K/V, temperature 1.0, top-p 0.95, and top-k 20.
+The goal is to maximize single-request generation speed on one RX 7900 XTX, using Vulkan from Ruby with a minimal C binding. Use official upstream Strata and llama.cpp for same-card comparisons. The intended workload is Qwen4-35B-A3B GSQ-RCO-IQ3_XXS generating prose and code with about 52k tokens in use in a 256k context, q8_0 K/V, temperature 1.0, top-p 0.95, and top-k 20.
 
 Keep each resident Qwen4 weight tensor within its GGUF byte count. Reordering quantized codes and scales for coalesced GPU reads is allowed within that budget. Unpack weights as the projection consumes them, and leave the saved VRAM available for K/V and working state. Report weight bytes and total target arena bytes separately.
 
-The local Vulkan setup has produced about 76.5 tokens/s at that context depth. For scale, Strata-rdna3 reported 227.5 tokens/s for English prose and 269.8 for Python at about 64k input tokens. Its run used UD-Q4_K_M, a 64k allocation, DFlash2 and greedy decoding. A comparison at the intended sampling settings would give a better measure of the gap. [Strata-rdna3 benchmarks](https://github.com/nicejunjie/Strata-rdna3#rdna3--rx-7900-xtx-fork)
+Use matching prompt tokens and target weights, and check whether each response answers the request before comparing emitted-token rates. The local RDNA3 fork produced incoherent output in both ordinary and DFlash2 generation. Its published rates are historical context. [Same-card results with original Strata](examples/qwen4-benchmarks.md#original-strata-on-the-same-rx-7900-xtx)
 
 A useful starting point is Qwen3.8-27B. It shares Qwen4’s pattern of three Gated DeltaNet layers followed by an attention layer, and its dense feed-forward network makes the first implementation simpler. This gives us a way to check recurrent state, KV updates and quantized projections end to end. An early experiment with a real Qwen4 expert layer can then show how much of the dense-model work carries over. The steps below are a proposed sequence. The later optimization ideas are more tentative.
 
@@ -18,7 +18,7 @@ A useful starting point is Qwen3.8-27B. It shares Qwen4’s pattern of three Gat
 
 4. **Run Qwen4 end to end at the intended context depth.** The remaining model-specific pieces include the router and shared expert, Hyper-Connections, the n-gram embedding table and sparse attention. Check a short continuation first, then exercise batched prefill and decode with 52k tokens in use. Measuring short and long contexts separately should help identify where time goes. Record the context allocation and CPU/GPU tensor placement alongside the result.
 
-5. **Explore speculative decoding.** DFlash2 is worth investigating because Strata-rdna3 uses it successfully. Plain decode and native MTP provide comparisons. One way to test multi-token verification is to reject a candidate partway through a block and compare the next logits with sequential replay of the accepted prefix. This exercises rollback of both KV and recurrent state. For performance, compare emitted tokens per second on prose and code with the intended sampling distribution intact. [Qwen4 DFlash2 model and evaluation](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+5. **Explore speculative decoding.** Measure DFlash2 against ordinary generation on the same prompts. Plain decode and native MTP provide comparisons. One way to test multi-token verification is to reject a candidate partway through a block and compare the next logits with sequential replay of the accepted prefix. This exercises rollback of both KV and recurrent state. For performance, compare emitted tokens per second on prose and code with the intended sampling distribution intact. [Qwen4 DFlash2 model and evaluation](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 
 ## Strata implementation references
 
