@@ -345,6 +345,15 @@ module Hamaguri
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
           return
         end
+        # The hyperconnection has 256 low-rank channels and four injection gates.
+        if (@batch%64).zero? && first==QWEN4_TILES.fetch('Q8_0').first &&
+           second.zero? && args[3]==8192 && args[9]==260
+          @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
+          tail = args.dup
+          tail[10] = 256
+          @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
+          return
+        end
         if (@batch%128).zero? && (first & 255) == QWEN4_TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]

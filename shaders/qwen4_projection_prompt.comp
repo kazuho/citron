@@ -5,7 +5,7 @@
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=40;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,first_row; } p;
 #include "tile_dot.glsl"
 
 #ifndef TOKEN_TILE
@@ -18,7 +18,7 @@ void main() {
     uint fmt=(first_format&255u)-32;
     uint width=(first_format&1024u)!=0 ? 8 : (first_format&512u)!=0 ? 16 : 32;
     uint step=128/width;
-    uint row=2*step*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/width;
+    uint row=p.first_row+2*step*(group/gl_NumWorkGroups.y)+gl_LocalInvocationIndex/width;
     uint other=min(row+step,p.rows-1);
     uint blocks=p.cols/32, lane=gl_LocalInvocationIndex%width;
     vec2 sums[TOKEN_TILE];
