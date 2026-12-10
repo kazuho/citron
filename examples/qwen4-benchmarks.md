@@ -217,6 +217,15 @@ bin/bench-qwen4 ordinary --serial-grid 128 --overlap-experts --prompt rfc-prose 
 bin/bench-qwen4 verify --serial-grid 128 --prompt rfc-code --label spread-logits
 ```
 
+#### Bandwidth on disjoint halves of the 7900 XTX
+
+The optional HIP diagnostic creates streams with complementary hardware masks. A device-side worker ID check saw all 48 workgroup processors on the full stream, 24 on each half, and zero overlap. Two kernels on the half streams each published a flag and observed the other's flag before exiting. The bandwidth test then ran the same sequential 512 MiB read on each stream individually in randomized order. It used 4,096 workgroups of 256 threads in every case, verified the sum against seeded CPU data, and timed launch through stream completion. Medians over 36 measured rounds were 883.6 GB/s for the full card, 884.0 GB/s for half A and 883.8 GB/s for half B. Two follow-up runs kept 24 workgroups polling a ready flag on the opposite half throughout each timed read. The full-card controls reached 859.2 and 859.8 GB/s. Half A reached 871.5 and 869.4 GB/s with the peer polling, and half B reached 870.6 and 868.7 GB/s. Both halves sustained the full-card rate on this access pattern. Production routing and quantized expert projections also perform arithmetic and reductions. Their throughput under physical partitioning remains unmeasured. [HIP stream masking](https://rocm.docs.amd.com/projects/HIP/en/docs-6.4.0/reference/hip_runtime_api/modules/stream_management.html)
+
+```sh
+make build/bench-cu-split
+bin/bench-qwen4 memory --cu-split
+```
+
 #### Where production ordinary decode spends time
 
 On the 53,140-token RFC prose prompt, production emitted the reference 1,209 tokens at 143.81 tok/s, or 6.95 ms/token. A separate `--profile weights` run splits the generic projection label by tensor name. The first 32 generated steps averaged 7.23 ms/token in summed GPU timestamps. The table groups those timestamps without double-counting.

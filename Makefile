@@ -295,3 +295,8 @@ build/qwen4_transpose_input.spv: shaders/qwen4_transpose_input.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/decode_qwen4.spv build/decode_qwen4_prompt.spv build/qwen4_attention.spv build/qwen4_attention_prompt.spv build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv: shaders/qwen4_kv.glsl
+
+# Optional HIP diagnostic for physical CU partitions on the 7900 XTX.
+HIPCC ?= hipcc
+build/bench-cu-split: native/bench_cu_split.hip | build
+	$(HIPCC) -O3 --offload-arch=gfx1100 $< -o $@

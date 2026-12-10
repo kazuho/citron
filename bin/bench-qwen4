@@ -5,6 +5,11 @@ require 'json'
 require 'open3'
 require 'tmpdir'
 
+if ARGV == %w[memory --cu-split]
+  exe = File.expand_path('../build/bench-cu-split',__dir__)
+  abort 'Build the HIP diagnostic with make build/bench-cu-split' unless File.executable?(exe)
+  exec({'HIP_VISIBLE_DEVICES'=>'0'},exe)
+end
 if ARGV.first == 'memory'
   exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.join(__dir__,'bench-read-bandwidth'),'--sweep',*ARGV.drop(1))
 end
