@@ -9,6 +9,9 @@ layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
 #include "tile_dot.glsl"
+#ifndef MATRIX_FORMAT
+#define MATRIX_FORMAT G_IQ4XS
+#endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 
 // Each workgroup computes 64 output rows by 64 tokens. Stage four adjacent
@@ -28,7 +31,7 @@ void main() {
             uint row=i/8, stage=i%8, k=band+stage%4+(stage/4)*32;
             uint dst=stage*64+row;
             QuantBlock block;
-            load_quant_block(p.a,G_IQ4XS,(row0+row)*64+k,block);
+            load_quant_block(p.a,MATRIX_FORMAT,(row0+row)*64+k,block);
             weight_scales[dst]=block.d;
             uint q=p.qx+((first+row)*64+k)*10;
             input_scales[dst]=uintBitsToFloat(w[q]);

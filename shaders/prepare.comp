@@ -11,7 +11,24 @@ struct TokenParams { uint x,addend,residual,weight,weighted,qx,sums,inverse,widt
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
+#ifdef STRIDED
+TokenParams p;
+void select_token() {
+    p=parameters[schedule.start];
+    TokenParams stride=parameters[schedule.start+1];
+    p.x+=token*stride.x;
+    p.addend+=token*stride.addend;
+    p.residual+=token*stride.residual;
+    p.weight+=token*stride.weight;
+    p.weighted+=token*stride.weighted;
+    p.qx+=token*stride.qx;
+    p.sums+=token*stride.sums;
+    p.inverse+=token*stride.inverse;
+    p.width+=token*stride.width;
+}
+#else
 #define p parameters[schedule.start + token]
+#endif
 #else
 layout(push_constant) uniform Params { uint x,addend,residual,weight,weighted,qx,sums,inverse,width; } p;
 #endif

@@ -9,7 +9,25 @@ struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selec
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
+#ifdef STRIDED
+TokenParams p;
+void select_token() {
+    p=parameters[schedule.start];
+    TokenParams stride=parameters[schedule.start+1];
+    p.q+=token*stride.q;
+    p.k+=token*stride.k;
+    p.v+=token*stride.v;
+    p.partial+=token*stride.partial;
+    p.pos+=token*stride.pos;
+    p.dim+=token*stride.dim;
+    p.kvheads+=token*stride.kvheads;
+    p.repeat_heads+=token*stride.repeat_heads;
+    p.tiles+=token*stride.tiles;
+    p.selection+=token*stride.selection;
+}
+#else
 #define p parameters[schedule.start + token]
+#endif
 #else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
 #endif

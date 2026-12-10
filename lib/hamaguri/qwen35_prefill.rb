@@ -12,7 +12,7 @@ module Hamaguri
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
-                elsif shader == 'decode_prompt' || shader == 'decode_qwen4_prompt'
+                elsif %w[decode_prompt decode_qwen4_prompt decode_qwen4_prompt_strided].include?(shader)
                   address = params.unpack1('L')
                   op = @shared_opcodes&.[](address) || params_buffer.unpack1('L',offset:(address-base/16)*64)
                   "prompt op #{op}"
@@ -185,6 +185,25 @@ module Hamaguri
                when 2 then [0,1,2,4,5,6,7]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
+      if @shared_scratch && count >= 64
+        base = args.dup
+        strides = Array.new(16,0)
+        serial = kernel.zero? && serial_op?(args.first)
+        if serial
+          base[15] = @position+first
+          strides[15] = 1
+        end
+        fields.each do |i|
+          next if args[i].zero?
+          strides[i] = @strides.fetch(args[i])
+          base[i] += first*strides[i] unless @partial_slots.key?(args[i])
+        end
+        @prompt_params << base.pack('L16') << strides.pack('L16')
+        schedule = [start,serial ? count : 0].pack('L2').ljust(64,"\0")
+        shader = prompt_kernel(prompt_shader(kernel)+'_strided')
+        @prompt_dispatches << [shader,schedule,groups,serial ? 1 : count]
+        return
+      end
       # Verification widths can read the same prefix of immutable token rows.
       reused = false
       if @param_prefixes

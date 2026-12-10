@@ -4,9 +4,9 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 18
+#define EXTRA_COMMANDS 19
 
-typedef struct { uint32_t device, bytes, host; } TransferSpan;
+typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
@@ -17,7 +17,11 @@ typedef struct {
     VkQueue queue;
     VkPhysicalDevice gpu;
     uint32_t bytes, family;
-    VkBuffer local_buffer;
+    VkBuffer local_buffer, workspace;
+    VkDeviceMemory workspace_memory;
+    uint32_t workspace_bytes;
+    int owns_workspace;
+    uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
     VkBuffer buffer;
     VkDeviceMemory memory;
@@ -51,6 +55,10 @@ void hm_free(Compute *c) {
         vkDestroyPipelineLayout(c->device, c->layout, NULL);
         vkDestroyDescriptorSetLayout(c->device, c->set_layout, NULL);
         if (c->mapped) vkUnmapMemory(c->device, c->memory);
+        if (c->owns_workspace) {
+            vkDestroyBuffer(c->device, c->workspace, NULL);
+            vkFreeMemory(c->device, c->workspace_memory, NULL);
+        }
         vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
@@ -62,10 +70,23 @@ void hm_free(Compute *c) {
     free(c);
 }
 
+void hm_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask) {
+    c->private_mask = private_mask;
+    c->shared_mask = shared_mask;
+}
+
 static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
-    VkSpecializationMapEntry entries[2] = {{0,0,4},{1,4,4}};
-    VkSpecializationInfo spec = {count, entries, count*4, values};
     if (c->pipeline_count == 128 || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
+    VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
+    uint32_t data[4] = {0};
+    if (count) memcpy(data, values, count*sizeof(*data));
+    if (c->workspace_bytes) {
+        entries[count] = (VkSpecializationMapEntry){2, count*4, 4};
+        data[count++] = c->private_mask;
+        entries[count] = (VkSpecializationMapEntry){3, count*4, 4};
+        data[count++] = c->shared_mask;
+    }
+    VkSpecializationInfo spec = {count, entries, count*4, data};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = length, .pCode = code};
     VkShaderModule shader;
     VkResult rc = vkCreateShaderModule(c->device, &sm, NULL, &shader);
@@ -133,7 +154,7 @@ fail:
     return rc;
 }
 
-int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers) {
+int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult rc;
@@ -142,6 +163,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     int timestamps = 0;
     VkPhysicalDeviceProperties props;
     c->bytes = bytes;
+    c->workspace_bytes = workspace_bytes;
     c->host_table_bytes = host_table_bytes;
     if (parent) {
         c->gpu = gpu = parent->gpu;
@@ -199,14 +221,17 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
         features.pNext = &v11;
         vkGetPhysicalDeviceFeatures2(gpu, &features);
+        if (workspace_bytes && !v12.shaderStorageBufferArrayNonUniformIndexing) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         v12 = (VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .shaderFloat16 = VK_TRUE, .shaderInt8 = v12.shaderInt8,
+            .shaderFloat16 = cooperative, .shaderInt8 = v12.shaderInt8,
+            .shaderStorageBufferArrayNonUniformIndexing = workspace_bytes != 0,
             .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = &matrix};
         v11 = (VkPhysicalDeviceVulkan11Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-            .storageBuffer16BitAccess = VK_TRUE, .pNext = &v12};
-        v13.pNext = cooperative ? &v11 : NULL;
+            .storageBuffer16BitAccess = cooperative, .pNext = &v12};
+        if (!cooperative) v12.pNext = NULL;
+        v13.pNext = &v11;
         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
@@ -223,6 +248,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     for (uint32_t i=0; i<bindings; ++i)
         binding[i] = (VkDescriptorSetLayoutBinding){.binding=i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
+    if (workspace_bytes) binding[0].descriptorCount = 2;
     VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = bindings, .pBindings = binding};
     CHECK(vkCreateDescriptorSetLayout(c->device, &sl, NULL, &c->set_layout));
@@ -231,7 +257,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         .setLayoutCount = 1, .pSetLayouts = &c->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(vkCreatePipelineLayout(c->device, &pl, NULL, &c->layout));
     CHECK(hm_add_kernel(c, code, length));
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + (workspace_bytes != 0)};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     CHECK(vkCreateDescriptorPool(c->device, &dp, NULL, &c->descriptors));
@@ -242,6 +268,31 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    if (workspace_bytes) {
+        if (parent) {
+            if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+            c->workspace = parent->workspace;
+        } else {
+            c->owns_workspace = 1;
+            VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = workspace_bytes,
+                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->workspace));
+            VkMemoryRequirements req;
+            VkPhysicalDeviceMemoryProperties mem;
+            vkGetBufferMemoryRequirements(c->device, c->workspace, &req);
+            vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+            uint32_t i = 0;
+            while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+                   !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+            if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+            VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
+            CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
+            CHECK(vkBindBufferMemory(c->device, c->workspace, c->workspace_memory, 0));
+        }
+        db = (VkDescriptorBufferInfo){c->workspace, 0, workspace_bytes};
+        write.dstArrayElement = 1;
+        vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    }
     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
     CHECK(vkCreateCommandPool(c->device, &cp, NULL, &c->commands));
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -365,15 +416,17 @@ fail:
 
 // Once the device copy is ready, replace the upload allocation with just
 // the host-visible ranges used by the recorded command buffers.
-int hm_compact_staging(Compute *c,const uint32_t *ranges,uint32_t count) {
+int hm_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     if (!count || !c->local_buffer || c->spans) return VK_ERROR_INITIALIZATION_FAILED;
     TransferSpan *spans=calloc(count,sizeof(*spans));
     if (!spans) return VK_ERROR_OUT_OF_HOST_MEMORY;
     c->spans=spans;
     uint32_t bytes=0;
     for (uint32_t i=0;i<count;i++) {
-        uint32_t start=ranges[2*i],length=ranges[2*i+1];
-        if (!length || start>c->bytes || length>c->bytes-start ||
+        uint64_t start=ranges[2*i],length=ranges[2*i+1];
+        uint32_t limit=start>>32 ? c->workspace_bytes : c->bytes;
+        uint32_t offset=(uint32_t)start;
+        if (start>>33 || !length || offset>limit || length>limit-offset || length>UINT32_MAX-bytes ||
             (i && start<spans[i-1].device+spans[i-1].bytes)) return VK_ERROR_INITIALIZATION_FAILED;
         spans[i]=(TransferSpan){start,length,bytes};
         bytes+=length;
@@ -389,7 +442,8 @@ int hm_compact_staging(Compute *c,const uint32_t *ranges,uint32_t count) {
     VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
-            memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
+            if (!(spans[i].device>>32))
+                memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
     vkUnmapMemory(c->device,allocation);
     vkDestroyBuffer(c->device,upload,NULL);
     vkFreeMemory(c->device,allocation,NULL);
@@ -405,37 +459,37 @@ int hm_compact_staging(Compute *c,const uint32_t *ranges,uint32_t count) {
 
 uint32_t hm_host_table_offset(Compute *c) { return c->host_table_offset; }
 
-static uint32_t transfer_offset(Compute *c,uint32_t offset,uint32_t bytes) {
+static uint32_t transfer_offset(Compute *c,uint64_t offset,uint32_t bytes) {
     if (!c->spans) return offset;
     for (uint32_t i=0;i<c->span_count;i++) {
         TransferSpan r=c->spans[i];
-        uint32_t delta=offset-r.device;
+        uint64_t delta=offset-r.device;
         if (delta<=r.bytes && bytes<=r.bytes-delta) return r.host+delta;
     }
     return UINT32_MAX;
 }
 
-void *hm_transfer_address(Compute *c,uint32_t offset,uint32_t bytes) {
+void *hm_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
 }
 
-void hm_input(Compute *c, uint32_t offset, uint32_t bytes) {
+void hm_input(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);
     if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
-    VkBufferCopy copy = {host, offset, bytes};
-    vkCmdCopyBuffer(c->cmd, c->buffer, c->local_buffer, 1, &copy);
+    VkBufferCopy copy = {host, (uint32_t)offset, bytes};
+    vkCmdCopyBuffer(c->cmd, c->buffer, offset>>32 ? c->workspace : c->local_buffer, 1, &copy);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
-void hm_output(Compute *c, uint32_t offset, uint32_t bytes) {
+void hm_output(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);
     if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
-    VkBufferCopy copy = {offset, host, bytes};
+    VkBufferCopy copy = {(uint32_t)offset, host, bytes};
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    vkCmdCopyBuffer(c->cmd, c->local_buffer, c->buffer, 1, &copy);
+    vkCmdCopyBuffer(c->cmd, offset>>32 ? c->workspace : c->local_buffer, c->buffer, 1, &copy);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
@@ -473,13 +527,33 @@ int hm_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
     return VK_SUCCESS;
 }
 
-void hm_link(Compute *dst, Compute *src, uint32_t input, uint32_t output, uint32_t bytes) {
-    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    VkBufferCopy copy = {output, input, bytes};
-    vkCmdCopyBuffer(dst->cmd, src->local_buffer, dst->local_buffer, 1, &copy);
+void hm_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
+    memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBuffer source = output >> 32 ? src->workspace : src->local_buffer;
+    VkBuffer target = input >> 32 ? dst->workspace : dst->local_buffer;
+    uint32_t from=(uint32_t)output, to=(uint32_t)input;
+    if (source == target && from == to) {
+        memory_barrier(dst->cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        return;
+    }
+    // Overlapping tensor lifetimes are packed independently in adjacent
+    // groups. Vulkan copies may not overlap, so move toward the free end.
+    uint32_t step = source != target ? bytes : (from > to ? from-to : to-from);
+    for (uint32_t done=0; done<bytes;) {
+        uint32_t count=bytes-done < step ? bytes-done : step;
+        uint32_t offset=to>from ? bytes-done-count : done;
+        VkBufferCopy copy = {from+offset,to+offset,count};
+        vkCmdCopyBuffer(dst->cmd, source, target, 1, &copy);
+        done+=count;
+        if (done<bytes)
+            memory_barrier(dst->cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
     memory_barrier(dst->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 // Record a second schedule against the same resident weights and recurrent state.

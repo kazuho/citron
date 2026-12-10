@@ -10,6 +10,7 @@ module Hamaguri
     PREFIX_BASE = 6
     PREFILL_TAIL = 14
     PROMPT_FEATURES = 15
+    PREFILL_512 = 20
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
@@ -77,11 +78,23 @@ module Hamaguri
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
     end
 
-    def pinned_temporaries = super + [@tap].compact
+    def compact_tap? = @shared_scratch && @device_features && @batch > 2048 && @tap
+    def pinned_temporaries = compact_tap? ? super : super + [@tap].compact
+
+    def pack_temporaries(spans,base)
+      spans.fetch(@tap)[1] = @dispatches.size if compact_tap?
+      super
+    end
 
     def relocate_extra_inputs(resolve)
       super
-      @tap = resolve.call(@tap) if @tap
+      if @tap
+        @tap = resolve.call(@tap)
+        if compact_tap?
+          @tap_source = @tap
+          @tap = reserve(@emb*2048)
+        end
+      end
     end
 
     def relocate_extra_schedules(resolve)
@@ -99,6 +112,10 @@ module Hamaguri
     end
 
     def record_aux_outputs(ctx,width)
+      if @tap_source
+        rows = [width,2048].min
+        Compute.hm_link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
+      end
       return unless @tap && !@device_features
       # Full-batch features stay in their pinned device ranges until requested.
       return if width == @batch && width > TAIL_WIDTH
@@ -131,6 +148,12 @@ module Hamaguri
       end
       @param_prefixes = nil
       @saving_prefix = false
+      if max_batch >= 1024
+        @batch = 512
+        @expert_order = nil
+        super
+        @verify[512] = [@prompt_base,@prompt_params,@prompt_dispatches]
+      end
       if max_batch > TAIL_WIDTH
         @batch = TAIL_WIDTH
         @expert_order = nil
@@ -147,7 +170,7 @@ module Hamaguri
 
     def record_extra_schedules(ctx, previous, readback)
       @verify.each do |width,(_,_,dispatches)|
-        mode = width == TAIL_WIDTH ? PREFILL_TAIL : WIDTH_MODES.fetch(width)
+        mode = {TAIL_WIDTH=>PREFILL_TAIL,512=>PREFILL_512}.fetch(width) { WIDTH_MODES.fetch(width) }
         Compute.check(Compute.hm_begin_extra(ctx, mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
@@ -217,23 +240,16 @@ module Hamaguri
     def prefill(ids)
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
-      tail = Qwen4VerifierGraph::TAIL_WIDTH
-      ids.each_slice(@batch) do |chunk|
-        if chunk.size == @batch
-          forward(chunk,1,false)
-          yield(@position-@batch,@batch) if block_given?
-          next
-        end
-        chunk.each_slice(tail) do |part|
-          if @batch > tail && part.size == tail
-            forward(part,Qwen4VerifierGraph::PREFILL_TAIL,false)
-            yield(@position-tail,tail) if block_given?
-          else
-            part.each do |id|
-              forward([id],0,false)
-              yield(@position-1,1) if block_given?
-            end
-          end
+      offset = 0
+      widths = [[@batch,1]]
+      widths << [512,Qwen4VerifierGraph::PREFILL_512] if @batch >= 1024
+      widths << [Qwen4VerifierGraph::TAIL_WIDTH,Qwen4VerifierGraph::PREFILL_TAIL] if @batch > Qwen4VerifierGraph::TAIL_WIDTH
+      widths << [1,0]
+      widths.each do |width,mode|
+        while offset+width <= ids.size
+          forward(ids.slice(offset,width),mode,false)
+          yield(@position-width,width) if block_given?
+          offset += width
         end
       end
     end

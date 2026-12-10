@@ -4,7 +4,8 @@ module Hamaguri
   module Compute
     extend Fiddle::Importer
     dlload File.expand_path('../../build/libhamaguri.so', __dir__)
-    extern 'int hm_create(void *, unsigned int, void *, size_t, void *, int, unsigned int, unsigned int)'
+    extern 'int hm_create(void *, unsigned int, void *, size_t, void *, int, unsigned int, unsigned int, unsigned int)'
+    extern 'void hm_workspace_masks(void *, unsigned int, unsigned int)'
     extern 'void hm_free(void *)'
     extern 'void *hm_mapped(void *)'
     extern 'char *hm_device_name(void *)'
@@ -19,12 +20,12 @@ module Hamaguri
     extern 'int hm_upload(void *)'
     extern 'int hm_compact_staging(void *,void *,unsigned int)'
     extern 'unsigned int hm_host_table_offset(void *)'
-    extern 'void *hm_transfer_address(void *,unsigned int,unsigned int)'
-    extern 'void hm_input(void *, unsigned int, unsigned int)'
-    extern 'void hm_output(void *, unsigned int, unsigned int)'
+    extern 'void *hm_transfer_address(void *,unsigned long long,unsigned int)'
+    extern 'void hm_input(void *, unsigned long long, unsigned int)'
+    extern 'void hm_output(void *, unsigned long long, unsigned int)'
     extern 'int hm_finish(void *)'
     extern 'int hm_bind_shared_buffer(void *,unsigned int,void *)'
-    extern 'void hm_link(void *, void *, unsigned int, unsigned int, unsigned int)'
+    extern 'void hm_link(void *, void *, unsigned long long, unsigned long long, unsigned int)'
     extern 'int hm_begin_extra(void *, unsigned int)'
     extern 'void hm_local_copies(void *, const void *, unsigned int)'
     extern 'int hm_begin_prompt(void *)'
@@ -50,7 +51,7 @@ module Hamaguri
         end
         bytes = spans.map { |start, finish| [4*start, 4*(finish-start)] }
         @bytesize = bytes.sum(&:last)
-        Compute.check(Compute.hm_compact_staging(ctx, bytes.flatten.pack('L*'), bytes.size))
+        Compute.check(Compute.hm_compact_staging(ctx, bytes.flatten.pack('Q*'), bytes.size))
       end
 
       def [](offset, length) = pointer(offset,length)[0,length]
@@ -71,11 +72,11 @@ module Hamaguri
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
-    def self.open(bytes, shader, parent: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0)
+    def self.open(bytes, shader, parent: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
       slot = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
       code = File.binread(shader)
-      check(hm_create(slot, bytes, code, code.bytesize, parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers))
+      check(hm_create(slot, bytes, code, code.bytesize, parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes))
       handle = slot.ptr
       begin
         yield handle, hm_mapped(handle)

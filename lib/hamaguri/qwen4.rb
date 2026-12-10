@@ -18,7 +18,7 @@ module Hamaguri
     end
 
     def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
-      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768 or 1024' unless batch.between?(1,32) || [64,128,256,512,768,1024].include?(batch)
+      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @pool_score_grids = {}
       @stream_prepares = {}
       @attention_workspaces = {}
@@ -144,9 +144,11 @@ module Hamaguri
       # Round each expert's run up to a whole tile when ordering the jobs.
       # Each of the 256 experts may need up to tile-1 padding slots.
       @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
-      @expert_order = reserve(@ordered_jobs) if @batch >= 8 && meta('expert_count') == 256
+      if @batch >= 8 && meta('expert_count') == 256
+        @expert_order = @shared_scratch ? scratch_prefix(:order,@ordered_jobs) : reserve(@ordered_jobs)
+      end
       stride = 4 * meta('ssm.time_step_rank')
-      @delta_coefficients ||= reserve(@batch * stride)
+      @delta_coefficients ||= @shared_scratch ? scratch_prefix(:coefficients,@batch*stride) : reserve(@batch*stride)
       @strides[@delta_coefficients] = stride
       nil
     end
@@ -288,10 +290,15 @@ module Hamaguri
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
-        if @batch >= 64 && (@batch % 64).zero? && first == QWEN4_TILES.fetch('IQ4_XS').first && second.zero? &&
-           args[3] == 2048 && args[9] >= 8192 && args[9] % 64 == 0
-          @prompt_dispatches << [prompt_kernel('qwen4_iq4_matrix_prompt'),args.pack('L16'),args[9]/64,@batch/64]
-          return
+        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+          shader = case first
+                   when QWEN4_TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
+                   when QWEN4_TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
+                   end
+          if shader
+            @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/64,@batch/64]
+            return
+          end
         end
         if @batch >= 64 && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
           panel = case args[3]

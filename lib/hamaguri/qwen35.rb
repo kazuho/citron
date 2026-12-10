@@ -69,26 +69,38 @@ module Hamaguri
       end
     end
 
+    attr_accessor :workspace_bytes
+
+    def shader_path(name)
+      dir = workspace_bytes ? 'workspace' : '.'
+      File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
+    end
+
     def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
-      paths = [decode_shader, attention_shader, 'prepare'].map { |k| File.expand_path("../../build/#{k}.spv", __dir__) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first) do |ctx, arena|
+      paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, workspace_bytes: workspace_bytes || 0) do |ctx, arena|
         name = Compute.hm_device_name(ctx).to_s
         raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
-        paths.each do |path|
+        masks = workspace_masks if workspace_bytes
+        set_masks = ->(id) { Compute.hm_workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
+        paths.each_with_index do |path,i|
+          set_masks&.call(i+1)
           shader = File.binread(path)
           Compute.check(Compute.hm_add_kernel(ctx, shader, shader.bytesize))
         end
-        shader = File.binread(File.expand_path('../../build/tile_matvec.spv', __dir__))
-        @variants.each_key do |formats|
+        shader = File.binread(shader_path('tile_matvec'))
+        @variants.each do |formats,id|
+          set_masks&.call(id)
           Compute.check(Compute.public_send(variant_loader('tile_matvec'),ctx,shader,shader.bytesize,2,formats.pack('L2')))
         end
         unless @prompt_kernels.empty?
           binaries = {}
-          @prompt_kernels.each_key do |k, formats|
-            code = binaries[k] ||= File.binread(File.expand_path("../../build/#{k}.spv", __dir__))
+          @prompt_kernels.each do |(k,formats),id|
+            set_masks&.call(id)
+            code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_iq4_matrix_prompt].include?(k)
+                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.hm_add_matrix_kernel(ctx, code, code.bytesize, k.start_with?('prompt_gemm') ? 1 : 0)
                      else
                        Compute.hm_add_kernel(ctx, code, code.bytesize)

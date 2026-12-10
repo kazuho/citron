@@ -1,5 +1,6 @@
 #ifndef WEIGHT_DATA
-#define WEIGHT_DATA w
+#include "private_words.glsl"
+#define WEIGHT_DATA private_words
 #endif
 // GGUF block offsets are relative to the tensor (or selected expert).
 // Blocks are 16-bit aligned even when their size is not a multiple of four.

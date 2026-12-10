@@ -11,7 +11,31 @@ struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
+#ifdef STRIDED
+TokenParams p;
+void select_token() {
+    p=parameters[schedule.start];
+    TokenParams stride=parameters[schedule.start+1];
+    p.op+=token*stride.op;
+    p.a+=token*stride.a;
+    p.b+=token*stride.b;
+    p.c+=token*stride.c;
+    p.d+=token*stride.d;
+    p.e+=token*stride.e;
+    p.f+=token*stride.f;
+    p.g+=token*stride.g;
+    p.h+=token*stride.h;
+    p.i+=token*stride.i;
+    p.j+=token*stride.j;
+    p.k+=token*stride.k;
+    p.l+=token*stride.l;
+    p.m+=token*stride.m;
+    p.n+=token*stride.n;
+    p.o+=token*stride.o;
+}
+#else
 #define p parameters[schedule.start + token]
+#endif
 #else
 layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
 #endif

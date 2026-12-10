@@ -41,9 +41,10 @@ begin
           timed_tokens += n
         end
         next if pos+n<=ids.size-2048
-        (0...n).step(32) do |offset|
+        retained = [n-2048,0].max
+        ([ids.size-2048-pos,0].max...n).step(32) do |offset|
           count = [32,n-offset].min
-          handle.inject(pos+offset,count,source_row:offset)
+          handle.inject(pos+offset,count,source_row:offset-retained)
         end
       end
       first_row = v.step(ids.last)
