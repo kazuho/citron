@@ -2,7 +2,7 @@
 require_relative '../lib/hamaguri/dflash2'
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-abort "usage: #{$0} TARGET-first-shard.gguf PREPARED-DRAFT.gguf PROMPT.txt LIMIT" unless ARGV.size==4
+abort "usage: #{$0} TARGET-first-shard.gguf DFLASH2.gguf PROMPT.txt LIMIT" unless ARGV.size==4
 path,draft,prompt,limit = ARGV
 limit = Integer(limit)
 abort 'limit must be positive' unless limit.positive?
@@ -25,23 +25,23 @@ begin
   abort 'confidence must be between 0 and 1' unless confidence.between?(0,1)
   seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
-  Hamaguri::DraftGraph.new(draft,width).run do |handle|
-    taps = handle.taps
-    batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
-    candidates = temp.zero? ? 1 : k
-    Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch) do |v|
+  graph = Hamaguri::DraftGraph.new(draft,width,target:model)
+  taps = graph.taps
+  batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
+  candidates = temp.zero? ? 1 : k
+  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch,device_features:true) do |v|
+    graph.run(buffers:v.draft_buffers) do |handle|
       warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
       start = clock
       v.prefill(ids[0...-1]) do |pos,n|
         next if pos+n<=ids.size-2048
-        features = v.features(n)
         (0...n).step(32) do |offset|
           count = [32,n-offset].min
-          handle.inject(pos+offset,count,features.byteslice(offset*40960,count*40960))
+          handle.inject(pos+offset,count,source_row:offset)
         end
       end
       first_row = v.step(ids.last)
-      handle.inject(ids.size-1,1,v.features(1))
+      handle.inject(ids.size-1,1)
       anchor = d.draw(d.target(first_row,temp,top_p),rng)
       first = clock
       rounds = emitted = proposed = accepted = 0
@@ -70,9 +70,8 @@ begin
         good,next_id = d.accept(proposals,rows,temp,top_p,rng)
         elapsed[:verify] += clock-t
         t = clock
-        features = v.features(1+good)
         v.commit(1+good,defer:true)
-        handle.inject(pos,1+good,features)
+        handle.inject(pos,1+good)
         elapsed[:commit_and_inject] += clock-t
         rounds += 1
         accepted += good

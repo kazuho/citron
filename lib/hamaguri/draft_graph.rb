@@ -9,7 +9,7 @@ module Hamaguri
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
 
-    def initialize(path,width)
+    def initialize(path,width,target:nil)
       @model = GGUF.new(path)
       meta = @model.metadata
       @taps = meta.fetch('dflash.target_layers')
@@ -25,12 +25,18 @@ module Hamaguri
         (meta.fetch('dflash.attention.layer_norm_rms_epsilon')-1e-6).abs<1e-12 && [2,4,8].include?(width)
       @vocab = meta.fetch('tokenizer.ggml.tokens').fetch(:array_length)
       raise 'invalid draft vocabulary' unless @vocab.between?(16,262140) && (@vocab%4).zero? && @mask.between?(0,@vocab-1)
+      @embedding_model = @model.tensors.key?('token_embd.weight') ? @model : target
+      raise 'the draft needs target embeddings' unless @embedding_model
+      @head = @model.tensors['output.weight'] || target&.tensors&.fetch('output.weight')
+      raise 'the draft needs a target output projection' unless @head
+      @shared_head = target && %w[Q8_0 Q6_K].include?(@head.type) &&
+        (!@model.tensors.key?('output.weight') || matching_head?(target))
       validate_weights
       @width = width
       @words = 0
       @weights = {}
       @model.tensors.each do |name,t|
-        next if name=='token_embd.weight' || SELECTOR_TABLES.include?(name)
+        next if name=='token_embd.weight' || SELECTOR_TABLES.include?(name) || (name=='output.weight' && @shared_head)
         size = Weights.row_size(t)*t.dims.drop(1).reduce(1,:*)
         @weights[name] = reserve((size+3)/4)
       end
@@ -51,15 +57,19 @@ module Hamaguri
       @gate = reserve(width*256)
     end
 
-    def run
+    def run(buffers:nil)
+      @buffers = buffers
+      raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
       @first = @next_pos = nil
       code = File.expand_path('../../build/dflash2.spv',__dir__)
       profile = ENV['HAMAGURI_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
-      Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512) do |ctx,upload|
+      Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
+                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0) do |ctx,upload|
         @ctx = ctx
         raise 'expected RX 7900 XTX' unless Compute.hm_device_name(ctx).to_s.include?('7900 XTX')
+        buffers&.each_with_index { |(source,_),i| Compute.check(Compute.hm_bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
           @weights.each do |name,offset|
             t = @model.tensors.fetch(name)
@@ -68,7 +78,9 @@ module Hamaguri
           end
         end
         Compute.check(Compute.hm_upload(ctx))
-        @host = Compute::TransferArena.new(ctx,[[@params,4],[@input,@width*2048],[@features,32*10240],[@result,(@width-1)*272]])
+        ranges = [[@params,4],[@input,@width*2048],[@result,(@width-1)*272]]
+        ranges << [@features,32*10240] unless buffers
+        @host = Compute::TransferArena.new(ctx,ranges)
         # The GPU reads just 16 candidate rows per position from each selector
         # table. Use cached host-visible storage for those sparse reads.
         table = Compute.hm_host_table_offset(ctx)
@@ -80,7 +92,7 @@ module Hamaguri
           end
         end
         @chain = [ctx.to_i].pack('J')
-        @embedding = Weights::MappedRows.new(@model.path,@model.tensors.fetch('token_embd.weight'))
+        @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))
         @mask_row = @embedding.gather([@mask])
         record_forecast
         if profile
@@ -100,12 +112,17 @@ module Hamaguri
       end
     end
 
-    def inject(pos,n,data)
-      raise 'invalid feature batch' unless pos>=0 && n.between?(1,32) && data.bytesize==n*40960
+    def inject(pos,n,data=nil,source_row:0)
+      raise 'invalid feature batch' unless pos>=0 && n.between?(1,32) && source_row>=0
+      if @buffers
+        raise 'expected resident feature taps' if data
+      else
+        raise 'invalid feature rows' unless data&.bytesize==n*40960
+        @host[@features*4,data.bytesize] = data
+      end
       raise 'nonconsecutive draft features' if @next_pos && pos!=@next_pos
       @first ||= pos
-      @host[@params*4,16] = [pos,n,@first,0].pack('L4')
-      @host[@features*4,data.bytesize] = data
+      @host[@params*4,16] = [pos,n,@first,source_row].pack('L4')
       Compute.check(Compute.hm_run_chain(@chain,1,n<=8 ? 2 : 3))
       @next_pos=pos+n
     end
@@ -129,10 +146,33 @@ module Hamaguri
 
     private
 
+    # Prepared drafts may carry a custom head. Share a prepared head only
+    # when its packed weights match the selected target byte for byte.
+    def matching_head?(target)
+      other = target.tensors.fetch('output.weight')
+      return false unless @head.dims==other.dims && @head.type==other.type
+      bytes = Weights.row_size(@head)*@head.dims.last
+      File.open(@model.path,'rb') do |draft_io|
+        File.open(target.path,'rb') do |target_io|
+          draft_io.seek(@head.offset)
+          target_io.seek(other.offset)
+          a,b = +'',+''
+          (0...bytes).step(4*1024**2).all? do |offset|
+            size = [4*1024**2,bytes-offset].min
+            Weights.read_exact(draft_io,size,a)==Weights.read_exact(target_io,size,b)
+          end
+        end
+      end
+    end
+
     # These dimensions also determine shader strides and workgroup counts.
     def validate_weights
       check = lambda do |name,dims,formats|
-        t = @model.tensors.fetch(name)
+        t = case name
+            when 'token_embd.weight' then @embedding_model.tensors.fetch(name)
+            when 'output.weight' then @head
+            else @model.tensors.fetch(name)
+            end
         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
       end
       matrix = MATRIX_FORMAT.keys
@@ -180,7 +220,8 @@ module Hamaguri
     end
 
     def matrix(name,input,out,batch,gate:nil)
-      t=@model.tensors.fetch(name)
+      head = name=='output.weight'
+      t=head ? @head : @model.tensors.fetch(name)
       cols,rows=t.dims
       format=MATRIX_FORMAT.fetch(t.type)
       second_format = gate ? MATRIX_FORMAT.fetch(@model.tensors.fetch(gate).type) : 0
@@ -189,8 +230,10 @@ module Hamaguri
       end
       tile=[batch,8].min
       shader=tile==8 ? 'tile_prompt' : "qwen4_verify#{tile}"
+      shader="dflash2_head#{tile}" if head && @shared_head
+      weights = head && @shared_head ? @buffers.last.last : @weights.fetch(name)
       pipe=kernel(shader,[format,second_format])
-      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,@weights.fetch(name),gate ? @weights.fetch(gate) : 0,0,0,0,rows)
+      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows)
     end
 
     def norm(x,out,weight,batch)
@@ -207,7 +250,11 @@ module Hamaguri
 
     def record_injection(n)
       Compute.hm_input(@ctx,@params*4,16)
-      Compute.hm_input(@ctx,@features*4,n*40960)
+      if @buffers
+        dispatch(kernel('dflash2_features'),[16,n,5],@params,@features,*@buffers.first(5).map(&:last))
+      else
+        Compute.hm_input(@ctx,@features*4,n*40960)
+      end
       matrix('fc.weight',@features,@hidden,n)
       norm(@hidden,@norm,'enc.output_norm.weight',n)
       5.times { |i| kv(i,n,@norm,1) }

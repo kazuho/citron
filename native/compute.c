@@ -23,7 +23,7 @@ typedef struct {
     VkDeviceMemory memory;
     void *mapped;
     TransferSpan *spans;
-    uint32_t span_count, host_table_bytes, host_table_offset;
+    uint32_t span_count, host_table_bytes, host_table_offset, bindings;
     int invalid_transfer;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
@@ -133,7 +133,7 @@ fail:
     return rc;
 }
 
-int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes) {
+int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers) {
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult rc;
@@ -149,7 +149,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         c->wave32 = parent->wave32;
         c->queue = parent->queue;
         family = parent->family;
-        timestamps = parent->timers != VK_NULL_HANDLE;
+        timestamps = parent->timestamp_ns > 0;
         vkGetPhysicalDeviceProperties(gpu, &props);
         memcpy(c->name, parent->name, sizeof(c->name));
     } else {
@@ -217,8 +217,9 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
     CHECK(create_mapped_buffer(c,bytes,0));
-    uint32_t bindings = host_table_bytes ? 2 : 1;
-    VkDescriptorSetLayoutBinding binding[2];
+    if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+    uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
+    VkDescriptorSetLayoutBinding binding[8];
     for (uint32_t i=0; i<bindings; ++i)
         binding[i] = (VkDescriptorSetLayoutBinding){.binding=i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
@@ -256,11 +257,11 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
         c->profile_mode = modes[width[0] - '2'];
     }
+    c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     if (timestamps && (profile_decode || getenv("HAMAGURI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
-        c->timestamp_ns = props.limits.timestampPeriod;
         if (c->profile_mode == 0) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
     }
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[0]);
@@ -459,6 +460,17 @@ int hm_last_times(Compute *c, double *ms, uint32_t capacity) {
                               VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
     for (uint32_t i = 0; i < n; ++i) ms[i] = (ticks[2*i+1]-ticks[2*i]) * (double)c->timestamp_ns / 1e6;
     return n;
+}
+
+// Bind another arena on the same device for read-only shader access.
+int hm_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
+    if (binding < (dst->host_table_bytes ? 2u : 1u) || binding >= dst->bindings ||
+        dst->device != src->device || !src->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDescriptorBufferInfo db = {src->local_buffer, 0, src->bytes};
+    VkWriteDescriptorSet write = {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet=dst->set,
+        .dstBinding=binding, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&db};
+    vkUpdateDescriptorSets(dst->device,1,&write,0,NULL);
+    return VK_SUCCESS;
 }
 
 void hm_link(Compute *dst, Compute *src, uint32_t input, uint32_t output, uint32_t bytes) {

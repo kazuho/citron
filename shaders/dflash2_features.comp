@@ -1,0 +1,26 @@
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Draft { uint w[]; };
+layout(binding=2,std430) readonly buffer Tap0 { uint a[]; };
+layout(binding=3,std430) readonly buffer Tap1 { uint b[]; };
+layout(binding=4,std430) readonly buffer Tap2 { uint c[]; };
+layout(binding=5,std430) readonly buffer Tap3 { uint d[]; };
+layout(binding=6,std430) readonly buffer Tap4 { uint e[]; };
+layout(push_constant) uniform Params { uint params, features, tap[5]; } p;
+
+void main() {
+    uint row=gl_WorkGroupID.y;
+    if (row>=w[p.params+1]) return;
+    uint tap=gl_WorkGroupID.z;
+    uint col=gl_GlobalInvocationID.x;
+    uint src=p.tap[tap]+(w[p.params+3]+row)*2048+col;
+    uint value;
+    switch(tap) {
+        case 0: value=a[src]; break;
+        case 1: value=b[src]; break;
+        case 2: value=c[src]; break;
+        case 3: value=d[src]; break;
+        default: value=e[src]; break;
+    }
+    w[p.features+(row*5+tap)*2048+col]=value;
+}

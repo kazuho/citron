@@ -7,6 +7,10 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order; } p;
+#ifdef DFLASH_TARGET_HEAD
+layout(binding=7,std430) readonly buffer TargetHead { uint head_words[]; };
+#define WEIGHT_DATA head_words
+#endif
 #include "tile_dot.glsl"
 
 #ifndef TOKEN_TILE

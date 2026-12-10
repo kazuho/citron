@@ -206,7 +206,11 @@ env['HAMAGURI_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)
-draft = options.fetch(:draft,File.join(root,'build/iterate/draft-q8-head.gguf')) if %w[dflash llama-dflash].include?(mode)
+if %w[dflash llama-dflash].include?(mode)
+  raw = File.join(root,'build/iterate/draft-q8.gguf')
+  default_draft = mode=='dflash' && File.file?(raw) ? raw : File.join(root,'build/iterate/draft-q8-head.gguf')
+  draft = options.fetch(:draft,default_draft)
+end
 args = case mode
        when 'ordinary' then ['bin/qwen4-completion', options[:model], prompt, limit.to_s]
        when 'llama'

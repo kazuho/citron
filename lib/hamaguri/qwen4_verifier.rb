@@ -14,8 +14,9 @@ module Hamaguri
     STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
-    def initialize(*args, taps: [], **kwargs)
+    def initialize(*args, taps: [], device_features: false, **kwargs)
       @prefix_states = {}
+      @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
@@ -31,6 +32,10 @@ module Hamaguri
         end
         rows * (gguf ? Weights.row_size(t) : weight_row_bytes(t, expand))
       end
+    end
+
+    def head_weight
+      @weights.fetch('output.weight').first
     end
 
     def verification_times(ctx, width)
@@ -88,13 +93,13 @@ module Hamaguri
 
     def extra_transfer_ranges
       ranges = []
-      ranges << [@tap,@emb*@batch] if @tap
+      ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       ranges
     end
 
     def record_aux_outputs(ctx,width)
-      return unless @tap
+      return unless @tap && !@device_features
       # Full-batch features stay in their pinned device ranges until requested.
       return if width == @batch && width > TAIL_WIDTH
       Compute.hm_output(ctx,@tap*4,width*@emb*4)
@@ -151,7 +156,7 @@ module Hamaguri
         Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.hm_finish(ctx))
       end
-      if @batch > TAIL_WIDTH
+      if @batch > TAIL_WIDTH && !@device_features
         Compute.check(Compute.hm_begin_extra(ctx,PROMPT_FEATURES-2))
         Compute.hm_output(ctx,@tap*4,@batch*@emb*4) if @tap
         Compute.check(Compute.hm_finish(ctx))
@@ -179,11 +184,11 @@ module Hamaguri
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), &work)
+    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, device_features: false, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,split_ffn:split_ffn)
+      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,split_ffn:split_ffn)
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
@@ -241,6 +246,13 @@ module Hamaguri
         graph.verification_times(ctx,width).each { |name,ms| sums[name] += ms }
       end
       sums
+    end
+
+    def draft_buffers
+      taps = @active.filter_map { |g,ctx,_| [ctx,g.tap] if g.tap }
+      raise 'expected five target feature taps' unless taps.size==5
+      head,ctx, = @active.last
+      taps + [[ctx,head.head_weight]]
     end
 
     def features(count)
