@@ -67,6 +67,21 @@ With both fixes and warm embedding rows, Q4 Python at batch 512 reached its firs
 
 An independent host-only replay gathered the PLE rows from the earlier 59-round trace in alternating order with read-ahead off, on, on and off. Dropping only the private test file's cached pages before each pair yielded 473–480 ms for cold demand reads and 41 ms for cold block read-ahead. Warm gathers took 12–17 ms, and all eight output digests matched.
 
+### Why IQ3 Python fell from 261.87 to 228.62 TG
+
+In the historical peak run, generating 255 more tokens after the first took 61 rounds averaging 15.96 ms. The later run needed 70 rounds averaging 15.93 ms. The lower yield (4.180 to 3.643 tokens per round) accounts for the throughput change on this prompt.
+
+Four consecutive GPU controls used the current engine, the same native Q8 drafter, the same verification schedules, batch 512 and the same frozen 65,024-token Python input. The controls substituted the prefill schedules from `e39e321` and varied the sparse attention implementation independently.
+
+| Other prefill schedules | Sparse prompt attention | First token (s) | Rounds | Accepted / proposed | TG |
+|---|---|---:|---:|---:|---:|
+| Earlier | Earlier | 21.835 | 61 | 196 / 363 | 258.96 |
+| Earlier | Matrix | 20.486 | 64 | 193 / 381 | 244.12 |
+| Current | Earlier | 20.109 | 62 | 200 / 346 | 259.24 |
+| Current | Matrix | 18.901 | 70 | 188 / 397 | 227.89 |
+
+The matrix kernel narrows its multiply operands to FP16 and accumulates in FP32. The earlier kernel computes query-key products in FP32 and combines them in a different order. Switching only sparse prompt attention on the current schedules changed the target's first greedy token, before the first forecast. With earlier attention the answer began “The three secret codes are”, and with matrix attention it began “ALPHA-7391”. All four outputs retrieved all three codes. The all-earlier schedules reproduced the historical 256-token output byte for byte. Switching only attention recovered roughly 260 TG on this prompt with a different continuation and 1.21 s longer to first token.
+
 ## Native DFlash2 on the RX 7900 XTX
 
 Hamaguri uses a Q8_0 drafter with BF16 selector tables. It records the five-layer drafter, the 2,048-position F16 sliding K/V cache, and the learned top-16 selector in Vulkan. It queues accepted-feature injection and the next forecast together. The verifier and drafter share the five tapped feature buffers and the target’s packed vocabulary head. The GPU reads the two sparse selector embedding tables from 242.50 MiB of host-visible memory. The mask embeddings stay on device, and Ruby gathers one anchor embedding per forecast.
