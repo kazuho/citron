@@ -326,6 +326,16 @@ void cache_write_pair() {
     }
 }
 void qwen4_op() {
+    if(p.op==42) {
+        // Each recent token occurs in exactly one lane. Apply penalties before
+        // the full-vocabulary argmax or top-k reduction.
+        uint id=w[p.b+lane];
+        if(id!=0xffffffffu) {
+            float v=readf(p.a+id), repeat=uintBitsToFloat(p.d);
+            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-uintBitsToFloat(p.c));
+        }
+        return;
+    }
     if(p.op==41) { cache_write_pair(); return; }
     if(p.op==38) { segment_experts(); return; }
 #ifndef PROMPT

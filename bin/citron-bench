@@ -227,7 +227,13 @@ if %w[dflash llama-dflash].include?(mode)
   draft = options.fetch(:draft,default_draft)
 end
 args = case mode
-       when 'ordinary' then ['bin/citron', options[:model], limit.to_s]
+       when 'ordinary', 'dflash'
+         # The benchmark prompts already contain the complete generation prefix.
+         cmd = ['bin/citron', '--temperature', env.fetch('CITRON_TEMP'),
+                '--top-p', env.fetch('CITRON_TOP_P'), '--top-k', env.fetch('CITRON_TOP_K'),
+                '--min-p', '0', '--presence-penalty', '0', '--repetition-penalty', '1']
+         cmd.concat(['--draft', draft]) if mode == 'dflash'
+         cmd + [options[:model], limit.to_s]
        when 'llama'
          cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
                 '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
@@ -276,8 +282,6 @@ args = case mode
                 '-c',env.fetch('CITRON_CONTEXT'),'-np','1','--no-warmup','--offline']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
-       when 'dflash'
-         ['bin/citron','--draft',draft,options[:model],limit.to_s]
        end
 files = [options[:model],prompt,options[:expect]]
 files << draft if draft

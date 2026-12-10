@@ -194,16 +194,16 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), &work)
+    def self.open(model, capacity, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
       groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,split_ffn:split_ffn,prompt_tokens:prompt_tokens,prompt_cache_layer:layers-1)
-      groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
+      groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates,sampling:sampling)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -217,11 +217,12 @@ module Citron
       embedding&.close
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
       @position = 0
+      @penalty_history = [] if sampling&.penalties?
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
@@ -299,6 +300,7 @@ module Citron
         # bound hides the discarded suffix until new tokens overwrite it.
         count.times { |i| @embedding.advance_history(ids[i]) }
       end
+      @penalty_history = (@penalty_history + ids.first(count)).last(Sampling::HISTORY) if @penalty_history
       @pending = nil
     end
 
@@ -328,6 +330,15 @@ module Citron
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions
+      end
+      if @penalty_history
+        if head
+          graph,_,arena = @active.last
+          history = graph.write_penalty_history(arena,@penalty_history,ids)
+          @penalty_history = history unless @pending
+        else
+          @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY)).last(Sampling::HISTORY)
+        end
       end
       run(mode,head,checkpoint:checkpoint)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH

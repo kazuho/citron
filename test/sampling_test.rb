@@ -1,0 +1,59 @@
+require 'minitest/autorun'
+require_relative '../lib/citron/sampling'
+
+class SamplingTest < Minitest::Test
+  def setup
+    @env = %w[CITRON_TEMP CITRON_TOP_P CITRON_TOP_K].to_h { |key| [key, ENV.delete(key)] }
+  end
+
+  def teardown
+    @env.each { |key, value| ENV[key] = value }
+  end
+
+  def test_presets_and_precedence
+    %w[off low high xhigh].each do |effort|
+      settings = Citron::Sampling.new(reasoning: effort)
+      assert_equal effort == 'off' ? 0.8 : 0.95, settings.top_p
+      assert_equal effort == 'off' ? 1.5 : 0, settings.presence_penalty
+      assert_equal [0,20,0,1], [settings.temperature,settings.top_k,settings.min_p,settings.repetition_penalty]
+    end
+    assert_equal 1, Citron::Sampling.new(reasoning: 'off', draft: true).temperature
+    ENV['CITRON_TOP_P'] = '0.6'
+    assert_equal 0.6, Citron::Sampling.new(reasoning: 'off').top_p
+    settings = Citron::Sampling.new(reasoning: 'off', temperature: 0.7, top_p: 0.9, presence_penalty: 0)
+    assert_equal [0.7,0.9,false], [settings.temperature, settings.top_p, settings.penalties?]
+  end
+
+  def test_effort_updates_only_template_controls
+    text = "First line\nSecond line\n"
+    turn = "<|im_start|>user\n#{text}<|im_end|>\n"
+    header = "<|im_start|>system\nReasoning effort is set to high."
+    assistant = "<|im_start|>assistant\n<think>"
+    high = Citron::Sampling.new(reasoning: 'high')
+    assert_equal header + "<|im_end|>\n" + turn + assistant, high.format_prompt(text)
+    formatted = header + "\n\nTool definitions<|im_end|>\n" + turn + assistant
+    off = Citron::Sampling.new(reasoning: 'off')
+    assert_equal formatted.sub('high.', 'off.') + '</think>', off.format_prompt(formatted)
+    assert_equal formatted, high.format_prompt(off.format_prompt(formatted))
+    assert_same formatted, Citron::Sampling.new.format_prompt(formatted)
+  end
+
+  def test_min_p_and_nucleus_filter_the_target_and_renormalize
+    row = [12,0.0,13,Math.log(0.5),14,Math.log(0.1)].pack('L<e'*3)
+    [ {min_p: 0.25}, {top_p: 0.8} ].each do |filter|
+      settings = Citron::Sampling.new(temperature: 1, **filter)
+      p = settings.target(row)
+      assert_equal [12,13], p.keys
+      assert_in_delta 2.0/3, p.fetch(12), 1e-6
+      assert_in_delta 1, p.values.sum, 1e-6
+    end
+    assert_equal({12=>1.0}, Citron::Sampling.new(temperature: 1, min_p: 1).target(row))
+  end
+
+  def test_invalid_arguments
+    [{reasoning: 'medium'}, {temperature: -1}, {top_k: 65}, {top_p: 0},
+     {min_p: 1.1}, {presence_penalty: Float::NAN}, {repetition_penalty: 0}].each do |args|
+      assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
+    end
+  end
+end

@@ -5,18 +5,18 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit, draft: nil)
+    def run(path, prompt, limit, draft: nil, sampling: Sampling.new(draft: draft))
       raise ArgumentError, 'expected a positive output limit' unless limit.positive?
       start = clock
       model = GGUF.new(path)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
       vocab = Vocab.open(path)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
-      ids = Vocab.tokens(vocab, text)
+      ids = Vocab.tokens(vocab, sampling.format_prompt(text))
       if draft
-        speculative(model, vocab, ids, limit, draft)
+        speculative(model, vocab, ids, limit, draft, sampling)
       else
-        ordinary(model, vocab, ids, limit, start)
+        ordinary(model, vocab, ids, limit, start, sampling)
       end
     ensure
       Vocab.close(vocab) if vocab
@@ -45,19 +45,17 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start)
+    def ordinary(model, vocab, ids, limit, start, sampling)
       capacity = Integer(ENV.fetch('CITRON_CONTEXT', ids.size + limit))
       raise ArgumentError, 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
-      temp = Float(ENV.fetch('CITRON_TEMP',0))
-      top_p = Float(ENV.fetch('CITRON_TOP_P',0.95))
-      top_k = Integer(ENV.fetch('CITRON_TOP_K',20))
-      raise ArgumentError, 'invalid sampling parameters' unless temp.finite? && temp >= 0 && top_p > 0 && top_p <= 1 && top_k.between?(1,64)
+      temp = sampling.temperature
+      top_k = sampling.top_k
       rng = Random.new(Integer(ENV.fetch('CITRON_SEED',1)))
-      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k)
+      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k, sampling: sampling)
       with_groups(graphs) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -89,6 +87,7 @@ module Citron
           end
         end
         id = ids[pos]
+        history = ids.last(Sampling::HISTORY+1)[0...-1] if sampling.penalties?
         first = last = nil
         decode_times = Hash.new(0.0) if ENV['CITRON_PROFILE'] == 'decode'
         profiled_steps = 0
@@ -100,6 +99,9 @@ module Citron
             arena[g.position*4,4] = position
           end
           pos += 1
+          if history && pos >= ids.size
+            history = graphs.last.write_penalty_history(active.last.last, history, [id])
+          end
           Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
           if pos < ids.size
@@ -114,14 +116,8 @@ module Citron
           if temp.zero?
             id = active.last.last[addr,4].unpack1('L<')
           else
-            pairs = active.last.last[addr,8*top_k].unpack('L<e'*top_k).each_slice(2).to_a
-            peak = pairs.first.last
-            probs = pairs.map { |_,v| Math.exp((v-peak)/temp) }
-            total = probs.sum
-            cumulative = 0.0
-            last_kept = probs.index { |v| (cumulative += v) >= total*top_p } || probs.size-1
-            draw = rng.rand*cumulative
-            id = pairs.fetch((0..last_kept).find { |i| (draw -= probs[i]) < 0 } || last_kept).first
+            row = active.last.last[addr,8*top_k]
+            id = sampling.sample(row,rng)
           end
           break if Vocab.eog?(vocab,id)
           STDOUT.write(Vocab.piece(vocab,id))
@@ -149,15 +145,12 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft)
+    def speculative(model, vocab, ids, limit, draft, sampling)
       # Leave room for an entire speculative window at the final position.
       capacity = Integer(ENV.fetch('CITRON_CONTEXT',ids.size+limit+8))
       raise 'context too small for prompt and generation' if capacity<ids.size+limit
-      temp = Float(ENV.fetch('CITRON_TEMP',1))
-      top_p = Float(ENV.fetch('CITRON_TOP_P',0.95))
-      k = Integer(ENV.fetch('CITRON_TOP_K',20))
+      temp = sampling.temperature
       width = Integer(ENV.fetch('CITRON_VERIFY_WIDTH',8))
-      raise ArgumentError, 'invalid sampler settings' unless temp.finite? && temp>=0 && top_p>0 && top_p<=1 && k.between?(1,64)
       raise ArgumentError, 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
       confidence = Float(ENV.fetch('CITRON_DRAFT_CONFIDENCE',0.35))
       raise ArgumentError, 'confidence must be between 0 and 1' unless confidence.between?(0,1)
@@ -168,8 +161,8 @@ module Citron
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
-      candidates = temp.zero? ? 1 : k
-      Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      candidates = temp.zero? ? 1 : sampling.top_k
+      Qwen4Verifier.open(model,capacity,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock
@@ -194,7 +187,7 @@ module Citron
           first_row = v.step(ids.last)
           prompt_eval_seconds = clock-start
           handle.inject(ids.size-1,1,defer:true)
-          anchor = DFlash2.draw(DFlash2.target(first_row,temp,top_p),rng)
+          anchor = sampling.sample(first_row,rng)
           first = clock
           rounds = emitted = proposed = accepted = 0
           elapsed = Hash.new(0.0)
@@ -209,7 +202,7 @@ module Citron
           while live
             pos = v.position
             if pos+width>capacity
-              anchor = DFlash2.draw(DFlash2.target(v.step(anchor),temp,top_p),rng)
+              anchor = sampling.sample(v.step(anchor),rng)
               live = emit.call(anchor)
               next
             end
@@ -220,7 +213,7 @@ module Citron
             t = clock
             block = [anchor]+proposals.map(&:first)
             rows = v.verify(block,minimum_keep:1)
-            good,next_id = DFlash2.accept(proposals,rows,temp,top_p,rng)
+            good,next_id = DFlash2.accept(proposals,rows,sampling,rng)
             elapsed[:verify] += clock-t
             t = clock
             v.commit(1+good,defer:true)

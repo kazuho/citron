@@ -23,6 +23,19 @@ qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gg
 bin/citron "$qwen4" 256 < examples/summary-prompt.txt
 ```
 
+Use `--reasoning off|low|high|xhigh` to select the Qwen4 reasoning effort. Pass a plain user message or a formatted conversation ending at the assistant generation prefix or a completed turn. Citron adds the model’s effort instruction and opens or closes the thinking prefix accordingly. Omit `--reasoning` to pass stdin verbatim, as `citron-bench` does for its frozen prompts.
+
+```sh
+printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 "$qwen4" 256
+```
+
+| Reasoning | `--top-p` | `--top-k` | `--min-p` | `--presence-penalty` | `--repetition-penalty` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `low`, `high`, `xhigh` | 0.95 | 20 | 0 | 0 | 1 |
+| `off` | 0.80 | 20 | 0 | 1.5 | 1 |
+
+Each sampling flag overrides its preset. Temperature defaults to 0 for ordinary generation and 1 with `--draft`, independently of effort. The existing `CITRON_TEMP`, `CITRON_TOP_P`, and `CITRON_TOP_K` overrides take precedence over defaults, and command-line flags take precedence over those variables. Citron supports top-k from 1 to 64. Both decoders apply penalties once per distinct token in the last 64 prompt and generated tokens, before selecting candidates. [Unsloth’s recommended Qwen4 settings](https://unsloth.ai/docs/jp/moderu/qwen4)
+
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
 For UD-Q4_K_M prompts of at least 32,768 tokens with up to 65,536 context slots, the ordinary and DFlash2 runners default to batches of 4,096. Set `CITRON_PREFILL_BATCH` to override the width. [Matched prefill timings on the RX 7900 XTX](examples/qwen4-benchmarks.md#matrix-core-prefill-on-the-7900-xtx)

@@ -58,7 +58,7 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
-desc 'Test the Ruby/native interface'
+desc 'Run the Ruby tests'
 task test: :native do
-  ruby 'test/native_test.rb'
+  Dir['test/*_test.rb'].sort.each { |file| ruby file }
 end

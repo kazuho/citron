@@ -1,4 +1,5 @@
 require_relative 'graph'
+require_relative 'sampling'
 
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
@@ -25,7 +26,7 @@ module Citron
       Integer(ENV.fetch('CITRON_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
-    def initialize(*args, candidates: 0, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -41,6 +42,7 @@ module Citron
       @q8_mix_weights = {}.compare_by_identity
       @split_ffn = split_ffn
       @candidates = candidates
+      @sampling = sampling
       @keep_checkpoints = checkpoints
       super(*args, batch: batch, **kwargs)
       @dispatches = short_operations(scalar: true) unless @split_ffn
@@ -57,9 +59,25 @@ module Citron
       end
     end
 
+    # Each verifier row sees the committed prefix and its own speculative inputs.
+    def write_penalty_history(arena, history, ids)
+      rows = ids.map do |id|
+        history = (history + [id]).last(Sampling::HISTORY)
+        unique = history.uniq
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
+      end
+      data = rows.flatten.pack('L<*')
+      arena[@penalty_input*4,data.bytesize] = data
+      history
+    end
+
     private
 
     def select_output(greedy)
+      if @sampling&.penalties?
+        @penalty_input = alloc(Sampling::HISTORY)
+        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
+      end
       return super if @candidates.zero?
       n = @output_size
       pairs = 0
@@ -97,9 +115,14 @@ module Citron
     def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
     def streams = meta('hyper_connection.count')
     def input_width = @emb * streams
-    def extra_inputs = @ple_input ? [[@ple_input,@emb]] : []
+    def extra_inputs
+      inputs = @ple_input ? [[@ple_input,@emb]] : []
+      inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs
+    end
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
+      @penalty_input = resolve.call(@penalty_input) if @penalty_input
       @ffns.each do |ffn|
         %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
       end
@@ -145,7 +168,7 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3]
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super

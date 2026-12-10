@@ -1,14 +1,25 @@
 #!/usr/bin/env ruby
 require 'optparse'
 
+require_relative '../lib/citron/sampling'
+
 draft = nil
+options = {}
 parser = OptionParser.new do |opts|
-  opts.banner = 'Usage: citron [--draft DRAFT.gguf] MODEL.gguf MAX_OUTPUT_TOKENS < PROMPT.txt'
+  opts.banner = 'Usage: citron [options] MODEL.gguf MAX_OUTPUT_TOKENS < PROMPT.txt'
   opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
+  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, 'Qwen4 effort: off, low, high, xhigh') { |v| options[:reasoning] = v }
+  opts.on('--temperature N', Float, 'Sampling temperature (0 for greedy)') { |v| options[:temperature] = v }
+  opts.on('--top-p P', Float, 'Nucleus probability') { |v| options[:top_p] = v }
+  opts.on('--top-k K', Integer, 'Candidate count (1 to 64)') { |v| options[:top_k] = v }
+  opts.on('--min-p P', Float, 'Minimum probability relative to the most likely token') { |v| options[:min_p] = v }
+  opts.on('--presence-penalty N', Float, 'Subtract from logits of recent tokens') { |v| options[:presence_penalty] = v }
+  opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Scale logits of recent tokens') { |v| options[:repetition_penalty] = v }
 end
 begin
   parser.parse!
-rescue OptionParser::ParseError => e
+  sampling = Citron::Sampling.new(draft: draft, **options)
+rescue OptionParser::ParseError, ArgumentError => e
   abort "#{e.message}\n#{parser}"
 end
 abort parser.to_s unless ARGV.size == 2
@@ -16,4 +27,4 @@ limit = Integer(ARGV[1], exception: false)
 abort 'expected a positive output limit' unless limit&.positive?
 
 require_relative '../lib/citron'
-Citron::Generation.run(ARGV[0], $stdin.binmode, limit, draft: draft)
+Citron::Generation.run(ARGV[0], $stdin.binmode, limit, draft: draft, sampling: sampling)
