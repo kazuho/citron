@@ -1,0 +1,42 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,outv,count,pairs; } p;
+
+void main() {
+    uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
+    float v[8];
+    uint ids[8];
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uint i=256*group+j*32+lane, at=p.x+(row*p.count+i)*(1+p.pairs);
+        ids[j]=i>=p.count ? 0xffffffffu : p.pairs==0 ? i : w[at];
+        v[j]=i>=p.count ? -1.0/0.0 : uintBitsToFloat(w[at+p.pairs]);
+    }
+    uint selected=0xffffffffu;
+    float score=0;
+    // One wave owns 256 logits in registers. Each reduction selects one
+    // winner, resolving equal scores by the smallest token ID.
+    for(uint k=0;k<16;k++) {
+        float best=-1.0/0.0;
+        [[unroll]] for(uint j=0;j<8;j++) best=max(best,v[j]);
+        best=subgroupMax(best);
+        uint id=0xffffffffu;
+        [[unroll]] for(uint j=0;j<8;j++) if(v[j]==best) id=min(id,ids[j]);
+        id=subgroupMin(id);
+        [[unroll]] for(uint j=0;j<8;j++) if(ids[j]==id) { v[j]=-1.0/0.0; ids[j]=0xffffffffu; }
+        if(lane==k) { selected=id; score=best; }
+    }
+    uint rank=lane;
+    // The final list is in token-ID order for reproducible sampling.
+    if(gl_NumWorkGroups.x==1) {
+        rank=0;
+        [[unroll]] for(uint j=0;j<16;j++) if(subgroupShuffle(selected,j)<selected) rank++;
+    }
+    if(lane<16) {
+        uint at=p.outv+((row*gl_NumWorkGroups.x+group)*16+rank)*2;
+        w[at]=selected; w[at+1]=floatBitsToUint(score);
+    }
+}

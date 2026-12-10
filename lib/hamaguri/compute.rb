@@ -29,6 +29,7 @@ module Hamaguri
     extern 'void hm_local_copies(void *, const void *, unsigned int)'
     extern 'int hm_begin_prompt(void *)'
     extern 'int hm_run_target(void *,unsigned int,int,unsigned int,int,int)'
+    extern 'int hm_run_draft(void *,unsigned int)'
     extern 'int hm_run_chain(void *, unsigned int, int)'
     extern 'int hm_last_times(void *, void *, unsigned int)'
     extern 'int hm_run(void *)'

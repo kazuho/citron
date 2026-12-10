@@ -41,7 +41,7 @@ begin
         end
       end
       first_row = v.step(ids.last)
-      handle.inject(ids.size-1,1)
+      handle.inject(ids.size-1,1,defer:true)
       anchor = d.draw(d.target(first_row,temp,top_p),rng)
       first = clock
       rounds = emitted = proposed = accepted = 0
@@ -63,7 +63,7 @@ begin
         end
         t = clock
         proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence)
-        elapsed[:draft] += clock-t
+        elapsed[:inject_and_draft] += clock-t
         t = clock
         block = [anchor]+proposals.map(&:first)
         rows = v.verify(block,minimum_keep:1)
@@ -71,8 +71,8 @@ begin
         elapsed[:verify] += clock-t
         t = clock
         v.commit(1+good,defer:true)
-        handle.inject(pos,1+good)
-        elapsed[:commit_and_inject] += clock-t
+        handle.inject(pos,1+good,defer:true)
+        elapsed[:commit] += clock-t
         rounds += 1
         accepted += good
         proposed += proposals.size

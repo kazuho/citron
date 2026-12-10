@@ -552,6 +552,14 @@ int hm_run_chain(Compute **groups, uint32_t count, int mode) {
     return run_sequence(groups,count,step,1);
 }
 
+// Feature injection writes committed K/V. Queue it immediately before the
+// forecast, so the CPU only waits for the completed candidate lattice.
+int hm_run_draft(Compute *c, uint32_t inject_mode) {
+    if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t steps[]={1,inject_mode,1,0};
+    return run_sequence(&c,1,steps,2);
+}
+
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
 int hm_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {

@@ -40,7 +40,12 @@ module Hamaguri
         size = Weights.row_size(t)*t.dims.drop(1).reduce(1,:*)
         @weights[name] = reserve((size+3)/4)
       end
+      if !@model.tensors.key?('output.weight') && !@shared_head
+        @private_head_model = target
+        @weights['output.weight'] = reserve(Weights.row_size(@head)*@vocab/4)
+      end
       @params = reserve(4)
+      @inject_params = reserve(4)
       @features = reserve(32*10240)
       @input = reserve(width*2048)
       @result = reserve((width-1)*272)
@@ -53,7 +58,7 @@ module Hamaguri
       @ff = reserve(width*6144)
       @qx = reserve(32*10240/32*10)
       @logits = reserve(width*@vocab)
-      @lists = Array.new(2) { reserve(width*((@vocab+255)/256)*32) }
+      @lists = Array.new(2) { reserve((width-1)*((@vocab+255)/256)*32) }
       @gate = reserve(width*256)
     end
 
@@ -61,7 +66,7 @@ module Hamaguri
       @buffers = buffers
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
-      @first = @next_pos = nil
+      @first = @next_pos = @pending_injection = nil
       code = File.expand_path('../../build/dflash2.spv',__dir__)
       profile = ENV['HAMAGURI_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
@@ -72,13 +77,20 @@ module Hamaguri
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.hm_bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
           @weights.each do |name,offset|
+            if name=='output.weight' && @private_head_model
+              File.open(@private_head_model.path,'rb') { |f| Weights.load(f,@head,upload+offset*4,false) }
+              next
+            end
             t = @model.tensors.fetch(name)
             compact = %w[Q8_0 Q6_K].include?(t.type)
             Weights.load(io,t,upload+offset*4,false,tile_words:compact ? :compact : nil)
           end
         end
+        @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))
+        mask = @embedding.gather([@mask])
+        upload[(@input+2048)*4,(@width-1)*8192] = mask*(@width-1)
         Compute.check(Compute.hm_upload(ctx))
-        ranges = [[@params,4],[@input,@width*2048],[@result,(@width-1)*272]]
+        ranges = [[@params,4],[@inject_params,4],[@input,2048],[@result,(@width-1)*272]]
         ranges << [@features,32*10240] unless buffers
         @host = Compute::TransferArena.new(ctx,ranges)
         # The GPU reads just 16 candidate rows per position from each selector
@@ -92,8 +104,6 @@ module Hamaguri
           end
         end
         @chain = [ctx.to_i].pack('J')
-        @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))
-        @mask_row = @embedding.gather([@mask])
         record_forecast
         if profile
           @forecast_labels = @profile_labels
@@ -112,7 +122,8 @@ module Hamaguri
       end
     end
 
-    def inject(pos,n,data=nil,source_row:0)
+    def inject(pos,n,data=nil,source_row:0,defer:false)
+      raise 'unconsumed draft features' if @pending_injection
       raise 'invalid feature batch' unless pos>=0 && n.between?(1,32) && source_row>=0
       if @buffers
         raise 'expected resident feature taps' if data
@@ -122,17 +133,26 @@ module Hamaguri
       end
       raise 'nonconsecutive draft features' if @next_pos && pos!=@next_pos
       @first ||= pos
-      @host[@params*4,16] = [pos,n,@first,source_row].pack('L4')
-      Compute.check(Compute.hm_run_chain(@chain,1,n<=8 ? 2 : 3))
+      @host[@inject_params*4,16] = [pos,n,@first,source_row].pack('L4')
+      mode = n<=8 ? 2 : 3
+      if defer
+        @pending_injection = mode
+      else
+        Compute.check(Compute.hm_run_chain(@chain,1,mode))
+      end
       @next_pos=pos+n
     end
 
     def lattice(pos,anchor)
       raise 'missing committed features' unless pos==@next_pos
       @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')
-      rows=@embedding.gather([anchor])+@mask_row*(@width-1)
-      @host[@input*4,rows.bytesize]=rows
-      Compute.check(Compute.hm_run_chain(@chain,1,0))
+      @embedding.gather([anchor]) { |bytes| @host.pointer(@input*4,bytes) }
+      if @pending_injection
+        Compute.check(Compute.hm_run_draft(@ctx,@pending_injection))
+        @pending_injection = nil
+      else
+        Compute.check(Compute.hm_run_chain(@chain,1,0))
+      end
       if @gpu_times
         count = Compute.hm_last_times(@ctx,@gpu_times,@forecast_labels.size)
         raise 'draft timestamp count mismatch' unless count==@forecast_labels.size
@@ -219,13 +239,13 @@ module Hamaguri
       Compute.hm_record_grid(@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
     end
 
-    def matrix(name,input,out,batch,gate:nil)
+    def matrix(name,input,out,batch,gate:nil,prepared:false)
       head = name=='output.weight'
       t=head ? @head : @model.tensors.fetch(name)
       cols,rows=t.dims
       format=MATRIX_FORMAT.fetch(t.type)
       second_format = gate ? MATRIX_FORMAT.fetch(@model.tensors.fetch(gate).type) : 0
-      if format>=32 || second_format>=32
+      if !prepared && (format>=32 || second_format>=32)
         dispatch(kernel('prepare'),[cols*batch/32],input,0,0,0,0,@qx,0,0,0)
       end
       tile=[batch,8].min
@@ -242,21 +262,29 @@ module Hamaguri
 
     def kv(layer,batch,input,mode)
       block="blk.#{layer}."
-      matrix(block+'attn_k.weight',input,@k,batch)
-      matrix(block+'attn_v.weight',input,@v,batch)
+      matrix(block+'attn_k.weight',input,@k,batch,prepared:true)
+      matrix(block+'attn_v.weight',input,@v,batch,prepared:true)
       keys,values=@kv[layer]
-      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,@params,mode,values,@v)
+      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v)
+    end
+
+    def prepare_attention(input,n,names)
+      if names.any? { |name| @model.tensors.fetch(name).type!='BF16' }
+        dispatch(kernel('prepare'),[2048*n/32],input,0,0,0,0,@qx,0,0,0)
+      end
     end
 
     def record_injection(n)
-      Compute.hm_input(@ctx,@params*4,16)
+      Compute.hm_input(@ctx,@inject_params*4,16)
       if @buffers
-        dispatch(kernel('dflash2_features'),[16,n,5],@params,@features,*@buffers.first(5).map(&:last))
+        dispatch(kernel('dflash2_features'),[16,n,5],@inject_params,@features,*@buffers.first(5).map(&:last))
       else
         Compute.hm_input(@ctx,@features*4,n*40960)
       end
       matrix('fc.weight',@features,@hidden,n)
       norm(@hidden,@norm,'enc.output_norm.weight',n)
+      tensors = 5.times.flat_map { |i| %w[k v].map { |part| "blk.#{i}.attn_#{part}.weight" } }
+      prepare_attention(@norm,n,tensors)
       5.times { |i| kv(i,n,@norm,1) }
     end
 
@@ -267,7 +295,7 @@ module Hamaguri
     def record_forecast
       n=@width
       Compute.hm_input(@ctx,@params*4,16)
-      Compute.hm_input(@ctx,@input*4,n*8192)
+      Compute.hm_input(@ctx,@input*4,8192)
       residual=@input
       5.times do |i|
         @stage="layer #{i}"
@@ -275,8 +303,9 @@ module Hamaguri
         norm(residual,@norm,b+'attn_norm.weight',n)
         matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n)
         convolution(b+'attn',@norm,@convolved,0)
+        prepare_attention(@convolved,n,%w[k v q].map { |part| "#{b}attn_#{part}.weight" })
         kv(i,n,@convolved,2)
-        matrix(b+'attn_q.weight',@convolved,@proj,n)
+        matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
         dispatch(0,[64,n,16],2,@q,@tiles,*@kv[i],@params)
         dispatch(0,[16,n],3,@tiles,@convolved)
@@ -296,19 +325,19 @@ module Hamaguri
       @stage='vocabulary projection'
       matrix('output.weight',@norm,@logits,n)
       @stage='candidate selection'
-      input=@logits
+      input=@logits+@vocab # The anchor has no proposal distribution.
       count=@vocab
       i=0
       loop do
         groups=(count+255)/256
         out=@lists[i%2]
-        dispatch(0,[groups,n],4,input,out,count,i.zero? ? 0 : 1)
+        dispatch(kernel('dflash2_top16'),[groups,n-1],input,out,count,i.zero? ? 0 : 1)
         input=out
         break if groups==1
         count=groups*16
         i+=1
       end
-      dispatch(0,[256,n-1],5,input,@result,@table_word,@table_word+@vocab*128,@gate,@params)
+      dispatch(0,[256,n-1],4,input,@result,@table_word,@table_word+@vocab*128,@gate,@params)
       Compute.hm_output(@ctx,@result*4,(n-1)*1088)
     end
   end

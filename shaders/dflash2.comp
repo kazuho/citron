@@ -11,8 +11,6 @@ float readf(uint i) { return uintBitsToFloat(w[i]); }
 void put(uint i,float v) { w[i]=floatBitsToUint(v); }
 uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
 shared float partial[128], scores[64];
-shared uint ids[256];
-shared float values[256];
 float reduce_sum(float x) {
     float v=subgroupAdd(x);
     if(subgroupElect()) partial[gl_SubgroupID]=v;
@@ -102,43 +100,15 @@ void merge_attention() {
     for(uint i=0;i<64;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
     put(p.outv+(row*16+group)*128+lane,v*partial[0]);
 }
-void select16() {
-    for(uint k=lane;k<256;k+=128) {
-        uint i=group*256+k, addr=p.x+row*p.a*(1+p.b)+i*(1+p.b);
-        ids[k]=i>=p.a ? 0xffffffffu : (p.b==0 ? i : w[addr]);
-        values[k]=i>=p.a ? -1e30 : readf(addr+p.b);
-    }
-    barrier();
-    for(uint span=2;span<=256;span*=2) for(uint gap=span/2;gap>0;gap/=2) {
-        uint i=(lane/gap)*gap*2+lane%gap,j=i+gap;
-        bool greater=values[i]>values[j] || (values[i]==values[j] && ids[i]<ids[j]);
-        if(greater!=((i&span)==0)) {
-            float v=values[i];values[i]=values[j];values[j]=v;
-            uint id=ids[i];ids[i]=ids[j];ids[j]=id;
-        }
-        barrier();
-    }
-    if(lane<16) {
-        uint at=p.outv+((row*gl_NumWorkGroups.x+group)*16+lane)*2;
-        // Keep the final lattice in token-ID order for seeded sampling.
-        uint rank=lane;
-        if(gl_NumWorkGroups.x==1) {
-            rank=0;
-            for(uint i=0;i<16;i++) if(ids[i]<ids[lane]) rank++;
-            at=p.outv+(row*16+rank)*2;
-        }
-        w[at]=ids[lane]; put(at+1,values[lane]);
-    }
-}
 vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }
 void selector() {
     uint pred=group/16,succ=group%16, pos=row+1;
-    uint id=w[p.x+32*pos+2*succ],prev=pos==1?w[p.d+3]:w[p.x+32*row+2*pred];
+    uint id=w[p.x+32*row+2*succ],prev=row==0?w[p.d+3]:w[p.x+32*(row-1)+2*pred];
     uint i=lane*2;
     vec2 gate=vec2(readf(p.c+pos*256+i),readf(p.c+pos*256+i+1));
     float v=reduce_sum(dot(bf(table[p.a+prev*128+lane])*gate,bf(table[p.b+id*128+lane])));
     if(lane==0) {
-        put(p.outv+row*272+16+group,v+readf(p.x+32*pos+2*succ+1));
+        put(p.outv+row*272+16+group,v+readf(p.x+32*row+2*succ+1));
         if(pred==0) put(p.outv+row*272+succ,float(id));
     }
 }
@@ -147,6 +117,5 @@ void main() {
     else if(p.op==1) conv();
     else if(p.op==2) attention();
     else if(p.op==3) merge_attention();
-    else if(p.op==4) select16();
-    else if(p.op==5) selector();
+    else if(p.op==4) selector();
 }
