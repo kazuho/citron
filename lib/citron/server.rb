@@ -85,7 +85,11 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, gpu_index: nil, cache_sessions: 4, cache_ram: 8192)
+    def initialize(path, context_size:, draft: nil, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+                   reasoning: 'off', seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+      @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+      @sampling_options = sampling_options
+      @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
@@ -149,14 +153,14 @@ module Citron
     private
 
     def properties
-      defaults = Sampling.new(reasoning: 'off', draft: @draft)
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
-       default_generation_settings: {n_ctx: @capacity, params: {temperature: defaults.temperature,
-         top_k: defaults.top_k, top_p: defaults.top_p, min_p: defaults.min_p,
-         presence_penalty: defaults.presence_penalty, repeat_penalty: defaults.repetition_penalty}}}
+       default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
+         n_predict: @max_output_tokens || -1, temperature: @defaults.temperature,
+         top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
+         presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
     end
 
     def error(res, status, message, code = nil)
@@ -185,9 +189,11 @@ module Citron
       if chat
         kwargs = data.fetch('chat_template_kwargs', {})
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-        effort = data['reasoning_effort'] || (kwargs['enable_thinking'] ? 'high' : 'off')
+        effort = @reasoning
+        effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
+        effort = data['reasoning_effort'] if data['reasoning_effort']
       end
-      sampling = Sampling.new(reasoning: effort, draft: @draft, **options)
+      sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
@@ -195,11 +201,11 @@ module Citron
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
-      limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', room) } }
+      limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
       raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
-      seed = data.fetch('seed', @draft ? 42 : 1)
+      seed = data.fetch('seed', @seed)
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)

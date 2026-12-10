@@ -77,6 +77,14 @@ bin/citron --listen 8080 --model "$model"
 
 Open [the chat UI](http://127.0.0.1:8080/) in a browser. Citron serves the UI assets and runs inference on the selected GPU. A port alone binds to IPv4 loopback. To choose the address, use `--listen HOST:PORT` or `--listen '[::1]:8080'` for IPv6 loopback. Bare `--listen` defaults to `127.0.0.1:8080`. The API accepts requests without authentication. The server also accepts `--gpu`, `--context-size` (default 256K), and `--draft` for DFlash2.
 
+Use `--reasoning`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--repetition-penalty`, `--seed`, and `--max-output-tokens` to set server defaults.
+
+```sh
+bin/citron --listen 8080 --model "$model" --draft "$draft_gguf" --reasoning low --temperature 0.7 --top-p 0.9
+```
+
+Each request can override individual settings. For chat, an explicit `reasoning_effort` takes precedence over `chat_template_kwargs.enable_thinking`, followed by the server default (initially `off`). Citron uses the selected effort’s sampling preset for values left unspecified by both the request and the command line.
+
 Point an OpenAI-compatible client at `http://127.0.0.1:8080/v1` and use the model ID returned by `GET /v1/models`. The OpenAI Python client can discover the model and stream a response.
 
 ```python

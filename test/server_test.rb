@@ -16,6 +16,9 @@ class ServerTest < Minitest::Test
     @server = Citron::Server.allocate
     @server.instance_variable_set(:@capacity, 128)
     @server.instance_variable_set(:@name, 'test-model')
+    @server.instance_variable_set(:@reasoning, 'off')
+    @server.instance_variable_set(:@seed, 1)
+    @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
@@ -27,7 +30,8 @@ class ServerTest < Minitest::Test
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        generate = lambda do |ids, limit, timings:, **, &emit|
+        generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
+          yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
           pieces.each_index(&emit) unless limit.zero?
@@ -43,6 +47,25 @@ class ServerTest < Minitest::Test
       end
     end
     [res.status,res.body]
+  end
+
+  def test_request_overrides_server_defaults_for_one_turn
+    @server.instance_variable_set(:@reasoning, 'low')
+    @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
+    @server.instance_variable_set(:@seed, 23)
+    @server.instance_variable_set(:@max_output_tokens, 12)
+    messages = [{role: 'user', content: 'Hi'}]
+    overrides = {chat_template_kwargs: {enable_thinking: false}, temperature: 0, seed: 0, max_tokens: 24}
+    [overrides, {}].each do |params|
+      status, body = request({messages: messages}.merge(params), pieces: ['hello']) do |sampling, seed, limit|
+        expected = params.empty? ? [0.6, 0.95, 23, 12] : [0.0, 0.80, 0, 24]
+        assert_equal expected, [sampling.temperature, sampling.top_p, seed, limit]
+        assert_equal 0.1, sampling.min_p
+      end
+      assert_equal 200, status
+      field = params.empty? ? 'reasoning_content' : 'content'
+      assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'message', field)
+    end
   end
 
   def test_stop_across_utf8_and_token_boundaries
