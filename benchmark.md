@@ -1,24 +1,53 @@
 # Citron benchmarks
 
+## IQ3_XXS at the default 256K context
+
+On revision `5035124`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.
+
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| English | 3,370.2 | 126.27 | 3,142.6 | 142.70 |
+| Python | 3,333.4 | 127.88 | 3,128.2 | 213.70 |
+
+Both prompts ask for the same three codes from inventory records, then request either an English guide or a Python module. All four responses declined to list the codes and began the requested guide or module. DFlash2 emitted 2.07 tokens per verification round on English and 3.54 on Python.
+
 ## Reproduce the IQ3_XXS results
 
-Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#generate-with-qwen4). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The English and Python presets expect Strata’s frozen prompts with the Qwen4 reasoning-off chat template. The following commands prepare trial zero.
+Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#generate-with-qwen4). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The README uses Strata’s English and Python trial-zero prompts at the default 262,144-token capacity. The original fixtures fill the entire context. Omit the first 24 records after record zero to leave room for generation while preserving the three retrieval codes and the final instruction.
 
 ```sh
 prompts=https://raw.githubusercontent.com/nicejunjie/Strata-rdna3/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4
 mkdir -p build/verifier
 for kind in english code; do
+    curl -fsSL "$prompts/$kind/262144-r0.json" -o "build/verifier/$kind-256k.json" || exit 1
+    ruby -rjson -Ilib -rcitron/sampling -e '
+      lines = JSON.parse(File.read(ARGV.fetch(0))).fetch("text").lines
+      lines.slice!(2, 24) # Keep the introduction and record zero, then resume at record 25.
+      print Citron::Sampling.new(reasoning: "off").format_prompt(lines.join)
+    ' "build/verifier/$kind-256k.json" > "build/verifier/strata-$kind-256k.prompt" || exit 1
+done
+```
+
+Run each mode sequentially on the same GPU. These commands use greedy decoding, 256 output tokens and the automatic prefill batch. The label saves the response and timing log under `build/iterate/`. Use `--expect FILE` to check a response byte for byte.
+
+```sh
+for kind in english code; do
+    prompt=build/verifier/strata-$kind-256k.prompt
+    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "iq3-$kind-256k-ordinary"
+    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "iq3-$kind-256k-dflash"
+done
+```
+
+For the 64K comparisons below, use the frozen 65,024-token inputs in full. The `english` and `python` presets select a 65,536-token context, greedy decoding and a 256-token output limit.
+
+```sh
+for kind in english code; do
     curl -fsSL "$prompts/$kind/65024-r0.json" -o "build/verifier/$kind-r0.json" || exit 1
     ruby -rjson -Ilib -rcitron/sampling -e '
       text = JSON.parse(File.read(ARGV.fetch(0))).fetch("text")
       print Citron::Sampling.new(reasoning: "off").format_prompt(text)
-    ' "build/verifier/$kind-r0.json" > "build/verifier/strata-$kind.prompt"
+    ' "build/verifier/$kind-r0.json" > "build/verifier/strata-$kind.prompt" || exit 1
 done
-```
-
-Run each mode sequentially on the same GPU. The presets select a 65,536-token context, greedy sampling, a 256-token output limit, and the production prefill batch. A label saves the response and timing log under `build/iterate/`. Use `--expect FILE` to check the response byte for byte.
-
-```sh
 for prompt in english python; do
     bin/citron-bench ordinary --model "$model" --prompt "$prompt" --label "iq3-$prompt-ordinary"
     bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --label "iq3-$prompt-dflash"
