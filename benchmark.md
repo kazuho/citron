@@ -1,6 +1,17 @@
 # Citron benchmarks
 
-## IQ3_XXS at the default 256K context
+## IQ3_XXS with 65,024 input tokens in a 256K window
+
+On revision `5caf6c4`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each workload ran once per mode on one RX 7900 XTX and generated 256 tokens greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
+
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| English | 3,675.5 | 147.81 | 3,432.6 | 171.38 |
+| Python | 3,640.6 | 145.33 | 3,428.2 | 240.70 |
+
+The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four outputs matched their earlier 65,536-window controls byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
+
+## IQ3_XXS with 261,673 input tokens in a 256K window
 
 On revision `5035124`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.
 
@@ -13,11 +24,30 @@ Both prompts ask for the same three codes from inventory records, then request e
 
 ## Reproduce the IQ3_XXS results
 
-Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#generate-with-qwen4). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The README uses Strata’s English and Python trial-zero prompts at the default 262,144-token capacity. The original fixtures fill the entire context. Omit the first 24 records after record zero to leave room for generation while preserving the three retrieval codes and the final instruction.
+Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#generate-with-qwen4). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The README uses Strata’s frozen 65,024-token trial-zero prompts in the default 262,144-token window. Run each mode sequentially. The `english` and `python` presets use greedy decoding, a 256-token output limit and the automatic prefill batch.
 
 ```sh
 prompts=https://raw.githubusercontent.com/nicejunjie/Strata-rdna3/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4
 mkdir -p build/verifier
+for kind in english code; do
+    curl -fsSL "$prompts/$kind/65024-r0.json" -o "build/verifier/$kind-r0.json" || exit 1
+    ruby -rjson -Ilib -rcitron/sampling -e '
+      text = JSON.parse(File.read(ARGV.fetch(0))).fetch("text")
+      print Citron::Sampling.new(reasoning: "off").format_prompt(text)
+    ' "build/verifier/$kind-r0.json" > "build/verifier/strata-$kind.prompt" || exit 1
+done
+context=262144
+for prompt in english python; do
+    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size "$context" --label "iq3-$context-$prompt-ordinary"
+    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size "$context" --label "iq3-$context-$prompt-dflash"
+done
+```
+
+Set `context=65536` and repeat the generation loop for the earlier 64K-window comparisons. Each label saves a response and timing log under `build/iterate/`.
+
+For the near-full-window runs, start with the 262,144-token fixtures. Omit records 1 through 24 to leave room for generation while preserving all three retrieval codes and the final instruction.
+
+```sh
 for kind in english code; do
     curl -fsSL "$prompts/$kind/262144-r0.json" -o "build/verifier/$kind-256k.json" || exit 1
     ruby -rjson -Ilib -rcitron/sampling -e '
@@ -28,29 +58,13 @@ for kind in english code; do
 done
 ```
 
-Run each mode sequentially on the same GPU. These commands use greedy decoding, 256 output tokens and the automatic prefill batch. The label saves the response and timing log under `build/iterate/`. Use `--expect FILE` to check a response byte for byte.
+Use the same decoding settings on the longer prompts.
 
 ```sh
 for kind in english code; do
     prompt=build/verifier/strata-$kind-256k.prompt
     bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "iq3-$kind-256k-ordinary"
     bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "iq3-$kind-256k-dflash"
-done
-```
-
-For the 64K comparisons below, use the frozen 65,024-token inputs in full. The `english` and `python` presets select a 65,536-token context, greedy decoding and a 256-token output limit.
-
-```sh
-for kind in english code; do
-    curl -fsSL "$prompts/$kind/65024-r0.json" -o "build/verifier/$kind-r0.json" || exit 1
-    ruby -rjson -Ilib -rcitron/sampling -e '
-      text = JSON.parse(File.read(ARGV.fetch(0))).fetch("text")
-      print Citron::Sampling.new(reasoning: "off").format_prompt(text)
-    ' "build/verifier/$kind-r0.json" > "build/verifier/strata-$kind.prompt" || exit 1
-done
-for prompt in english python; do
-    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --label "iq3-$prompt-ordinary"
-    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --label "iq3-$prompt-dflash"
 done
 ```
 
