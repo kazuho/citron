@@ -25,6 +25,7 @@ module Citron
       @weights = {}
       @dispatches = []
       @zero = []
+      @kv_layout = []
       @checkpoints = {}
       @emb = meta('embedding_length')
       @eps = bits(meta('attention.layer_norm_rms_epsilon'))
@@ -51,6 +52,19 @@ module Citron
       end
     end
 
+    attr_reader :zero
+
+    def kv_bytes(tokens)
+      @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
+    end
+
+    def transfer_kv(ctx, tokens, data = nil)
+      @kv_layout.map do |offset,stride,ratio|
+        n = (tokens/ratio)*stride*4
+        Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,data&.next)
+      end
+    end
+
     attr_accessor :workspace_bytes
 
     def shader_path(name)
@@ -58,9 +72,9 @@ module Citron
       File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
     end
 
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil)
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
@@ -103,7 +117,12 @@ module Citron
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
-          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges)
+          if lifetime && !@kv_layout.empty?
+            offset,stride, = @kv_layout.first
+            @kv_scratch = [offset, [1024**2, @capacity*stride].min]
+            ranges << @kv_scratch
+          end
+          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
           if previous
             Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4)
           else
@@ -130,6 +149,7 @@ module Citron
           Compute.check(Compute.finish(ctx))
         end
         record_extra_schedules(ctx, previous, readback) if resident
+        Compute.record_state_transfers(ctx, @zero) if lifetime
         yield ctx, arena, name
       end
     end
@@ -300,6 +320,7 @@ module Citron
 
     def write_attention_cache(vec,blocks,_dim)
       cache = reserve(@capacity * blocks * 9)
+      @kv_layout << [cache,blocks*9,1]
       record(0, blocks, 6, vec, cache, @position, blocks)
       cache
     end

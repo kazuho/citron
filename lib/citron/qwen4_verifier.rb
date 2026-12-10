@@ -194,35 +194,79 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), &work)
+    def self.open(model, capacity, gpu_index: nil, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, lifetime: nil, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,split_ffn:split_ffn,prompt_tokens:prompt_tokens,prompt_cache_layer:layers-1)
-      groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates,sampling:sampling)
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
+      if ordinary
+        groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,**options)
+        groups << Qwen4.new(model,[],capacity,logits:true,candidates:candidates,sampling:sampling)
+      else
+        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,**options)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates,sampling:sampling)
+      end
       embedding = Qwen4Embedding.new(model)
+      lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
-          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last) do |ctx,arena,name|
+          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
         end
       end
       bind.call([],nil)
     ensure
-      embedding&.close
+      embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
+      @tokens = [] if track
+      @initial_history = embedding.checkpoint if track
       @position = 0
       @penalty_history = [] if sampling&.penalties?
+    end
+
+    attr_reader :tokens
+
+    def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
+    def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
+
+    def transfer_kv(tokens, data = nil)
+      reader = data&.each
+      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+    end
+
+    def snapshot
+      if @deferred_restore
+        Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
+        @deferred_restore = nil
+      end
+      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE))
+      states = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
+      [states,@embedding.checkpoint]
+    end
+
+    def rewind(position, snapshot)
+      raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      states, history = snapshot
+      reader = states&.each
+      @active[0...-1].each do |g,_,arena|
+        Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+      end
+      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+      @tokens.slice!(position..)
+      @position = position
+      @embedding.restore(history || @initial_history)
+      @penalty_history = @tokens.last(Sampling::HISTORY) if @penalty_history
+      @pending = @deferred_restore = nil
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
@@ -301,6 +345,7 @@ module Citron
         count.times { |i| @embedding.advance_history(ids[i]) }
       end
       @penalty_history = (@penalty_history + ids.first(count)).last(Sampling::HISTORY) if @penalty_history
+      @tokens&.concat(ids.first(count))
       @pending = nil
     end
 
@@ -342,6 +387,7 @@ module Citron
       end
       run(mode,head,checkpoint:checkpoint)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
+      @tokens&.concat(ids) unless @pending
       @position += ids.size
       return unless head
       graph,_,arena = @active.last

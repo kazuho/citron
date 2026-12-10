@@ -209,43 +209,7 @@ module Citron
           handle.inject(ids.size-1,1,defer:true)
           anchor = sampling.sample(first_row,rng)
           first = clock
-          rounds = emitted = proposed = accepted = 0
-          elapsed = Hash.new(0.0)
-          emit = lambda do |id|
-            break false if Vocab.eog?(vocab,id)
-            yield id
-            emitted += 1
-            emitted<limit
-          end
-          live = emit.call(anchor)
-          while live
-            pos = v.position
-            if pos+width>capacity
-              anchor = sampling.sample(v.step(anchor),rng)
-              live = emit.call(anchor)
-              next
-            end
-            t = clock
-            round_start = t if adaptive
-            proposals = DFlash2.propose(handle,pos,anchor,width,temp,draft_rng,confidence,adaptive)
-            elapsed[:inject_and_draft] += clock-t
-            t = clock
-            block = [anchor]+proposals.map(&:first)
-            rows = v.verify(block,minimum_keep:1)
-            good,next_id = DFlash2.accept(proposals,rows,sampling,rng)
-            elapsed[:verify] += clock-t
-            t = clock
-            v.commit(1+good,defer:true)
-            handle.inject(pos,1+good,defer:true)
-            elapsed[:commit] += clock-t
-            adaptive.observe(good,clock-round_start) if adaptive
-            rounds += 1
-            accepted += good
-            proposed += proposals.size
-            proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
-            anchor = next_id
-            live=emit.call(anchor) if live
-          end
+          rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(v,handle,vocab,anchor,limit,capacity,width,sampling,rng,draft_rng,confidence,adaptive) { |id| yield id }
           secs = clock-first
           if times
             times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }

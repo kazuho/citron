@@ -3,6 +3,7 @@ require 'securerandom'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
+require_relative 'prompt_cache'
 
 module Citron
   class Server
@@ -38,7 +39,7 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
-    def initialize(path, context_size:, draft: nil, gpu_index: nil)
+    def initialize(path, context_size:, draft: nil, gpu_index: nil, cache_sessions: 4, cache_ram: 8192)
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
@@ -47,11 +48,13 @@ module Citron
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
 
     def close
+      @cache.close
       Vocab.close(@vocab)
     end
 
@@ -83,7 +86,7 @@ module Citron
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
-                 return completion(res, data, route == '/v1/chat/completions')
+                 return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -115,7 +118,7 @@ module Citron
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
-    def completion(res, data, chat)
+    def completion(res, data, chat, conversation_id)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -158,11 +161,13 @@ module Citron
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
+      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      reuse = data.fetch('cache_prompt',true)
+      raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       generate = proc do |&emit|
-        # The UI sends n_predict=0 to warm a prefix. Citron currently keeps no KV state between requests.
-        next ['length', {prompt_tokens: ids.size, completion_tokens: 0, total_tokens: ids.size}] if pre_encode
         @slot.synchronize do
-          run_completion(ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', &emit)
+          run_completion(ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
         end
       end
       if stream
@@ -210,7 +215,7 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage))
     end
 
-    def run_completion(ids, limit, seed, sampling, stops, conversation, thinking)
+    def run_completion(ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
       count = 0
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
@@ -218,8 +223,7 @@ module Citron
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        Generation.generate(@model, @vocab, ids, limit, sampling: sampling, capacity: @capacity,
-                            seed: seed, draft: @draft, gpu_index: @gpu_index) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key) do |id|
           count += 1
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
@@ -255,7 +259,8 @@ module Citron
           'stop'
         end
       end
-      [reason, {prompt_tokens: ids.size, completion_tokens: count, total_tokens: ids.size + count}]
+      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
+                completion_tokens: count, total_tokens: ids.size + count}]
     end
   end
 end

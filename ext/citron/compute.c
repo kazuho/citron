@@ -251,6 +251,21 @@ static VALUE r_last_times(VALUE self, VALUE ctx, VALUE times, VALUE capacity) {
     return INT2NUM(citron_last_times(gpu(ctx), citron_buffer_output(times, sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
 }
 
+// An upload may restore a shorter common prefix from a parked session.
+static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes, VALUE data) {
+    uint32_t n = NUM2UINT(bytes);
+    int upload = !NIL_P(data);
+    if (upload) {
+        Check_Type(data, T_STRING);
+        if (RSTRING_LEN(data) < n) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+    } else {
+        data = rb_str_new(NULL, n);
+    }
+    int status = citron_transfer_kv(gpu(ctx), NUM2UINT(offset), NUM2UINT(scratch), NUM2UINT(chunk), RSTRING_PTR(data), n, upload);
+    if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+    return data;
+}
+
 static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     citron_local_copies(gpu(ctx), citron_buffer_input(copies, sizeof(VkBufferCopy) * NUM2UINT(count)), NUM2UINT(count));
     return Qnil;
@@ -290,5 +305,6 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
     rb_define_singleton_method(mod, "record_grid_unjoined", r_record_grid_unjoined, 6);
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
+    rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 6);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
 }

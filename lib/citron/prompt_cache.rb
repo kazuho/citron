@@ -1,0 +1,180 @@
+require_relative 'generation'
+
+module Citron
+  # One resident sequence. The token history describes the KV actually written on
+  # device, including any accepted draft tokens. Checkpoints only belong to this history.
+  class PromptCache
+    SPACING = 8192
+    MAX_CHECKPOINTS = 32
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
+    attr_reader :cached_tokens
+
+    def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, sessions: 4, ram_mib: 8192)
+      @session_limit, @budget = sessions, ram_mib*1024**2
+      @parked = []
+      @checkpoints = {}
+      @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
+    end
+
+    def close
+      @parked.clear
+      release_graph
+    end
+
+    private def release_graph
+      @lifetime&.close
+      @lifetime = @configuration = @target = @drafter = nil
+      @checkpoints = {}
+    end
+
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, &emit)
+      bind(sampling,ids.size-1)
+      boundary = ids.size - 1
+      position = select_session(key,ids,boundary,reuse)
+      unless position == @target.position
+        target_state, draft_state = @checkpoints[position]
+        @target.rewind(position,target_state)
+        @drafter&.rewind(draft_state)
+        @checkpoints.delete_if { |n,_| n > position }
+      end
+      trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
+      @key = key
+      @cached_tokens = @target.position
+      @drafter&.flush_injection
+      while @target.position < boundary
+        pos = @target.position
+        stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        if @drafter && stop-pos > 2048
+          # Everything before this suffix falls out of the drafter's sliding window.
+          @drafter.rewind(nil)
+        end
+        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+          next unless @drafter
+          offset = [stop-2048-first,0].max
+          retained = [n-2048,0].max
+          (offset...n).step(32) do |i|
+            @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+          end
+        end
+        checkpoint(stop)
+      end
+      return if limit.zero?
+
+      rng = Random.new(seed)
+      row = @target.step(ids.last)
+      token = sampling.sample(row,rng)
+      if @drafter
+        @drafter.inject(boundary,1,defer:true)
+        adaptive = DFlash2::AdaptiveWindow.new if sampling.temperature.zero?
+        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+      else
+        limit.times do |i|
+          break if Vocab.eog?(@vocab,token)
+          yield token
+          token = sampling.sample(@target.step(token),rng) if i+1 < limit
+        end
+      end
+    rescue StandardError
+      # A failed dispatch may already have changed part of the device state.
+      release_graph
+      raise
+    end
+
+    private
+
+    def bind(sampling,prompt_tokens)
+      # Record the long-prompt schedules once; the same graphs accept short tails.
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft)
+      candidates = sampling.temperature.zero? ? 1 : sampling.top_k
+      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+      return if key == @configuration
+      park(@session_limit) if @target
+      release_graph
+      @lifetime = Compute::Lifetime.new
+      draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,candidates:candidates,sampling:sampling,
+                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,device_features:true,
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+        @target = target
+        draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
+      end
+      @configuration = key
+    end
+
+    def reusable(tokens, checkpoints, ids, boundary)
+      n = 0
+      max = [tokens.size,boundary].min
+      n += 1 while n < max && ids[n] == tokens[n]
+      return n if n == tokens.size
+      checkpoints.keys.select { |pos| pos <= n }.max || 0
+    end
+
+    def select_session(key, ids, boundary, reuse)
+      live = @target.tokens
+      active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
+      best = nil
+      position = active
+      if reuse
+        @parked.each do |entry|
+          next unless entry.key == key
+          n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
+          next if key.nil? && n*4 < entry.tokens.size
+          best, position = entry, n if n > position
+        end
+      end
+      if best
+        @parked.delete_if { |entry| entry.equal?(best) }
+        park unless key && key == @key
+        @target.transfer_kv(position,best.kv)
+        @target.tokens.replace(best.tokens.first(position))
+        target_state,draft_state = if position == best.tokens.size
+                                     [best.target,best.draft]
+                                   else
+                                     best.checkpoints.fetch(position)
+                                   end
+        @target.rewind(position,target_state)
+        @drafter&.rewind(draft_state)
+        @checkpoints = best.checkpoints.select { |n,_| n <= position }
+      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
+        park
+      end
+      if !best && key != @key
+        # Different explicit identities have independent rollback histories.
+        @checkpoints = {}
+      end
+      position
+    end
+
+    def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
+    def parked_bytes = @parked.sum(&:bytes)
+
+    def trim_parked(count, reserved_bytes)
+      @parked.shift while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+    end
+
+    def park(max_entries = @session_limit-1)
+      tokens = @target.tokens
+      return if tokens.empty? || max_entries.zero?
+      bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
+      return if bytes > @budget
+      @parked.delete_if { |entry| entry.key == @key } if @key
+      points = @checkpoints.dup
+      points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
+      bytes += points.size*state_bytes
+      trim_parked(max_entries-1, bytes)
+      @parked << Parked.new(@key,tokens.dup,@target.transfer_kv(tokens.size),@target.snapshot,
+                            @drafter&.snapshot,points,bytes)
+    end
+
+    def checkpoint(position)
+      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
+      bytes = state_bytes
+      return if bytes > @budget
+      @checkpoints.shift while !@checkpoints.empty? &&
+        (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
+      trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
+      @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+    end
+  end
+end

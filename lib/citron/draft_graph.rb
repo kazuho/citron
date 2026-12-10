@@ -65,7 +65,7 @@ module Citron
       @gate = reserve(width*256)
     end
 
-    def run(buffers:nil)
+    def run(buffers:nil, lifetime:nil)
       @buffers = buffers
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
@@ -74,7 +74,7 @@ module Citron
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
-                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0) do |ctx,upload|
+                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime) do |ctx,upload|
         @ctx = ctx
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
@@ -89,12 +89,14 @@ module Citron
           end
         end
         @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))
+        lifetime&.defer { @embedding.close }
         mask = @embedding.gather([@mask])
         upload[(@input+2048)*4,(@width-1)*8192] = mask*(@width-1)
         Compute.check(Compute.upload(ctx))
         ranges = [[@params,4],[@inject_params,4],[@input,2048],[@result,(@width-1)*272]]
         ranges << [@features,32*10240] unless buffers
-        @host = Compute::TransferArena.new(ctx,ranges)
+        @state_ranges = @kv.flatten.map { |offset| [offset,2048*128] } if lifetime
+        @host = Compute::TransferArena.new(ctx,ranges + (@state_ranges || []))
         # The GPU reads just 16 candidate rows per position from each selector
         # table. Use cached host-visible storage for those sparse reads.
         table = Compute.host_table_offset(ctx)
@@ -118,9 +120,10 @@ module Citron
           record_injection(batch)
           Compute.check(Compute.finish(ctx))
         end
+        Compute.record_state_transfers(ctx,@state_ranges) if lifetime
         yield self
       ensure
-        @embedding&.close
+        @embedding&.close unless lifetime
       end
     end
 
@@ -143,6 +146,28 @@ module Citron
         Compute.check(Compute.run_chain(@chain,1,mode))
       end
       @next_pos=pos+n
+    end
+
+    def flush_injection
+      return unless @pending_injection
+      Compute.check(Compute.run_chain(@chain,1,@pending_injection))
+      @pending_injection = nil
+    end
+
+    def state_bytes = @state_ranges.sum { |_,words| words*4 }
+
+    def snapshot
+      flush_injection
+      Compute.check(Compute.run_chain(@chain,1,Compute::SAVE_STATE))
+      [@first,@next_pos,Compute.read_state(@host,@state_ranges)]
+    end
+
+    def rewind(snapshot)
+      @first,@next_pos,data = snapshot
+      @pending_injection = nil
+      return unless data
+      Compute.write_state(@host,@state_ranges,data)
+      Compute.check(Compute.run_chain(@chain,1,Compute::LOAD_STATE))
     end
 
     def lattice(pos,anchor)

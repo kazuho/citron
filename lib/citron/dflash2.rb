@@ -60,6 +60,50 @@ module Citron
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
 
+    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
+      temp = sampling.temperature
+      rounds = emitted = proposed = accepted = 0
+      elapsed = Hash.new(0.0)
+      emit = lambda do |id|
+        break false if Vocab.eog?(vocab,id)
+        yield id
+        emitted += 1
+        emitted<limit
+      end
+      live = emit.call(anchor)
+      while live
+        pos = v.position
+        if pos+width>capacity
+          handle.flush_injection
+          anchor = sampling.sample(v.step(anchor),rng)
+          handle.inject(pos,1)
+          live = emit.call(anchor)
+          next
+        end
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        round_start = t if adaptive
+        proposals = DFlash2.propose(handle,pos,anchor,width,temp,draft_rng,confidence,adaptive)
+        elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        block = [anchor]+proposals.map(&:first)
+        rows = v.verify(block,minimum_keep:1)
+        good,next_id = DFlash2.accept(proposals,rows,sampling,rng)
+        elapsed[:verify] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        v.commit(1+good,defer:true)
+        handle.inject(pos,1+good,defer:true)
+        elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+        rounds += 1
+        accepted += good
+        proposed += proposals.size
+        proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
+        anchor = next_id
+        live=emit.call(anchor) if live
+      end
+      [rounds,emitted,proposed,accepted,elapsed]
+    end
+
     def self.propose(handle,pos,anchor,width,temp,rng,min_confidence,adaptive=nil)
       raw = handle.lattice(pos,anchor)
       predecessor = 0

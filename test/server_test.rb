@@ -17,6 +17,9 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@capacity, 128)
     @server.instance_variable_set(:@name, 'test-model')
     @server.instance_variable_set(:@slot, Mutex.new)
+    @cache = Struct.new(:cached_tokens).new(0)
+    @cache.define_singleton_method(:generate) { }
+    @server.instance_variable_set(:@cache, @cache)
   end
 
   def request(data, path = '/v1/chat/completions', pieces: [])
@@ -24,7 +27,7 @@ class ServerTest < Minitest::Test
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        Citron::Generation.stub(:generate, ->(*, **, &emit) { pieces.each_index(&emit) }) do
+        @cache.stub(:generate, ->(_, limit, **, &emit) { pieces.each_index(&emit) unless limit.zero? }) do
           @server.handle(req,res)
           if res.chunked
             io = StringIO.new
@@ -57,6 +60,15 @@ class ServerTest < Minitest::Test
     assert_equal 'length',frames[-2].dig('choices',0,'finish_reason')
     assert_equal 4,frames.last.dig('usage','total_tokens')
     assert_equal 1,frames.map { |f| f['id'] }.uniq.size
+  end
+
+  def test_usage_distinguishes_cached_tokens_from_total_input
+    @cache.cached_tokens = 1
+    _,body = request({messages:[{role:'user',content:'Hello'}],prompt_cache_key:'session'},pieces:['Hi'])
+    usage = JSON.parse(body).fetch('usage')
+    assert_equal 1,usage.dig('prompt_tokens_details','cached_tokens')
+    assert_equal 2,usage['prompt_tokens']
+    assert_equal 3,usage['total_tokens']
   end
 
   def test_prompt_and_function_call
