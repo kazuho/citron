@@ -65,6 +65,8 @@ On the RX 7900 XTX, ordinary Qwen4 generation uses 16.486 GiB of target arenas a
 
 ## Benchmarks and diagnostics
 
+[Measured PP and TG on the RX 7900 XTX for Q4 and IQ3, with and without DFlash2](examples/qwen4-benchmarks.md#citron-on-09eaf05-and-dac59b9)
+
 `bin/citron-bench` runs matched workloads through Citron, llama.cpp or Strata. For example, benchmark ordinary Citron generation with a prompt from the checkout.
 
 ```sh

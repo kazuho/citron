@@ -10,6 +10,25 @@ bin/citron-bench dflash --prompt python --trial 1 --label python-r1
 bin/citron-bench verify --prompt rfc-code --label rollback
 ```
 
+## Citron on `09eaf05` and `dac59b9`
+
+Each row is one run per revision on the same RX 7900 XTX. The frozen trial-zero English and Python prompts each contain 65,024 tokens in a 65,536-token context. Each process generated 256 tokens with greedy sampling and Q8 target K/V. DFlash2 used the Q8 drafter, adaptive verification, a maximum width of eight, and the default confidence cutoff of 0.35. Runs used the production prefill batch for each model and decoder and ran sequentially.
+
+All rates are tokens/s. **Prefill** covers the first 65,023 positions and matches the boundary in the Strata comparison. **PP** is the `prompt eval` rate over all 65,024 positions, including the final target output head, for comparison with llama.cpp. **TG** counts the 255 tokens emitted after the first. Model loading and tokenization are outside both prompt timers. DFlash2 prompt processing includes drafter feature injection.
+
+| Target | Prompt | DFlash2 | Batch | Prefill (09eaf05) | PP (09eaf05) | TG (09eaf05) | Prefill (dac59b9) | PP (dac59b9) | TG (dac59b9) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Q4 | Python | Off | 4,096 | 4,381.9 | 4,379.0 | 106.14 | 4,389.7 | 4,386.9 | 109.85 |
+| Q4 | Python | Adaptive | 4,096 | 4,377.8 | 4,374.9 | 206.17 | 4,369.6 | 4,366.8 | 208.02 |
+| Q4 | English | Off | 4,096 | 4,368.4 | 4,365.3 | 106.94 | 4,369.2 | 4,366.3 | 109.23 |
+| Q4 | English | Adaptive | 4,096 | 4,381.2 | 4,378.2 | 153.55 | 4,367.6 | 4,364.7 | 150.22 |
+| IQ3 | Python | Off | 768 | 3,659.1 | 3,657.6 | 143.06 | 3,665.7 | 3,664.2 | 148.41 |
+| IQ3 | Python | Adaptive | 512 | 3,446.3 | 3,445.0 | 239.38 | 3,440.1 | 3,438.7 | 240.68 |
+| IQ3 | English | Off | 768 | 3,672.9 | 3,671.4 | 142.93 | 3,662.2 | 3,660.7 | 148.89 |
+| IQ3 | English | Adaptive | 512 | 3,446.8 | 3,445.4 | 169.58 | 3,441.1 | 3,439.7 | 171.45 |
+
+All 16 runs matched their saved 256-token controls byte for byte. For every model, prompt, and mode, full-prompt PP on the two revisions agreed within 0.4%. Each cell is a single measurement. The llama.cpp and upstream Strata figures in the comparison below are from earlier runs on the same card.
+
 ## Q4 and IQ3 on the same RX 7900 XTX, December 10
 
 Each cell gives **PP / TG** in tokens per second. PP measures fresh prompt processing. TG measures emitted output, including accepted proposals when DFlash2 is on. Each engine read the same frozen 65,024-token trial-zero prompt at a 65,536-token context, with greedy generation, Q8 target K/V and a 256-token output limit. Q4 is UD-Q4_K_M. IQ3 is GSQ-RCO-IQ3_XXS.
