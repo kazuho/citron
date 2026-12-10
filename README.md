@@ -16,6 +16,8 @@ bin/citron-check-projection "$dense" blk.0.ssm_alpha.weight
 bin/citron-check-projection "$dense" blk.0.attn_qkv.weight
 ```
 
+Use `ruby -Ilib -rcitron` to load the runtime from Ruby. If the Ruby development headers are outside the interpreter’s configured include paths, set `RUBY_HEADER_DIR` and `RUBY_ARCH_HEADER_DIR` on the first build. CMake remembers those paths for subsequent Rake runs.
+
 Ruby reads the GGUF directory, copies the selected packed matrix to a host-visible Vulkan buffer, and records one compute dispatch. The check replays that command buffer with two deterministic float32 vectors. For each output row it compares the shader result with GGML-dequantized weights accumulated in double precision. The executable prints the device it used. The native binding currently selects the first Vulkan physical device.
 
 ## Capture reference logits

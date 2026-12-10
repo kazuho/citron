@@ -12,13 +12,14 @@ end
 
 desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
 task native: :submodule do
-  headers = ENV.fetch('RUBY_HEADER_DIR', RbConfig::CONFIG.fetch('rubyhdrdir'))
-  arch_headers = ENV.fetch('RUBY_ARCH_HEADER_DIR', RbConfig::CONFIG.fetch('rubyarchhdrdir'))
-  abort "Install the development headers for Ruby #{RUBY_VERSION}" unless File.file?("#{headers}/ruby.h") &&
-    File.file?("#{arch_headers}/ruby/config.h")
+  options = []
+  %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
+    options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
+  end
   sh 'cmake', '-S', 'ext/citron', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
-     "-DRUBY_HEADER_DIR=#{headers}", "-DRUBY_ARCH_HEADER_DIR=#{arch_headers}",
-     "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}"
+     "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
+     "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
+     "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
   sh 'cmake', '--build', NATIVE_BUILD, '--parallel', JOBS, '--target', 'citron_native'
 end
 

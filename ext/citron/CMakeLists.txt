@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.18)
 project(citron_native LANGUAGES C CXX)
 
+# Honor the running Ruby's configured include paths and cache explicit overrides.
+find_path(RUBY_HEADER_DIR ruby.h HINTS "${RUBY_HEADER_HINT}" NO_DEFAULT_PATH REQUIRED)
+find_path(RUBY_ARCH_HEADER_DIR ruby/config.h HINTS "${RUBY_ARCH_HEADER_HINT}" NO_DEFAULT_PATH REQUIRED)
+
 get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(llama_src "${root}/vendor/llama.cpp")
 set(BUILD_SHARED_LIBS OFF)
