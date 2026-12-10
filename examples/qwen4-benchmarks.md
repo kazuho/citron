@@ -10,6 +10,46 @@ bin/bench-qwen4 dflash --prompt python --trial 1 --label python-r1
 bin/bench-qwen4 verify --prompt rfc-code --label rollback
 ```
 
+## Whole-model comparison with Strata
+
+The RTX 5090 report used UD-Q4_K_XL and short chat prompts. Its median 232.9 emitted tok/s allowed suffix proposals with the neural drafter disabled. Q8 MTP reached 293.2 emitted tok/s. The published RX 7900 XTX results used UD-Q4_K_M, 65,024 input tokens, int8 K/V and a Q8 DFlash2 model, reaching 227.5 emitted tok/s on English and 269.8 on Python. The respective fresh-prompt rates were 8,452 input tok/s at 32k on the 5090 and 6,916 near 64k on the 7900. [RTX 5090 report](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md) · [7900 XTX report](https://github.com/nicejunjie/Strata-rdna3/tree/05397852a) · [One-card configuration](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/docs/qwen4/strata-qwen4-best-1gpu.json)
+
+| Boundary | Strata implementation | Hamaguri implementation |
+|---|---|---|
+| Ordinary target | The CUDA branch records target work for graph replay. The RDNA3 fork has a persistent HIP worker queue inside its Q4 expert projection. Gate/up completion publishes a counter per expert group, allowing its down tiles to consume the activation. | Ruby records all 40 layers and the output head. One Vulkan queue submission per token includes three FFN dispatches in each layer. Expert selection runs on the GPU. |
+| Verification and commit | RDNA3 records recurrent inputs and reconstructs the accepted prefix. | The baseline saves seven full recurrent prefix states per recurrent layer. The compact verifier saves the first state and six sets of rank-one update operands. Both retain live state after full acceptance. |
+| Draft and target resources | With an identity vocabulary, the RDNA3 drafter binds the target output weights directly. | The separate llama.cpp Vulkan drafter owns its output weights. Five target features pass through host-visible buffers before injection into the drafter. |
+| Prefill | The published RDNA3 configuration lends expert-cache space to prefill and uses chunks up to 8,192 on the 24 GiB card. | The target keeps its experts resident and uses a prompt batch of 768 for ordinary generation and 512 for verification on long prompts. |
+
+[CUDA verification graph](https://github.com/zacharyblasczyk/Strata/blob/80f10c765f5be2245b2740b103349a2310dcad93/engine/src/core/verify.cpp) · [HIP expert queue](https://github.com/nicejunjie/Strata-rdna3/blob/05397852a/src/kernels/cuda/iq_kernels.cu#L4558-L4637) · [HIP recurrent commit](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/src/core/verify.cpp#L3550-L3615) · [Draft head binding](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/src/core/dflash2.cpp#L379-L405)
+
+On the 7900 XTX, Hamaguri's ordinary UD-Q4_K_M run on English trial zero reached 3,107 input and 128.36 emitted tok/s. English trials one and two reached 96.33 and 105.67 emitted tok/s. With a Q8 drafter prepared from this target, full recurrent snapshots and prompt batch 512, the corresponding English DFlash2 rates were 33.41, 35.70 and 36.38 emitted tok/s. The target arenas alone used 23.212 GiB. The drafter reported a separate 1,030 MiB device model buffer, 11 MiB of K/V and 31 MiB of compute workspace. The sum exceeds the card's 24 GiB. These figures measure allocation sizes. The driver can place or migrate buffers, and the benchmark does not measure that traffic directly.
+
+English trial zero holds the input, target checkpoint, Q8 drafter and 256 greedy output tokens fixed. Each run accepted 154 of the same 407 proposals in 101 rounds. The target arena sizes come from the graph layout at a 65,536-token capacity. Timings come from individual runs.
+
+| Prefix storage | Prefill batch | Target arenas (GiB) | Input tok/s | Verify ms/round | Emitted tok/s |
+|---|---:|---:|---:|---:|---:|
+| Full states | 512 | 23.212 | 1,047 | 69.56 | 33.41 |
+| Compact updates | 512 | 22.865 | 2,931 | 21.30 | 91.41 |
+| Full states | 128 | 22.831 | 1,946 | 13.14 | 133.57 |
+| Compact updates | 128 | 22.484 | 1,943 | 12.69 | 139.59 |
+
+Reducing the prompt scratch alone recovered most of the verification throughput. The compact update records saved a further 356 MiB at either batch width. At width 128 Hamaguri used 12.69 ms for verification, 4.29 ms for drafting and 1.06 ms for commit and feature injection. At this trial's yield of 2.525 emitted tokens/round the published English median would allow 11.10 ms for the entire round. Expert scheduling and rollback both cover only part of that gap.
+
+On the production GSQ-RCO-IQ3_XXS checkpoint with more memory headroom, English trial zero reached 128.31 emitted tok/s with full snapshots and 110.56 with compact updates, with identical output and proposal counts. Verification rose from 10.62 to 13.13 ms/round. Compact storage is opt-in with `--delta-replay`. On the project brief and the 53,145-token RFC code prompt, the compact path passed all 29 rejection and acceptance cases, matching the sequential candidate rows and every next-token logit.
+
+The central driver can run the locally built HIP verifier at width one with suffix lookup disabled. On English trial zero both the Q4 and IQ3 controls produced 256 rounds, zero proposals and incoherent continuations that diverged from Hamaguri on the first token. The Q4 timing was 103.27 emitted tok/s and the IQ3 timing was 115.69. Numerical parity is unresolved for this local build and pack, so the published runs remain the reference for valid Strata output.
+
+```sh
+q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+draft=build/iterate/compare-q4-draft-head.gguf
+bin/prepare-dflash2 build/iterate/draft-q8.gguf "$q4" "$draft"
+bin/bench-qwen4 ordinary --model "$q4" --prompt english --label q4-control
+bin/bench-qwen4 dflash --model "$q4" --draft "$draft" --delta-replay --batch 128 \
+    --prompt english --label q4-compact --expect build/iterate/q4-control.txt
+bin/bench-qwen4 strata-target --model "$q4" --prompt english --label q4-width-one
+```
+
 ## Same-card comparison with llama.cpp Vulkan
 
 Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. Hamaguri used its default prefill widths of 768 for ordinary generation and 512 for verification. The first table uses llama.cpp’s defaults of 2,048 logical and 512 physical batch slots. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.

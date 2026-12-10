@@ -217,7 +217,12 @@ build/qwen4_router8_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_su
 build/qwen4_norm_prepare.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/qwen4_verify_delta.spv
+all: build/qwen4_verify_delta.spv build/qwen4_verify_delta_updates.spv build/qwen4_restore_delta.spv
+build/qwen4_verify_delta_updates.spv: shaders/qwen4_delta_prompt.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -DSAVE_UPDATES -O $< -o $@
+build/qwen4_restore_delta.spv: shaders/qwen4_restore_delta.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
 build/qwen4_verify_delta.spv: shaders/qwen4_delta_prompt.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DSAVE_PREFIX -O $< -o $@
 

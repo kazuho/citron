@@ -48,11 +48,39 @@ def llama_dflash(env, cmd, request, out, log)
   end
 end
 
+# Replay the native Strata verifier at width one without a drafter or suffix lookup.
+def strata_target(env, args, model, prompt, out, log)
+  require_relative '../lib/hamaguri/vocab'
+  vocab = Vocab.hm_vocab_open(model)
+  raise 'cannot open target vocabulary' if vocab.null?
+  Dir.mktmpdir('hamaguri-strata') do |dir|
+    ids = Vocab.tokens(vocab,File.binread(prompt))
+    path = File.join(dir,'prompt.ids')
+    File.write(path,ids.join(' '))
+    produced = nil
+    Open3.popen2e(env,*args,'--tokens-file',path) do |stdin,lines,process|
+      stdin.close
+      lines.each_line do |line|
+        log.write(line)
+        produced = line.split(':',2).last.split.map { |token| Integer(token) } if line.start_with?('output  :')
+      end
+      raise "Strata exited with status #{process.value.exitstatus}" unless process.value.success?
+    end
+    raise 'Strata produced no token IDs' if !produced || produced.empty?
+    produced.each do |id|
+      break if Vocab.hm_eog(vocab,id)!=0
+      out.write(Vocab.piece(vocab,id))
+    end
+  end
+ensure
+  Vocab.hm_vocab_close(vocab) if vocab && !vocab.null?
+end
+
 root = File.expand_path('..', __dir__)
 options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
-  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|verify|routes [options], or bin/bench-qwen4 memory [--wave32] [--defer-neighbors]'
+  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|strata-target|verify|routes [options], or bin/bench-qwen4 memory [--cu-split | --wave32 --defer-neighbors]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
   o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
   o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
@@ -73,6 +101,7 @@ parser = OptionParser.new do |o|
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
+  o.on('--delta-replay', 'With dflash or verify, restore recurrent prefixes from saved rank-one updates') { options[:delta_replay] = true }
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
   o.on('--profile MODE', %w[full last decode weights gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
@@ -86,7 +115,7 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 mode = ARGV.shift
-abort parser.to_s unless %w[ordinary llama dflash llama-dflash verify routes].include?(mode) && ARGV.empty?
+abort parser.to_s unless %w[ordinary llama dflash llama-dflash strata-target verify routes].include?(mode) && ARGV.empty?
 abort '--fetch requires routes' if options[:fetch] && mode != 'routes'
 abort '--fetch-threads requires --fetch' if options[:fetch_threads] && !options[:fetch]
 abort '--fused-order requires --fused-expert-rows' if options[:fused_order] && !options[:fused_rows]
@@ -96,6 +125,7 @@ abort '--pack-hidden requires --serial-grid' if options[:pack_hidden] && !option
 if options[:dispatch_control] && (mode!='ordinary' || %i[gate_rows gate_order gate_streams expert_group fused_rows serial_grid overlap].any? { |k| options[k] })
   abort '--dispatch-control requires ordinary production decode'
 end
+abort '--delta-replay requires dflash or verify' if options[:delta_replay] && !%w[dflash verify].include?(mode)
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
@@ -113,6 +143,7 @@ prompt = case name
          else File.expand_path(name)
          end
 env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
+env['HAMAGURI_DELTA_REPLAY'] = '1' if options[:delta_replay]
 env['HAMAGURI_DISPATCH_CONTROL'] = '1' if options[:dispatch_control]
 env['HAMAGURI_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 defaults = frozen ? [65536,0] : [262144,1]
@@ -148,6 +179,8 @@ if (profile = options[:profile])
       env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
     end
     env['HAMAGURI_PROFILE'] = 'decode'
+  elsif mode == 'strata-target' && profile == 'decode'
+    env['STRATA_VERIFY_PROFILE'] = '1'
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
@@ -168,6 +201,27 @@ args = case mode
                 '--repeat-penalty','1','--seed',env.fetch('HAMAGURI_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
+       when 'strata-target'
+         abort 'strata-target runs greedy decode (HAMAGURI_TEMP=0)' unless env.fetch('HAMAGURI_TEMP').to_f.zero?
+         dir = File.join(root,'build/iterate')
+         binary = File.join(dir,'strata-bin/strata')
+         checkpoint = File.basename(options[:model])
+         case checkpoint
+         when 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
+           trunk,pack = %w[trunk40.gguf pack]
+           ple = File.join(File.dirname(options[:model]),'Qwen4-35B-A3B-ngram-Q8_0.gguf')
+         when 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'
+           trunk,pack = %w[q4-trunk40.gguf q4-pack]
+           ple = options[:model].sub('00001-of-00002','00002-of-00002')
+         else abort "No prepared Strata pack for #{checkpoint}"
+         end
+         trunk = File.join(dir,trunk)
+         env.merge!('HIP_VISIBLE_DEVICES'=>'0','STRATA_OWN_DISPATCH'=>'0','STRATA_PREFILL_WARM'=>'0',
+                    'STRATA_NO_ARENA_THP'=>'1','STRATA_SPEC_T_CYCLE'=>'1')
+         [binary,'--pack',File.join(dir,pack),'--native',trunk,'--native-dense-gguf',trunk,'--ple-gguf',ple,
+          '--expert-profile',File.join(dir,'profile.bin'),'--expert-cache','auto','--prefill',options.fetch(:batch,8192).to_s,
+          '--max-context',env.fetch('HAMAGURI_CONTEXT'),'--kv','int8','--vram-reserve-mib','512',
+          '--greedy','--spec','2','--suffix-draft','0','--max-new',limit.to_s]
        when 'routes' then ['bin/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
        when 'verify' then ['bin/bench-qwen4-verifier', options[:model], prompt]
        when 'llama-dflash'
@@ -192,6 +246,9 @@ if mode == 'llama-dflash'
     llama_dflash(env,args,request,$stdout,$stderr)
     exit
   end
+elsif mode == 'strata-target' && !options[:label]
+  strata_target(env,args,options[:model],prompt,$stdout,$stderr)
+  exit
 elsif !options[:label]
   exec(env,*args,chdir:root)
 end
@@ -205,6 +262,10 @@ puts "Writing #{base}.txt and #{base}.log"
 if mode == 'llama-dflash'
   File.open(base+'.txt','w') do |out|
     File.open(base+'.log','w') { |log| llama_dflash(env,args,request,out,log) }
+  end
+elsif mode == 'strata-target'
+  File.open(base+'.txt','wb') do |out|
+    File.open(base+'.log','w') { |log| strata_target(env,args,options[:model],prompt,out,log) }
   end
 else
   abort "Benchmark failed. See #{base}.log" unless system(env,*args,chdir:root,out:base+'.txt',err:base+'.log')

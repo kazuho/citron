@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint saved,live,kh,vh,keep; } p;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+
+// Two adjacent state rows per group. Replay the same rounded decay and
+// multiply-add used by verification, using the recorded prediction error.
+void main() {
+    uint lane=gl_LocalInvocationIndex, row=gl_WorkGroupID.x*2, head=row/128;
+    uint index=row*128+lane;
+    precise vec2 state=vec2(readf(p.saved+index),readf(p.saved+index+128));
+    uint at=p.saved+p.vh*128*128;
+    for(uint t=1;t<p.keep;t++) {
+        float key=readf(at+(head%p.kh)*128+lane);
+        uint errors=at+128*p.kh, coeff=errors+128*p.vh+2*head;
+        vec2 err=vec2(readf(errors+row),readf(errors+row+1));
+        state=fma(err*key,vec2(readf(coeff)),state*readf(coeff+1));
+        at+=128*(p.kh+p.vh)+2*p.vh;
+    }
+    w[p.live+index]=floatBitsToUint(state.x);
+    w[p.live+index+128]=floatBitsToUint(state.y);
+}

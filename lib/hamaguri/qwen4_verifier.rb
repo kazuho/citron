@@ -16,8 +16,10 @@ module Hamaguri
 
     def initialize(*args, taps: [], **kwargs)
       @prefix_states = {}
+      @delta_updates = {}
       @tap_layers = taps
       super(*args, **kwargs)
+      @replay_kernel = prompt_kernel('qwen4_restore_delta') unless @delta_updates.empty?
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
 
@@ -49,9 +51,23 @@ module Hamaguri
       result
     end
 
-    def state(words)
-      live = super
-      saved = reserve(7*words)
+    def recurrent_state(width,kh,vh)
+      return super unless width==128 && ENV['HAMAGURI_DELTA_REPLAY']=='1'
+      # Prefix one is a full state. Prefixes two through seven share its
+      # base and each add a key, two coefficients per head and a row error.
+      words = width*width*vh
+      live = state(words,prefix_words:words+6*(width*(kh+vh)+2*vh))
+      @delta_updates[live] = [kh,vh]
+      live
+    end
+
+    def delta_snapshot_kernel(state)
+      @delta_updates.key?(state) ? 'qwen4_verify_delta_updates' : super
+    end
+
+    def state(words,prefix_words:7*words)
+      live = super(words)
+      saved = reserve(prefix_words)
       @prefix_states[live] = saved
       @strides[saved] = words
       live
@@ -158,7 +174,9 @@ module Hamaguri
       end
       (SAVE..PREFIX_BASE+7).each do |mode|
         Compute.check(Compute.hm_begin_extra(ctx,mode-2))
+        keep = mode-PREFIX_BASE
         regions = @copies.flat_map do |live,saved,words|
+          next [] if keep>1 && @delta_updates.key?(live)
           src,dst = if mode == SAVE
                       [live,saved]
                     elsif mode == RESTORE
@@ -168,7 +186,13 @@ module Hamaguri
                     end
           [src*4,dst*4,words*4]
         end
-        Compute.hm_local_copies(ctx,regions.pack('Q*'),@copies.size)
+        Compute.hm_local_copies(ctx,regions.pack('Q*'),regions.size/3)
+        if keep>1
+          @delta_updates.each do |live,(kh,vh)|
+            params = [@prefix_states.fetch(live),live,kh,vh,keep].pack('L*').ljust(64,"\0")
+            Compute.hm_record_grid(ctx,@replay_kernel,params,vh*64,1,1)
+          end
+        end
         # Only the explicit logits audit submits SAVE on the output head.
         Compute.hm_output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
         Compute.check(Compute.hm_finish(ctx))
