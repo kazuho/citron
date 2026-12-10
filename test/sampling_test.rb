@@ -7,9 +7,11 @@ class SamplingTest < Minitest::Test
       settings = Citron::Sampling.new(reasoning: effort)
       assert_equal effort == 'off' ? 0.8 : 0.95, settings.top_p
       assert_equal effort == 'off' ? 1.5 : 0, settings.presence_penalty
-      assert_equal [0,20,0,1], [settings.temperature,settings.top_k,settings.min_p,settings.repetition_penalty]
+      assert_equal [20,0,1], [settings.top_k,settings.min_p,settings.repetition_penalty]
+      assert_equal effort == 'off' ? 0.7 : 1.0, settings.temperature
+      assert_equal settings.temperature, Citron::Sampling.new(reasoning: effort, draft: true).temperature
     end
-    assert_equal 1, Citron::Sampling.new(reasoning: 'off', draft: true).temperature
+    assert_equal 0, Citron::Sampling.new(reasoning: 'high', draft: true, temperature: 0).temperature
     settings = Citron::Sampling.new(reasoning: 'off', temperature: 0.7, top_p: 0.9, presence_penalty: 0)
     assert_equal [0.7,0.9,false], [settings.temperature, settings.top_p, settings.penalties?]
   end

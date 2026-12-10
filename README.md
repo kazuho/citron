@@ -57,7 +57,7 @@ Use that base URL in your client. Get the model ID from `GET /v1/models` and sen
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Citron uses the top-p and presence penalty [recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4) for reasoning on or off. Temperature defaults to 0 for ordinary decoding and 1 with DFlash2.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off.
 
 Override sampling defaults with `--temperature`, `--top-p`, or `--top-k`, or set them per request. See `bin/citron --help` for all options.
 

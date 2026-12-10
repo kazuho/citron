@@ -15,7 +15,7 @@ module Citron
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
       @reasoning = reasoning
-      @temperature = Float(temperature || (draft ? 1 : 0))
+      @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
       @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
       @top_k = Integer(top_k || 20)
       @top_p = Float(top_p || (reasoning == 'off' ? 0.80 : 0.95))
