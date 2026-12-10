@@ -65,3 +65,34 @@ bin/citron --temperature 0 --draft "$draft_gguf" --model "$model" --max-output-t
 Use `--prefill-batch N` to override the automatic prompt batch width and `--seed N` for reproducible sampling. The default is 1 for ordinary generation and 42 for DFlash2 and benchmarks. Both decoders report prompt tokens, elapsed time, and input tokens/s on stderr after generation.
 
 With `--draft FILE`, use `--dflash2-width N` for the block width including the anchor (2, 4, or 8, default 8) and `--dflash2-confidence P` for the proposal confidence cutoff (0 through 1, default 0.35). Greedy DFlash2 uses adaptive verification by default. Select it explicitly with `--dflash2-adaptive` or use `--no-dflash2-adaptive` for cutoff verification. Sampled DFlash2 uses cutoff verification.
+
+## Serve the chat UI and HTTP API
+
+Set `model` to the first GGUF shard as above. Install the Ruby `webrick` gem if your Ruby installation does not include it. Prepare llama.cpp’s chat UI once, then start Citron.
+
+```sh
+rake chat_ui
+bin/citron-server --model "$model"
+```
+
+Open [the chat UI](http://127.0.0.1:8080/) in a browser. Citron serves the UI assets and runs inference on the selected GPU. Use `--host` and `--port` to change the listener. The default listener is loopback and the API accepts requests without authentication. The server also accepts `--gpu`, `--context-size` (default 256K), and `--draft` for DFlash2.
+
+Point an OpenAI-compatible client at `http://127.0.0.1:8080/v1` and use the model ID returned by `GET /v1/models`. The OpenAI Python client can discover the model and stream a response.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+model = client.models.list().data[0].id
+stream = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "What is the purpose of HTTP caching?"}],
+    max_completion_tokens=256,
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+print()
+```
+
+The server supports text chat, client-supplied function tools with automatic selection, and raw text via `POST /v1/completions`. Both completion endpoints support streaming, stop strings and token usage. Send the full message history on each chat request. The server processes one generation at a time and rebuilds GPU state per request, including prompt prefill.

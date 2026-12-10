@@ -7,39 +7,54 @@ module Citron
 
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
+      text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
+      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
+      start = clock
+      model = GGUF.new(path)
+      capacity = context_size || 262_144
+      validate_model(model, capacity)
+      vocab = Vocab.open(path)
+      ids = Vocab.tokens(vocab, sampling.format_prompt(text))
+      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft,
+               seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
+               dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
+        STDOUT.write(Vocab.piece(vocab,id))
+        STDOUT.flush
+      end
+    ensure
+      Vocab.close(vocab) if vocab
+    end
+
+    def validate_model(model, capacity)
+      raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
+      maximum = model.metadata.fetch('qwen4exp.context_length')
+      raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
+    end
+
+    def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, seed: draft ? 42 : 1,
+                 gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
+                 dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
       width = dflash2_width || 8
       confidence = dflash2_confidence || 0.35
-      text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
-      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       adaptive = dflash2_adaptive.nil? ? sampling.temperature.zero? : dflash2_adaptive
       raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
       raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.temperature.zero?
       raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
-      start = clock
-      model = GGUF.new(path)
-      raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
-      capacity = context_size || 262_144
-      maximum = model.metadata.fetch('qwen4exp.context_length')
-      raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
-      vocab = Vocab.open(path)
-      ids = Vocab.tokens(vocab, sampling.format_prompt(text))
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft)
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index: gpu_index, width: width, confidence: confidence, adaptive: adaptive)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index: gpu_index, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index, &emit)
       end
-    ensure
-      Vocab.close(vocab) if vocab
     end
 
     private
@@ -136,8 +151,7 @@ module Citron
             id = sampling.sample(row,rng)
           end
           break if Vocab.eog?(vocab,id)
-          STDOUT.write(Vocab.piece(vocab,id))
-          STDOUT.flush
+          yield id
           last = clock
           first ||= last
           generated += 1
@@ -199,8 +213,7 @@ module Citron
           elapsed = Hash.new(0.0)
           emit = lambda do |id|
             break false if Vocab.eog?(vocab,id)
-            STDOUT.write(Vocab.piece(vocab,id))
-            STDOUT.flush
+            yield id
             emitted += 1
             emitted<limit
           end

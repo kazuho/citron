@@ -28,6 +28,20 @@ task shaders: :submodule do
   sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
 end
 
+desc 'Prepare the bundled llama.cpp chat UI for citron-server'
+task chat_ui: :submodule do
+  src = File.expand_path(LLAMA_SRC)
+  dest = File.expand_path('build/citron-ui')
+  mkdir_p dest
+  Dir.chdir(src) do
+    sh 'cmake', "-DLLAMA_SOURCE_DIR=#{src}", "-DUI_SOURCE_DIR=#{src}/ui/apps/chat",
+       "-DUI_BINARY_DIR=#{dest}", '-DHF_BUCKET=ggml-org/llama-ui', '-DHF_ENABLED=ON',
+       '-P', "#{src}/scripts/ui-assets.cmake"
+  end
+  abort 'Chat UI unavailable. Build ui/apps/chat/dist in deps/llama.cpp or retry rake chat_ui.' unless
+    [dest, "#{src}/ui/apps/chat"].any? { |dir| File.file?("#{dir}/dist/index.html") }
+end
+
 desc 'Build Citron'
 task compile: [:native, :shaders]
 task default: :compile

@@ -1,0 +1,108 @@
+require 'minitest/autorun'
+require 'stringio'
+require_relative '../lib/citron/server'
+
+class ServerTest < Minitest::Test
+  Request = Struct.new(:path,:request_method,:body) do
+    def [](name) = (name == 'content-type' ? 'application/json' : nil)
+  end
+  Response = Struct.new(:status,:body,:chunked) do
+    def []=(key,value)
+      (@headers ||= {})[key] = value
+    end
+  end
+
+  def setup
+    @server = Citron::Server.allocate
+    @server.instance_variable_set(:@capacity, 128)
+    @server.instance_variable_set(:@name, 'test-model')
+    @server.instance_variable_set(:@slot, Mutex.new)
+  end
+
+  def request(data, path = '/v1/chat/completions', pieces: [])
+    res = Response.new(200)
+    req = Request.new(path, 'POST', JSON.generate(data))
+    Citron::Vocab.stub(:tokens,[11,12]) do
+      Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
+        Citron::Generation.stub(:generate, ->(*, **, &emit) { pieces.each_index(&emit) }) do
+          @server.handle(req,res)
+          if res.chunked
+            io = StringIO.new
+            res.body.call(io)
+            res.body = io.string
+          end
+        end
+      end
+    end
+    [res.status,res.body]
+  end
+
+  def test_stop_across_utf8_and_token_boundaries
+    status, body = request({messages: [{role:'user',content:'Hi'}], stop:['STOP','END']},
+                           pieces: ["\xe2".b,"\x82\xacST".b,'OP and more','unseen'])
+    assert_equal 200,status
+    reply = JSON.parse(body)
+    assert_equal '€',reply.dig('choices',0,'message','content')
+    assert_equal 'stop',reply.dig('choices',0,'finish_reason')
+    assert_equal 3,reply.dig('usage','completion_tokens')
+  end
+
+  def test_chat_stream
+    _, body = request({messages:[{role:'user',content:'Hi'}], max_completion_tokens:2,
+                       stream:true, stream_options:{include_usage:true}}, pieces:%w[a b])
+    frames = body.split("\n\n").map { |line| line.delete_prefix('data: ') }
+    assert_equal '[DONE]',frames.pop
+    frames.map! { |f| JSON.parse(f) }
+    assert_equal ['assistant','a','b'], frames.take(3).map { |f| f.dig('choices',0,'delta').values.first }
+    assert_equal 'length',frames[-2].dig('choices',0,'finish_reason')
+    assert_equal 4,frames.last.dig('usage','total_tokens')
+    assert_equal 1,frames.map { |f| f['id'] }.uniq.size
+  end
+
+  def test_prompt_and_function_call
+    schema = {type:'function',function:{name:'stock',parameters:{properties:{sku:{type:'string'},n:{type:'integer'}}}}}
+    tool = JSON.parse(JSON.generate(schema))
+    turns = [{'role'=>'developer','content'=>'Use stock.'},{'role'=>'user','content'=>[{'type'=>'text','text'=>'007'}]}]
+    chat = Citron::Chat.new(turns,[tool],'auto')
+    call = chat.parse_call("<function=stock>\n<parameter=sku>\n007\n</parameter>\n<parameter=n>\n4\n</parameter>\n</function>")
+    assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
+    turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
+    turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
+    prompt = chat.prompt(Citron::Sampling.new(reasoning:'off'))
+    assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
+    assert_includes prompt,"<parameter=sku>\n007\n</parameter>"
+    assert_includes prompt,"<|im_start|>tool\nready\n<|im_end|>"
+  end
+
+  def test_streamed_tool_call_uses_openai_delta
+    @server.instance_variable_set(:@tool_start, 0)
+    @server.instance_variable_set(:@tool_end, 2)
+    data = {messages:[{role:'user',content:'Look it up.'}], stream:true,
+            tools:[{type:'function',function:{name:'lookup'}}]}
+    status, body = request(data, pieces:['',"<function=lookup>\n</function>",''])
+    assert_equal 200,status
+    events = body.scan(/^data: (\{.*\})$/).flatten.map { |line| JSON.parse(line) }
+    call = events.fetch(1).dig('choices',0,'delta','tool_calls',0)
+    assert_equal 0,call.fetch('index')
+    assert_equal 'lookup',call.dig('function','name')
+    assert_equal '{}',call.dig('function','arguments')
+    assert_equal 'tool_calls',events.last.dig('choices',0,'finish_reason')
+  end
+
+  def test_ui_pre_encode_never_generates_a_continuation
+    _, body = request({messages:[{role:'user',content:'Hello'}], n_predict:0}, pieces:['unused'])
+    reply = JSON.parse(body)
+    assert_equal 0,reply.dig('usage','completion_tokens')
+    assert_equal '',reply.dig('choices',0,'message','content')
+  end
+
+  def test_rejects_bad_requests_before_streaming
+    [{messages:[]},{messages:[{role:'user',content:7}]},{prompt:'x',max_tokens:0}].each do |data|
+      status,body = request(data.merge(stream:true), data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions')
+      assert_equal 400,status
+      assert_equal 'invalid_request_error',JSON.parse(body).dig('error','type')
+    end
+    status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
+    assert_equal 404,status
+  end
+end

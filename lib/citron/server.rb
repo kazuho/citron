@@ -1,0 +1,261 @@
+require 'json'
+require 'securerandom'
+require 'webrick'
+require_relative '../citron'
+require_relative 'chat'
+
+module Citron
+  class Server
+    # Token pieces can split a UTF-8 character or a requested stop sequence.
+    # Hold the unfinished suffix until the next token or end of generation.
+    class Output
+      def initialize(stops, &emit)
+        @stops, @emit = stops, emit
+        @decoder = Encoding::Converter.new('UTF-8', 'UTF-16LE', invalid: :replace, undef: :replace)
+        @pending = +''
+      end
+
+      def write(bytes)
+        @pending << @decoder.convert(bytes).encode('UTF-8')
+        if (at = @stops.filter_map { |s| @pending.index(s) }.min)
+          @emit.call(@pending[0,at]) if at.positive?
+          return false
+        end
+        keep = @stops.map do |s|
+          [s.size-1, @pending.size].min.downto(1).find { |n| @pending.end_with?(s[0,n]) } || 0
+        end.max || 0
+        n = @pending.size - keep
+        @emit.call(@pending.slice!(0,n)) if n.positive?
+        true
+      end
+
+      def finish
+        @pending << @decoder.finish.encode('UTF-8')
+        @emit.call(@pending) unless @pending.empty?
+      end
+    end
+
+    UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
+    SAMPLE_FIELDS = %w[temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+
+    def initialize(path, context_size:, draft: nil, gpu_index: nil)
+      @model = GGUF.new(path)
+      @capacity = context_size
+      Generation.validate_model(@model, @capacity)
+      @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @draft, @gpu_index = draft, gpu_index
+      @vocab = Vocab.open(path)
+      @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+      @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      @slot = Mutex.new
+      @created = Time.now.to_i
+    end
+
+    def close
+      Vocab.close(@vocab)
+    end
+
+    def http(host, port, ui)
+      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+        DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
+          'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+      %w[/v1 /props /slots /health /tools].each do |prefix|
+        server.mount_proc(prefix) { |req,res| handle(req,res) }
+      end
+      server
+    end
+
+    def handle(req, res)
+      res['Content-Type'] = 'application/json'
+      route = req.path
+      method = req.request_method
+      model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
+      result = case route
+               when '/health' then {status: 'ok'}
+               when '/props' then properties
+               when '/tools' then []
+               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/v1/models' then {object: 'list', data: [model]}
+               when "/v1/models/#{@name}" then model
+               when '/v1/chat/completions', '/v1/completions'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
+                 data = JSON.parse(req.body.to_s)
+                 raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+                 return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+                 return completion(res, data, route == '/v1/chat/completions')
+               else return error(res, 404, 'Unknown endpoint')
+               end
+      return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
+      res.body = JSON.generate(result)
+    rescue JSON::ParserError
+      error(res, 400, 'Invalid JSON')
+    rescue ArgumentError => e
+      error(res, 400, e.message)
+    rescue StandardError => e
+      warn "citron-server: #{e.full_message}"
+      error(res, 500, 'Inference failed')
+    end
+
+    private
+
+    def properties
+      defaults = Sampling.new(reasoning: 'off', draft: @draft)
+      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+       modalities: {vision: false, audio: false, video: false},
+       chat_template: @model.metadata['tokenizer.chat_template'],
+       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
+       default_generation_settings: {n_ctx: @capacity, params: {temperature: defaults.temperature,
+         top_k: defaults.top_k, top_p: defaults.top_p, min_p: defaults.min_p,
+         presence_penalty: defaults.presence_penalty, repeat_penalty: defaults.repetition_penalty}}}
+    end
+
+    def error(res, status, message, code = nil)
+      res.status = status
+      res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
+    end
+
+    def completion(res, data, chat)
+      raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
+      if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
+        raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
+      end
+      if data['continue_final_message'] || data['add_generation_prompt'] == false
+        raise ArgumentError, 'continuing a partial assistant message is unsupported'
+      end
+      raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
+      raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
+      stream = data.fetch('stream',false)
+      raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
+      options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
+      options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
+      raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
+      raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
+      if chat
+        kwargs = data.fetch('chat_template_kwargs', {})
+        raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+        effort = data['reasoning_effort'] || (kwargs['enable_thinking'] ? 'high' : 'off')
+      end
+      sampling = Sampling.new(reasoning: effort, draft: @draft, **options)
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+      text = chat ? conversation.prompt(sampling) : data['prompt']
+      raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+      ids = Vocab.tokens(@vocab, text)
+      room = @capacity - ids.length
+      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
+      limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', room) } }
+      limit = room if limit == -1 && !data.key?('max_completion_tokens')
+      raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
+      limit = [room, limit].min
+      seed = data.fetch('seed', @draft ? 42 : 1)
+      raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      stops = data['stop'] || []
+      stops = [stops] if stops.is_a?(String)
+      raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
+      stream_options = data.fetch('stream_options', {})
+      raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
+
+      base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
+              object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
+      generate = proc do |&emit|
+        # The UI sends n_predict=0 to warm a prefix. Citron currently keeps no KV state between requests.
+        next ['length', {prompt_tokens: ids.size, completion_tokens: 0, total_tokens: ids.size}] if pre_encode
+        @slot.synchronize do
+          run_completion(ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', &emit)
+        end
+      end
+      if stream
+        stream_response(res, base, chat, stream_options['include_usage'], generate)
+      else
+        complete_response(res, base, chat, generate)
+      end
+    end
+
+    def stream_response(res, base, chat, include_usage, generate)
+      res['Content-Type'] = 'text/event-stream'
+      res['Cache-Control'] = 'no-cache'
+      res.chunked = true
+      res.body = proc do |socket|
+        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        chunk = lambda do |field, value, finish|
+          choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
+          send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: finish)]))
+        end
+        chunk.call(:role, 'assistant', nil) if chat
+        reason, usage = generate.call { |field,value| chunk.call(field, value, nil) }
+        chunk.call(nil,nil,reason)
+        send_event.call(base.merge(choices: [], usage: usage)) if include_usage
+        socket.write("data: [DONE]\n\n")
+      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+        # Closing the browser stream unwinds the active GPU request.
+      rescue StandardError => e
+        warn "citron-server: #{e.full_message}"
+        send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+        socket.write("data: [DONE]\n\n")
+      end
+    end
+
+    def complete_response(res, base, chat, generate)
+      message = {role: 'assistant', content: +''}
+      reason, usage = generate.call do |field,value|
+        if field == :tool_calls
+          (message[field] ||= []).concat(value.map { |call| call.reject { |key,_| key == :index } })
+        else
+          (message[field] ||= +'') << value
+        end
+      end
+      message[:content] = nil if message[:tool_calls] && message[:content].empty?
+      choice = chat ? {message: message} : {text: message[:content]}
+      res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage))
+    end
+
+    def run_completion(ids, limit, seed, sampling, stops, conversation, thinking)
+      count = 0
+      field = thinking ? :reasoning_content : :content
+      emit = proc { |s| yield field,s }
+      output = Output.new(stops, &emit)
+      call_bytes = nil
+      calls = 0
+      reason = catch(:stop) do
+        Generation.generate(@model, @vocab, ids, limit, sampling: sampling, capacity: @capacity,
+                            seed: seed, draft: @draft, gpu_index: @gpu_index) do |id|
+          count += 1
+          if call_bytes && id == @tool_end
+            body = call_bytes.force_encoding('UTF-8').scrub
+            if (call = conversation.parse_call(body))
+              yield :tool_calls, [call.merge(index: calls)]
+              calls += 1
+            else
+              throw :stop, 'stop' unless output.write("<tool_call>#{body}</tool_call>")
+            end
+            call_bytes = nil
+          elsif call_bytes
+            call_bytes << Vocab.piece(@vocab,id)
+          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
+            output.finish
+            output = Output.new(stops, &emit)
+            call_bytes = +''.b
+          elsif thinking && id == @end_thinking
+            output.finish
+            field = :content
+            thinking = false
+            output = Output.new(stops, &emit)
+          else
+            throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
+          end
+        end
+        throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
+        output.finish
+        if count == limit
+          'length'
+        elsif calls.positive?
+          'tool_calls'
+        else
+          'stop'
+        end
+      end
+      [reason, {prompt_tokens: ids.size, completion_tokens: count, total_tokens: ids.size + count}]
+    end
+  end
+end

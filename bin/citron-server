@@ -1,0 +1,33 @@
+#!/usr/bin/env ruby
+require 'optparse'
+
+options = {host: '127.0.0.1', port: 8080, context_size: 262_144}
+parser = OptionParser.new do |o|
+  o.banner = 'Usage: citron-server --model PATH [options]'
+  o.on('--model PATH', 'Target GGUF (first shard)') { |v| options[:model] = v }
+  o.on('--draft FILE', 'Use a Q8 DFlash2 drafter') { |v| options[:draft] = v }
+  o.on('--host ADDRESS', 'Listen address (default 127.0.0.1)') { |v| options[:host] = v }
+  o.on('--port N', Integer, 'Listen port (default 8080)') { |v| options[:port] = v }
+  o.on('--context-size N', Integer, 'Context capacity (default 262144)') { |v| options[:context_size] = v }
+  o.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') { |v| options[:gpu_index] = v }
+end
+begin
+  parser.parse!
+  abort parser.to_s unless options[:model] && ARGV.empty?
+  abort 'port must be between 1 and 65535' unless options[:port].between?(1, 65535)
+  abort 'GPU index must be nonnegative' if options[:gpu_index]&.negative?
+  abort 'draft file not found' if options[:draft] && !File.file?(options[:draft])
+  require_relative '../lib/citron/server'
+  ui = Citron::Server::UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
+  abort 'Build the llama.cpp chat UI with rake chat_ui' unless ui
+  model, host, port = %i[model host port].map { |key| options.delete(key) }
+  app = Citron::Server.new(model, **options)
+  server = app.http(host, port, ui)
+  %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
+  warn "Citron chat UI at http://#{host}:#{port}/"
+  server.start
+rescue OptionParser::ParseError, ArgumentError, SystemCallError => e
+  abort e.message
+ensure
+  app&.close
+end
