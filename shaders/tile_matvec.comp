@@ -114,6 +114,12 @@ void main() {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
             float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
             if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
+            // The LangFix output-head variant uses these two expert-only
+            // operands for the packed class map and per-position bias.
+            if((first_format&2048u)!=0) {
+                uint cls=bitfieldExtract(w[p.ids+row/4],int(row%4)*8,8);
+                v+=uintBitsToFloat(w[p.first_stride+18*output_row+cls]);
+            }
             w[p.outvec+output_row*p.rows+row]=floatBitsToUint(v);
         }
     }

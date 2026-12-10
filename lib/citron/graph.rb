@@ -37,7 +37,7 @@ module Citron
       if logits
         @output_size = model.tensors.fetch('output.weight').dims.last
         @layer = nil
-        @output = matrix('output', head_input(@output))
+        @output = output_projection(head_input(@output))
         select_output(greedy)
       end
       build_prompt_schedule if @batch > 1
@@ -276,7 +276,7 @@ module Citron
       [@variants[[first,second]] ||= KERNELS.size + @variants.size, rows/4]
     end
 
-    def fused_projection(x, first, second: nil, residual: 0)
+    def fused_projection(x, first, second: nil, residual: 0, extra: [])
       offset, t = first
       cols, rows = t.dims
       raise 'unsupported projection dimensions' unless cols % 256 == 0 && rows % 4 == 0 && rows/4 <= 65535
@@ -294,13 +294,15 @@ module Citron
       end
       kernel, groups = projection_layout(cols, rows, *formats)
       y = alloc(rows)
-      record(kernel, groups, x, qx, y, cols, offset, other, residual, 0, @table_offset, rows)
+      record(kernel, groups, x, qx, y, cols, offset, other, residual, 0, @table_offset, rows, *extra)
       y
     end
 
     def matrix(name, x)
       fused_projection(x, weight(name + '.weight'))
     end
+
+    def output_projection(x) = matrix('output', x)
 
     def record(kernel, groups, *args)
       @dispatches << [kernel, groups, args + Array.new(16 - args.size, 0)]

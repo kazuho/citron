@@ -194,17 +194,17 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, lifetime: nil, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,candidates:candidates,sampling:sampling)
+        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates,sampling:sampling)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }

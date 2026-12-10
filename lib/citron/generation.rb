@@ -5,7 +5,7 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, sampling: nil,
+    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
@@ -15,7 +15,7 @@ module Citron
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
-      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft,
+      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
@@ -31,7 +31,7 @@ module Citron
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
-    def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, seed: draft ? 42 : 1,
+    def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
@@ -52,9 +52,9 @@ module Citron
       limit = [limit || capacity, available].min
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft)
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index: gpu_index, width: width, confidence: confidence, adaptive: adaptive, &emit)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, width: width, confidence: confidence, adaptive: adaptive, &emit)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index, &emit)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, &emit)
       end
     end
 
@@ -81,14 +81,14 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index:)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -177,13 +177,13 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index:, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, width:, confidence:, adaptive:)
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock

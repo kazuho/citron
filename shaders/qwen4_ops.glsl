@@ -326,6 +326,44 @@ void cache_write_pair() {
     }
 }
 void qwen4_op() {
+    if(p.op==43) {
+        // One workgroup per language projects the float input to the LM head.
+        float dot_product=0.0;
+        for(uint i=lane;i<2048;i+=64)
+            dot_product+=readf(p.a+i)*readf(p.b+row*2048+i);
+        float score=sum64(dot_product);
+        if(lane==0) put(p.c+row,score+readf(p.b+30*2048+row));
+        return;
+    }
+    if(p.op==44) {
+        // One workgroup per output position. The 18 unique rows of A share
+        // a softmax and the maximum probability used by the confidence gate.
+        if(lane<30) scratch[lane]=readf(p.a+lane);
+        barrier();
+        float peak=scratch[0];
+        for(uint i=1;i<30;i++) peak=max(peak,scratch[i]);
+        float prob=lane<30 ? exp(scratch[lane]-peak) : 0.0;
+        barrier();
+        float total=sum64(prob);
+        if(lane<30) scratch[lane]=prob/total;
+        barrier();
+        if(lane<18) {
+            uint gate=p.b+18*30;
+            float pm=scratch[0];
+            for(uint i=1;i<30;i++) pm=max(pm,scratch[i]);
+            float g=clamp((pm-readf(gate+1))/(readf(gate+2)-readf(gate+1)),0.0,1.0);
+            float threshold=min(pm,readf(gate+3));
+            float full=0.0, agreed=-1.0/0.0, largest=-1.0/0.0;
+            for(uint i=0;i<30;i++) {
+                float a=readf(p.b+lane*30+i);
+                full+=scratch[i]*a;
+                largest=max(largest,a);
+                if(scratch[i]>=threshold) agreed=max(agreed,a);
+            }
+            put(p.c+lane,readf(gate)*mix(largest>=0.0 ? agreed : 0.0,full,g));
+        }
+        return;
+    }
     if(p.op==42) {
         // Each recent token occurs in exactly one lane. Apply penalties before
         // the full-vocabulary argmax or top-k reduction.

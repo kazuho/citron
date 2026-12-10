@@ -10,6 +10,7 @@ gpu_index = nil
 listen = false
 server_options = {}
 draft = nil
+langfix = false
 generation_options = {}
 request_defaults = {}
 parser = OptionParser.new do |opts|
@@ -37,6 +38,7 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
+  opts.on('--langfix', 'Apply LangFix v4 language correction (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
@@ -84,14 +86,14 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, max_output_tokens: limit, **request_defaults, **server_options) do |server|
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, **request_defaults, **generation_options)
+                           draft: draft, langfix: langfix, **request_defaults, **generation_options)
   end
 rescue Interrupt
   exit 130

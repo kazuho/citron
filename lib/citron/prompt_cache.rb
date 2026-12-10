@@ -9,7 +9,8 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    def initialize(model, vocab, capacity, draft: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+      @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
@@ -101,7 +102,7 @@ module Citron
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,candidates:candidates,sampling:sampling,
+      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
         @target = target

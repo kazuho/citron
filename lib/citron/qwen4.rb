@@ -26,7 +26,7 @@ module Citron
       tokens < 4096 ? 32 : default
     end
 
-    def initialize(*args, candidates: 0, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -40,6 +40,7 @@ module Citron
       @combined_norm = {}
       @prefill_mix = {}
       @q8_mix_weights = {}.compare_by_identity
+      @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates
       @sampling = sampling
@@ -96,8 +97,10 @@ module Citron
     def tile_formats = TILES
 
     HALF_PLANES = 15
+    LANGFIX_HEAD = 2048 # specialization bit in tile_matvec
     def projection_format(tensor)
       cols,rows = tensor.dims
+      return super | LANGFIX_HEAD if @langfix && tensor.name == 'output.weight'
       return super unless @batch >= 64 && tensor.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0
       (@half_planes ||= {})[tensor.name] = true
       HALF_PLANES
@@ -168,7 +171,8 @@ module Citron
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2]
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+      43=>[1,3], 44=>[1,3]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -354,6 +358,28 @@ module Citron
       y
     end
 
+    def output_projection(x)
+      return super unless @use_langfix
+      unless @emb == 2048 && @output_size == 248320 && @model.metadata['tokenizer.ggml.pre'] == 'qwen4'
+        raise ArgumentError, '--langfix requires the Qwen4 v4 probe dimensions and vocabulary'
+      end
+
+      @langfix = File.binread(File.expand_path('../../build/langfix.bin', __dir__))
+      penalties_offset = 30*@emb + 30 # D and b precede the class table
+      ids_offset = penalties_offset + 18*30 + 4
+      raise 'invalid LangFix table size' unless @langfix.bytesize == 4*ids_offset + @output_size
+      @langfix_base = reserve(@langfix.bytesize/4)
+      scores, bias = alloc(30), alloc(18)
+      record(0, 30, 43, x, @langfix_base, scores)
+      record(0, 1, 44, scores, @langfix_base + penalties_offset, bias)
+      fused_projection(x, weight('output.weight'), extra: [@langfix_base + ids_offset, bias])
+    end
+
+    def upload_extra_parameters(arena)
+      super
+      arena[@langfix_base*4, @langfix.bytesize] = @langfix if @langfix
+    end
+
     def schedule_projection(kernel, groups, args)
       if @short_kernels.key?(kernel)
         @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
@@ -374,6 +400,7 @@ module Citron
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
           return
         end
+        return super if (first & LANGFIX_HEAD) != 0
         # The hyperconnection has 256 low-rank channels and four injection gates.
         if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260

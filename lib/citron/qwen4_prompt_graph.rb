@@ -71,6 +71,7 @@ module Citron
     end
 
     def upload_extra_parameters(arena)
+      super
       @tails&.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
     end
 

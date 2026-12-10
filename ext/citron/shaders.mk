@@ -6,7 +6,10 @@ build:
 	mkdir -p $@
 
 LLAMA_SRC = deps/llama.cpp
-all: build/iq-tables.bin
+all: build/iq-tables.bin build/langfix.bin
+
+build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citron/langfix.rb | build
+	ruby ext/citron/langfix.rb $< $@
 
 build/iq-tables: ext/citron/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
 	$(CC) $(CFLAGS) -I$(LLAMA_SRC)/ggml/src $< -o $@

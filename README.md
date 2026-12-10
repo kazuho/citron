@@ -13,7 +13,7 @@ At commit `5caf6c4`, Citron achieved the following throughput (tokens/s) with 65
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, and SPIR-V Tools. The chat UI also requires the Ruby `webrick` gem.
+Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
 
 From the checkout, build Citron with the following commands:
 
@@ -61,6 +61,8 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off.
 
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
+
+Use `--langfix` to enable the optional correction for unintended language switching. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
 
 See `bin/citron --help` for all options.
 
