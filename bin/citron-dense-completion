@@ -1,0 +1,114 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/qwen35'
+
+require_relative '../lib/citron/vocab'
+
+# Keep the Vulkan contexts alive together and release each on block exit.
+def with_groups(groups, last_prompt_lane, active = [], &work)
+  return yield(active) if active.size == groups.size
+  group = groups.fetch(active.size)
+  previous = [active.last[1], active.last[0].output] unless active.empty?
+  final = active.size == groups.size - 1
+  group.run(last_prompt_lane: final ? last_prompt_lane : nil, resident: true, previous: previous, readback: final) do |ctx, arena, device|
+    warn device if active.empty?
+    with_groups(groups, last_prompt_lane, active + [[group, ctx, arena]], &work)
+  end
+end
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+abort "usage: #{$0} MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
+path, prompt, limit = ARGV
+limit = Integer(limit)
+abort 'expected a positive generation limit' unless limit.positive?
+start = clock
+model = Citron::GGUF.new(path)
+abort 'expected qwen35' unless model.metadata['general.architecture'] == 'qwen35'
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+  capacity = ids.size + limit
+  abort 'prompt and output exceed context length' if capacity > model.metadata.fetch('qwen35.context_length')
+  n_layers = model.metadata.fetch('qwen35.block_count') - model.metadata.fetch('qwen35.nextn_predict_layers', 0)
+  embedding = model.tensors.fetch('token_embd.weight')
+  # Round to a projection tile. The final batch masks its unused positions.
+  batch = if ids.size >= 64
+            [((ids.size + 63) / 64) * 64, 512].min
+          else
+            [ids.size, 24].min
+          end
+  if ENV['CITRON_PREFILL_BATCH']
+    batch = Integer(ENV['CITRON_PREFILL_BATCH']).clamp(1, 512)
+  end
+  graphs = (0...n_layers).step(4).map do |l|
+    Citron::Qwen35.new(model, l...[l+4,n_layers].min, capacity, batch: batch)
+  end
+  graphs << Citron::Qwen35.new(model, [], capacity, logits: true, greedy: true)
+  last_prompt_lane = (ids.size-1) % batch if batch > 1
+  with_groups(graphs, last_prompt_lane) do |active|
+    ready = clock
+    warn "ready after %.3f s, %d prompt tokens, prefill batch %d" % [ready-start, ids.size, batch]
+    chain = active.map { |_,ctx,_| ctx }
+    generated = 0
+    first = last_emitted = nil
+    STDOUT.binmode
+    File.open(path, 'rb') do |io|
+      pos = 0
+      while batch > 1 && pos < ids.size
+        count = [batch, ids.size-pos].min
+        hidden = ids.slice(pos, batch).map { |id| Citron::Weights.embedding(io, embedding, id) }.join
+        hidden << "\0" * ((batch-count)*embedding.dims.first*4)
+        active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
+        # Duplicate positions mark inactive lanes in the final batch.
+        positions = ((pos...pos+count).to_a + [pos+count-1]*(batch-count)).pack('L<*')
+        active[0...-1].each { |graph, _, arena| arena[graph.position * 4, positions.bytesize] = positions }
+        Citron::Compute.check(Citron::Compute.run_chain(chain, pos + count == ids.size ? active.size : active.size-1, 1))
+        pos += count
+        if ENV['CITRON_PROGRESS'] && pos / 2048 != (pos-count) / 2048
+          warn "prefill %d/%d, %.1f s" % [pos, ids.size, clock-ready]
+        end
+      end
+      if ENV['CITRON_PROFILE_PROMPT'] && pos > 0
+        totals = Hash.new(0.0)
+        active[0...-1].each { |graph, ctx, _| graph.prompt_times(ctx).each { |k,v| totals[k] += v } }
+        totals.sort_by { |_,ms| -ms }.each { |k,ms| warn "last batch %-24s %8.3f ms" % [k,ms] }
+      end
+      id = ids[pos]
+      loop do
+        if id
+          hidden = Citron::Weights.embedding(io, embedding, id)
+          active.first.last[graphs.first.input * 4, hidden.bytesize] = hidden
+          position = [pos].pack('L<')
+          active.each { |graph, _, arena| arena[graph.position * 4, 4] = position }
+          count = pos < ids.size-1 ? active.size-1 : active.size
+          Citron::Compute.check(Citron::Compute.run_chain(chain, count, 0))
+          pos += 1
+          if pos < ids.size
+            id = ids[pos]
+            next
+          end
+        end
+        id = active.last.last[graphs.last.output * 4, 4].unpack1('L<')
+        break if Citron::Vocab.eog?(vocab,id)
+        STDOUT.write(Citron::Vocab.piece(vocab,id))
+        STDOUT.flush
+        last_emitted = clock
+        first ||= last_emitted
+        generated += 1
+        break if generated == limit
+      end
+    end
+    done = clock
+    if ENV['CITRON_PROFILE']
+      totals = Hash.new(0.0)
+      active.each { |graph, ctx, _| graph.gpu_times(ctx).each { |k,v| totals[k] += v } }
+      totals.sort_by { |_,ms| -ms }.each { |k,ms| warn "last token %-22s %8.3f ms" % [k,ms] }
+    end
+    warn "generated %d tokens, elapsed %.3f s from ready, %.3f s including load" % [generated, done-ready, done-start]
+    if first
+      warn "first token %.3f s from ready, %.3f s including load" % [first-ready, first-start]
+      warn "decode %.3f emitted tokens/s after first token" % ((generated-1)/(last_emitted-first)) if generated > 1
+    end
+  end
+ensure
+  Citron::Vocab.close(vocab)
+end

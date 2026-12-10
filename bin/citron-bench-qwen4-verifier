@@ -1,0 +1,88 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/qwen4_verifier'
+require 'digest'
+$stdout.sync = true
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+def median(xs) = xs.sort[xs.size/2]
+
+abort "usage: #{$0} MODEL.gguf PROMPT.txt" unless ARGV.size == 2
+path,prompt = ARGV
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab,File.binread(prompt))
+  suffix = Citron::Vocab.tokens(vocab,"HTTP/2 flow control applies to both stream and connection windows. " * 40)
+ensure
+  Citron::Vocab.close(vocab)
+end
+capacity = Integer(ENV.fetch('CITRON_CONTEXT',262144))
+batch = Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
+widths = (1..8).to_a
+cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
+reference = []
+Citron::Qwen4Verifier.open(model,capacity,batch:batch,split_ffn:true) do |v|
+  puts v.device
+  start = clock
+  v.prefill(ids)
+  secs = clock-start
+  puts "prefill %d tokens, %.3f s, %.2f tokens/s" % [ids.size,secs,ids.size/secs]
+  offset = 0
+  cases.each do |width,keep|
+    rows = []
+    keep.times { |i| rows << v.step(suffix[offset+i]) }
+    next_row = v.step(suffix[offset+keep])
+    reference << [rows,next_row,Digest::SHA256.digest(v.audit_logits)]
+    offset += keep+1
+  end
+end
+Citron::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
+  v.prefill(ids)
+  widths.each do |width|
+    tokens = suffix.first(width)
+    times = Array.new(13) do
+      start = clock
+      v.verify(tokens)
+      verified = clock
+      v.commit(0)
+      [1000*(verified-start),1000*(clock-verified)]
+    end.drop(2)
+    verify,restore = times.transpose.map { |xs| median(xs) }
+    puts "width %d checkpoint + verification %.3f ms, restore %.3f ms, all-accepted ceiling %.2f tokens/s" %
+      [width,verify,restore,width*1000/verify]
+    if ENV['CITRON_PROFILE_VERIFY_WIDTH'] == width.to_s
+      v.verification_times(width).sort_by { |_,ms| -ms }.each do |name,ms|
+        puts 'width %d %-28s %7.3f ms' % [width,name,ms]
+      end
+    end
+  end
+  offset = 0
+  partial_ms = []
+  cases.each_with_index do |(width,keep),n|
+    expected,next_row,digest = reference[n]
+    # Deliberately make the rejected suffix different from the subsequent replay.
+    candidates = suffix.slice(offset,keep) + suffix.slice(offset+32,width-keep)
+    rows = v.verify(candidates)
+    abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
+    t = clock
+    defer = n.odd?
+    v.commit(keep,defer:defer)
+    partial_ms << 1000*(clock-t) if !defer && keep.positive? && keep<width
+    abort 'position mismatch' unless v.position == ids.size+offset+keep
+    row = v.step(suffix[offset+keep])
+    abort "rollback mismatch at width #{width}, keep #{keep}" unless row==next_row && Digest::SHA256.digest(v.audit_logits)==digest
+    offset += keep+1
+  end
+  puts "partial accepted-prefix restore median %.3f ms" % median(partial_ms)
+  steps = suffix.first(21).map do |id|
+    start = clock
+    v.step(id)
+    1000*(clock-start)
+  end
+  puts "ordinary scalar step %.3f ms, active packed weights %.3f GB, effective weight read %.1f GB/s" %
+    [median(steps),v.active_weight_bytes/1e9,v.active_weight_bytes/median(steps)/1e6]
+  compact = v.active_weight_bytes(gguf:true)
+  puts "active GGUF weights %.3f GB/token, GPU packing adds %.3f GB/token" %
+    [compact/1e9,(v.active_weight_bytes-compact)/1e9]
+  puts "#{cases.size} accepted-prefix cases matched sequential candidate rows and full next-token logits"
+end

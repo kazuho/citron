@@ -1,0 +1,335 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/compute'
+
+# Independent cutoff, tie, boundary and partial-pool checks for Qwen4's GPU selector.
+vk = Citron::Compute
+keep = 512
+rng = Random.new(17)
+scores = Array.new(13301) { rng.rand(1500).to_f }
+sel, last, position = scores.size, scores.size + keep + 1, scores.size + keep + 2
+tiles = (scores.size+511)/512
+bins = position+1
+ranked = bins+tiles*256
+tiles256 = (scores.size+255)/256
+prompt_sel = ranked+1+2*tiles256
+prompt_last = prompt_sel+keep+1
+vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  name = vk.device_name(ctx).to_s
+  abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
+  puts name
+  code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
+  vk.check(vk.add_kernel(ctx, code, code.bytesize))
+  prompt_code = File.binread(File.expand_path('../build/qwen4_cutoff_prompt.spv', __dir__))
+  vk.check(vk.add_kernel(ctx, prompt_code, prompt_code.bytesize))
+  vk.record(ctx,0,[35,0,bins,position,keep].pack('L*').ljust(64,"\0"),tiles)
+  vk.record(ctx,1,[31,0,sel,last,position,keep,bins,ranked].pack('L*').ljust(64,"\0"),1)
+  [39,40].each { |op| vk.record(ctx,0,[op,0,sel,ranked,position,keep].pack('L*').ljust(64,"\0"),tiles256) }
+  vk.record(ctx,2,[0,prompt_sel,prompt_last,position,keep,scores.size,0].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.finish(ctx))
+  # Include a cutoff bin too crowded to compact, ends of the coarse histogram
+  # and an all-tied array. Verify the exact emitted order as consumed by Q.K.
+  [scores, scores.map { |v| 1+v/16384 }, scores.map { |v| v*65536 }, Array.new(scores.size,0.0)].each do |input|
+    arena[0,scores.size*4] = input.pack('e*')
+    [1,2047,2048,2049,2051,2052,2053,53199].each do |length|
+      arena[position*4,4] = [length-1].pack('L')
+      vk.check(vk.run(ctx))
+      full,tail = length.divmod(4)
+      count = [full,keep].min
+      abort "wrong selected length at #{length}" unless arena[last*4,4].unpack1('L') == count*4+tail-1
+      actual = arena[sel*4,(count+1)*4].unpack('L*')
+      expected = (0...full).to_a
+      if full>keep
+        top = expected.sort_by { |i| [-input[i],i] }.first(keep)
+        above,tied = top.partition { |i| input[i]>input[top.last] }
+        expected = above.sort + tied.sort
+      end
+      abort "wrong selected pools at #{length}" unless actual == expected+[full]
+      abort "wrong prompt pools at #{length}" unless arena[prompt_sel*4,(count+1)*4].unpack('L*') == actual
+      abort "wrong prompt length at #{length}" unless arena[prompt_last*4,4] == arena[last*4,4]
+    end
+  end
+  puts 'pooled top-k ordering and tail matched at eight context lengths on four score distributions'
+end
+
+# Ties at the router cutoff prefer the lowest expert ID.
+router = Array.new(256) { rng.rand(5).to_f }
+vk.open(272*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  vk.record(ctx,0,[8,0,256,264,256,8].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.finish(ctx))
+  [router, Array.new(256) { rng.rand*2-1 }].each do |values|
+    arena[0,1024] = values.pack('e*')
+    logits = arena[0,1024].unpack('e*')
+    vk.check(vk.run(ctx))
+    ids = logits.each_index.sort_by { |i| [-logits[i],i] }.first(8)
+    abort 'router expert IDs differ' unless arena[1024,32].unpack('L*') == ids
+    exp = ids.map { |i| Math.exp(logits[i]-logits[ids.first]) }
+    weights = arena[1056,32].unpack('e*')
+    abort 'router weights differ' unless exp.zip(weights).all? { |e,w| (w-e/exp.sum).abs < 1e-6 }
+  end
+  puts 'expert IDs and normalized weights matched the CPU router'
+
+end
+
+# Segment descriptors must cover every route exactly once, even when one expert
+# receives almost all the jobs or a new run reuses a much longer descriptor list.
+jobs = 768*8
+slots = (jobs+256*63)/64
+vk.open((2*jobs+slots)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  vk.record(ctx,0,[38,0,jobs,jobs,64,slots].pack('L*').ljust(64,"\0"),1)
+  vk.check(vk.finish(ctx))
+  [Array.new(jobs) { rng.rand(256) }, Array.new(jobs,255)].each do |ids|
+    arena[0,jobs*4] = ids.pack('L*')
+    vk.check(vk.run(ctx))
+    descriptors = arena[jobs*4,slots*4].unpack('L*')
+    order = arena[(jobs+slots)*4,jobs*4].unpack('L*')
+    abort 'missing or duplicated route' unless order.sort == (0...jobs).to_a
+    offset = 0
+    ids.tally.sort.each do |expert,count|
+      while count.positive?
+        n = [count,64].min
+        abort 'invalid segment bounds' unless descriptors.shift == (n << 24 | offset)
+        abort 'mixed experts in segment' unless order[offset,n].all? { |job| ids[job] == expert }
+        offset += n
+        count -= n
+      end
+    end
+    abort 'stale segment' unless descriptors.all?(&:zero?)
+  end
+end
+puts '64-assignment expert segments matched the CPU grouping'
+
+# Sampling uses the same reduction recursively on score/ID pairs.
+vocab = 23017
+k = 20
+values = Array.new(vocab) { rng.rand(2000).to_f }
+vk.open(vocab*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  arena[0,vocab*4] = values.pack('e*')
+  n, src, dest = vocab, 0, vocab
+  loop do
+    groups = (n+255)/256
+    vk.record(ctx,0,[32,src,dest,n,k,src.zero? ? 0 : 1].pack('L*').ljust(64,"\0"),groups)
+    src = dest
+    n = groups*k
+    dest += 2*n
+    break if groups == 1
+  end
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  actual = arena[src*4,k*8].unpack('L<e'*k).each_slice(2).to_a
+  expected = (0...vocab).sort_by { |i| [-values[i],i] }.first(k).map { |i| [i,values[i]] }
+  abort 'GPU sampling candidates differ' unless actual == expected
+  puts 'sampling candidates and logits matched the CPU sort'
+end
+
+# A prompt can follow any number of scalar tokens. Its first pool then reads
+# zero to three raw keys from the incoming ring, and its last pool may be partial.
+4.times do |alignment|
+  count = 64
+  start = 128 + alignment
+  last_pos = start + count - 1
+  keys = 0
+  norm = count * 128
+  pos = norm + 128
+  state = pos + count
+  pooled = state + 512
+  stride = pooled + (last_pos / 4 + 1) * 64
+  vk.open(stride*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+    code = File.binread(File.expand_path('../build/qwen4_pool_prompt.spv', __dir__))
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+    data = {
+      keys => Array.new(count*128) { rng.rand-0.5 }.pack('e*'),
+      norm => Array.new(128) { rng.rand*1.5 }.pack('e*'),
+      pos => (start..last_pos).to_a.pack('L*'),
+      state => Array.new(512) { rng.rand-0.5 }.pack('e*')
+    }
+    data.each do |addr,bytes|
+      [addr,addr+stride].each { |offset| arena[offset*4,bytes.size] = bytes }
+    end
+    eps, freq = [1e-6,1_000_000.0].pack('e2').unpack('L2')
+    count.times do |i|
+      params = [29,keys+i*128,state,pooled,pos+i,norm,eps,64,freq]
+      vk.record(ctx,0,params.pack('L*').ljust(64,"\0"),1)
+    end
+    params = [keys+stride,state+stride,pooled+stride,pos+stride,norm+stride,eps,64,freq,count]
+    vk.record(ctx,1,params.pack('L*').ljust(64,"\0"),count/4)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    [[state,512],[pooled+start/4*64,count/4*64]].each do |addr,words|
+      abort "parallel pool mismatch at alignment #{alignment}, offset #{addr}" unless
+        arena[addr*4,words*4] == arena[(addr+stride)*4,words*4]
+    end
+  end
+end
+puts 'pooled keys and final raw history matched scalar replay at all four alignments'
+
+# Compare a partial final query tile and a second pass over the key grid.
+count = 35
+pools = 8213
+query = 0
+keys = count*512
+position = keys+pools*64
+scalar = position+count
+tiled = scalar+count*pools
+short = tiled+count*pools
+vk.open((short+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
+  %w[qwen4_scores_prompt qwen4_scores_short].each do |shader|
+    code = File.binread(File.expand_path("../build/#{shader}.spv", __dir__))
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+  end
+  arena[query*4,count*512*4] = Array.new(count*512) { rng.rand-0.5 }.pack('e*')
+  arena[keys*4,pools*64*4] = Array.new(pools*64) { rng.rand(2**32)&0xbbffbbff }.pack('L*')
+  positions = (pools*4-count...pools*4).to_a
+  arena[position*4,count*4] = positions.pack('L*')
+  # The unwritten causal tail must retain its initial contents.
+  sentinel = [0xdeadbeef].pack('L')*(count*pools)
+  [scalar,tiled,short].each { |at| arena[at*4,sentinel.bytesize] = sentinel }
+  count.times do |t|
+    params = [30,query+t*512,keys,scalar+t*pools,position+t,512]
+    vk.record(ctx,0,params.pack('L*').ljust(64,"\0"),512)
+  end
+  [[tiled,32,1],[short,8,2]].each do |dest,width,kernel|
+    params = [query,keys,dest,position,512,pools,count]
+    vk.record_grid(ctx,kernel,params.pack('L*').ljust(64,"\0"),512,(count+width-1)/width,1)
+  end
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  [tiled,short].each do |dest|
+    abort 'tiled pool scores differ from scalar replay' unless arena[dest*4,sentinel.bytesize] == arena[scalar*4,sentinel.bytesize]
+  end
+end
+puts 'tiled pool scores and causal tails matched scalar replay'
+
+# Compare the sparse matrix path against the FP32 split-softmax shaders on
+# the same Q8 cache, with shuffled pools and partial tiles and partitions.
+heads, kvheads, tiles, splits, tokens = 16, 2, 129, 17, 9
+lengths = [1,15,16,17,127,128,129,2048,2051]
+words = 0
+take = ->(n) { base=words; words+=n; base }
+q = take.call(tokens*heads*256)
+gate = take.call(tokens*heads*512)
+k, v = 2.times.map { take.call(2052*kvheads*68) }
+last = take.call(tokens)
+selected = take.call(tokens*513)
+stride = heads*(tiles*18+4*257)
+scratch = take.call(tokens*stride)
+matrix_stride = heads*splits*258
+partials = take.call(tokens*matrix_stride)
+out, reference = 2.times.map { take.call(tokens*heads*256) }
+shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
+vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
+  %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end].each do |name|
+    code = File.binread(shader.call(name))
+    status = name=='qwen4_sparse_matrix' ? vk.add_matrix_kernel(ctx,code,code.size,0) : vk.add_kernel(ctx,code,code.size)
+    vk.check(status)
+  end
+  [q,gate].zip([tokens*heads*256,tokens*heads*512]).each do |addr,n|
+    arena[addr*4,n*4] = Array.new(n) { rng.rand*2-1 }.pack('e*')
+  end
+  [k,v].each do |addr|
+    cache = String.new(encoding:Encoding::BINARY)
+    (2052*kvheads).times do
+      cache << rng.bytes(256)
+      # Positive binary16 scales, including values down to 2^-20.
+      cache << Array.new(8) { [0x0010,0x0c00,0x1800,0x2000,0x2400].sample(random:rng) }.pack('v*')
+    end
+    arena[addr*4,cache.size] = cache
+  end
+  arena[last*4,tokens*4] = lengths.map { |n| n-1 }.pack('L*')
+  tokens.times do |t|
+    arena[(selected+t*513)*4,513*4] = (0...513).to_a.shuffle(random:rng).pack('L*')
+  end
+  grid = ->(id,args,x,y,z) { vk.record_grid(ctx,id,args.pack('L*').ljust(64,"\0"),x,y,z) }
+  args = [q,k,scratch,last,selected,tiles,heads,kvheads,8,513,stride,0]
+  grid.call(0,args,tiles,tokens,heads/8)
+  args[1]=v
+  grid.call(1,args,4,tokens,heads/4)
+  grid.call(2,[scratch+heads*tiles*18,gate,reference,stride,0,heads],heads,tokens,1)
+  grid.call(3,[q,k,v,partials,last,selected,splits,heads,kvheads,513,matrix_stride,0],splits,tokens,kvheads)
+  grid.call(4,[partials,gate,out,last,matrix_stride,0,heads,splits],heads,tokens,1)
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  actual, expected = [out,reference].map { |addr| arena[addr*4,tokens*heads*1024].unpack('e*') }
+  errors = actual.zip(expected).map { |a,b| (a-b).abs }
+  abort 'nonfinite sparse attention result' unless errors.all?(&:finite?)
+  abort "sparse attention max error #{errors.max}" if errors.max>0.002
+  puts "sparse matrix attention matched FP32 within %.6g across %d outputs at nine selection lengths" % [errors.max,errors.size]
+end
+
+# Score a partial matrix tile spanning the first selected pool. A short grid
+# forces each workgroup to advance to further keys, as it does at long context.
+tokens = 37
+positions = Array.new(tokens) { |i| 2042+i }
+stride = (positions.last+1)/4+3
+query = 0
+keys = query+tokens*512
+pos = keys+stride*64
+out = pos+tokens
+reference = out+tokens*stride
+vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,arena|
+  code = File.binread(shader.call('qwen4_scores_matrix'))
+  vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
+  arena[query*4,tokens*512*4] = Array.new(tokens*512) { rng.rand*2-1 }.pack('e*')
+  arena[keys*4,stride*64*4] = Array.new(stride*128) { rng.rand(0x2400..0x3c00) | (rng.rand(2)<<15) }.pack('v*')
+  arena[pos*4,tokens*4] = positions.pack('L*')
+  sentinel = -123.0
+  empty = [sentinel].pack('e')*(tokens*stride)
+  [reference,out].each_with_index do |dest,id|
+    arena[dest*4,empty.size] = empty
+    args = [query,keys,dest,pos,keep,stride,tokens].pack('L*').ljust(64,"\0")
+    tile = id.zero? ? 32 : 16
+    vk.record_grid(ctx,id,args,3,(tokens+tile-1)/tile,1)
+  end
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  actual,expected = [out,reference].map { |dest| arena[dest*4,empty.size].unpack('e*') }
+  worst = 0.0
+  actual.each_with_index do |value,i|
+    token,block = i.divmod(stride)
+    count = (positions[token]+1)/4
+    if count<=keep || block>=count
+      abort 'pooled indexer wrote outside the causal score range' unless value==sentinel && expected[i]==sentinel
+    else
+      err = (value-expected[i]).abs
+      abort "pooled indexer mismatch at #{token},#{block}: matrix #{value}, scalar #{expected[i]}" unless err<=0.0002 && value>=0 && expected[i]>=0
+      worst = [worst,err].max
+    end
+  end
+  puts "pooled indexer matrix scores matched FP32 within %.6g across the selection boundary" % worst
+end
+
+# Each wave owns two value channels and all 128 state elements per channel.
+# Compare the complete state and prompt output, including a padded tail.
+kh, vh, batch = 2,4,129
+tokens = 127
+words = 0
+take = ->(n) { base=words; words+=n; base }
+input = take.call(batch*(2*kh+vh)*128)
+coeff = take.call(batch*vh*4)
+pos = take.call(batch)
+states = 2.times.map { take.call(vh*128*128) }
+outputs = 2.times.map { take.call(batch*vh*128) }
+vk.open(words*4,shader.call('qwen4_delta_prompt')) do |ctx,arena|
+  code = File.binread(shader.call('qwen4_delta_wave'))
+  vk.check(vk.add_wave32_variant(ctx,code,code.size,0,nil))
+  floats = ->(n) { Array.new(n) { rng.rand*2-1 }.pack('e*') }
+  arena[input*4,batch*(2*kh+vh)*512] = floats.call(batch*(2*kh+vh)*128)
+  data = Array.new(batch*vh) { [0.09,0.08,0.90+rng.rand*0.09,rng.rand] }.flatten.pack('e*')
+  arena[coeff*4,data.bytesize] = data
+  arena[pos*4,batch*4] = Array.new(batch) { |i| 973+[i,tokens-1].min }.pack('L*')
+  initial = floats.call(vh*128*128)
+  empty = [0x7fc00001].pack('L')*(batch*vh*128)
+  states.zip(outputs).each_with_index do |(state,out),id|
+    arena[state*4,initial.bytesize] = initial
+    arena[out*4,empty.bytesize] = empty
+    params = [input,coeff,state,out,kh,vh,batch,pos,0].pack('L*').ljust(64,"\0")
+    vk.record_grid(ctx,id,params,vh*64,1,1)
+  end
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  [[states,initial.bytesize],[outputs,empty.bytesize]].each do |(a,b),n|
+    abort 'single-wave recurrent state or output differs' unless arena[a*4,n]==arena[b*4,n]
+  end
+  tail = (batch-tokens)*vh*128*4
+  abort 'recurrent kernel wrote padding' unless arena[outputs.last*4+empty.bytesize-tail,tail]==empty.byteslice(-tail,tail)
+  puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows bit for bit"
+end

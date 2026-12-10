@@ -1,0 +1,64 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/weights'
+require 'open3'
+require_relative '../lib/citron/compute'
+
+bench = ARGV.delete('--bench')
+abort "usage: #{$0} [--bench] MODEL.gguf [TENSOR]" unless (1..2).cover?(ARGV.size)
+model = Citron::GGUF.new(ARGV[0])
+tensor = model.tensors.fetch(ARGV.fetch(1, 'blk.0.ssm_alpha.weight'))
+cols, rows = tensor.dims
+formats = { 'Q8_0' => [32, 34, 'q8'], 'IQ4_XS' => [256, 136, 'iq4_xs'] }
+block_cols, block_bytes, kernel = formats.fetch(tensor.type) { abort "unsupported tensor type #{tensor.type}" }
+abort 'expected a block-aligned matrix' unless tensor.dims.size == 2 && cols % block_cols == 0
+abort 'row count exceeds portable dispatch limit' if rows > 65535
+weight_bytes = rows * (cols / block_cols) * block_bytes
+input_word = (weight_bytes + 3) / 4
+output_word = input_word + cols
+arena_bytes = (output_word + rows) * 4
+
+weights = File.binread(model.path, weight_bytes, tensor.offset)
+abort 'truncated tensor' unless weights.bytesize == weight_bytes
+vk = Citron::Compute
+shader = File.expand_path("../build/#{kernel}_matvec.spv", __dir__)
+vk.open(arena_bytes, shader) do |ctx, arena|
+  puts "#{vk.device_name(ctx)} / #{tensor.name} / #{cols} x #{rows}"
+  arena[0, weight_bytes] = weights
+  vk.dispatch(ctx, [0, input_word, output_word, cols].pack('L4'), rows)
+  vk.check(vk.finish(ctx))
+  row_bytes = weight_bytes / rows
+  floats = "\0" * (cols * 4)
+  dequantize = Citron::Weights.decoder(tensor)
+  [41, 42].each do |seed|
+    random = Random.new(seed)
+    input = Array.new(cols) { random.rand * 2 - 1 }.pack('e*')
+    arena[input_word * 4, input.bytesize] = input
+    vk.check(vk.run(ctx))
+    if bench && seed == 41
+      abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
+      times = 36.times.map do
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        vk.check(vk.run(ctx))
+        1000 * (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
+      end
+      command = File.expand_path('../build/bench-matvec', __dir__)
+      abort 'Build the GGML comparator with rake reference' unless File.executable?(command)
+      result, status = Open3.capture2(command, model.path, tensor.offset.to_s,
+        Citron::GGUF::TYPES.index(tensor.type).to_s, cols.to_s, rows.to_s, stdin_data: input)
+      abort 'GGML Vulkan benchmark failed' unless status.success?
+      ms = Float(result)
+      puts "median submit-to-completion: Citron %.3f ms, GGML Vulkan %.3f ms" % [times.drop(5).sort[15], ms]
+    end
+    actual = arena[output_word * 4, rows * 4].unpack('e*')
+    x = input.unpack('e*')
+    errors = rows.times.map do |row|
+      dequantize.call(weights.byteslice(row * row_bytes, row_bytes), floats, cols)
+      w = floats[0, cols * 4].unpack('e*')
+      expected = cols.times.sum { |i| w[i] * x[i] }
+      error = (actual[row] - expected).abs
+      abort "row #{row}: expected #{expected}, got #{actual[row]}" unless error <= 2e-5 * (1 + expected.abs)
+      error
+    end
+    puts "seed #{seed}, max absolute error %.8g" % errors.max
+  end
+end

@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/qwen4_completion'
+require_relative '../lib/citron/vocab'
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+def collect_gpu_times(active, method, sums = Hash.new(0.0))
+  active.each { |graph,ctx,_| graph.public_send(method,ctx).each { |name,ms| sums[name] += ms } }
+  sums
+end
+
+def report_gpu_times(sums, label)
+  sums.sort_by { |_,ms| -ms }.each { |name,ms| warn "%s %-24s %8.3f ms" % [label,name,ms] }
+end
+
+def with_groups(groups, active = [], &work)
+  return yield(active) if active.size == groups.size
+  graph = groups.fetch(active.size)
+  previous = [active.last[1], active.last[0].output] unless active.empty?
+  graph.run(resident: true, previous: previous, readback: active.size+1 == groups.size) do |ctx, arena, device|
+    warn device if active.empty?
+    with_groups(groups, active + [[graph,ctx,arena]], &work)
+  end
+end
+
+abort "usage: #{$0} MODEL-00001-of-00002.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
+path, prompt, max_output = ARGV
+limit = Integer(max_output)
+abort 'expected a positive output limit' unless limit.positive?
+start = clock
+model = Citron::GGUF.new(path)
+abort 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+  capacity = Integer(ENV.fetch('CITRON_CONTEXT', ids.size + limit))
+  abort 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
+  layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+  embedding = Citron::Qwen4Embedding.new(model)
+  batch = Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
+  graphs = Citron::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+  temp = Float(ENV.fetch('CITRON_TEMP',0))
+  top_p = Float(ENV.fetch('CITRON_TOP_P',0.95))
+  top_k = Integer(ENV.fetch('CITRON_TOP_K',20))
+  abort 'invalid sampling parameters' unless temp.finite? && temp >= 0 && top_p > 0 && top_p <= 1 && top_k.between?(1,64)
+  rng = Random.new(Integer(ENV.fetch('CITRON_SEED',1)))
+  graphs << Citron::Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k)
+  with_groups(graphs) do |active|
+    chain = active.map { |_,ctx,_| ctx }
+    gib = 1024.0**3
+    warn 'target device arenas %.3f GiB including %.3f GiB of weights, host transfers %.2f MiB' %
+      [(graphs.sum(&:arena_bytes)+graphs.first.workspace_bytes.to_i)/gib,graphs.sum(&:resident_weight_bytes)/gib,
+       active.sum { |_,_,arena| arena.bytesize } / 1024.0**2]
+    ready = clock
+    warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
+    pos = generated = 0
+    full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
+    widths = [[batch,1]] + graphs.first.tail_modes
+    prompt_start = clock
+    prefill_seconds = prompt_eval_seconds = nil
+    widths.each do |width, mode|
+      while width > 1 && pos+width < ids.size
+        embedding.write_inputs(active,ids.slice(pos,width))
+        positions = (pos...pos+width).to_a.pack('L<*')
+        active[0...-1].each do |g,_,arena|
+          arena[g.position*4,positions.bytesize] = positions
+        end
+        Citron::Compute.check(Citron::Compute.run_chain(chain,active.size-1,mode))
+        collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
+        pos += width
+        warn "prefill #{pos}/#{ids.size}" if ENV['CITRON_PROGRESS'] && pos % 2048 < width
+      end
+      if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
+        report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
+        report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
+      end
+    end
+    id = ids[pos]
+    first = last = nil
+    decode_times = Hash.new(0.0) if ENV['CITRON_PROFILE'] == 'decode'
+    profiled_steps = 0
+    loop do
+      prefill_seconds = clock-prompt_start if pos == ids.size-1
+      embedding.write_inputs(active,[id])
+      position = [pos].pack('L<')
+      active.each do |g,_,arena|
+        arena[g.position*4,4] = position
+      end
+      pos += 1
+      Citron::Compute.check(Citron::Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+      prompt_eval_seconds = clock-prompt_start if pos == ids.size
+      if pos < ids.size
+        id = ids[pos]
+        next
+      end
+      if decode_times && generated.between?(1,32)
+        collect_gpu_times(active, :gpu_times, decode_times)
+        profiled_steps += 1
+      end
+      addr = graphs.last.output*4
+      if temp.zero?
+        id = active.last.last[addr,4].unpack1('L<')
+      else
+        pairs = active.last.last[addr,8*top_k].unpack('L<e'*top_k).each_slice(2).to_a
+        peak = pairs.first.last
+        probs = pairs.map { |_,v| Math.exp((v-peak)/temp) }
+        total = probs.sum
+        cumulative = 0.0
+        last_kept = probs.index { |v| (cumulative += v) >= total*top_p } || probs.size-1
+        draw = rng.rand*cumulative
+        id = pairs.fetch((0..last_kept).find { |i| (draw -= probs[i]) < 0 } || last_kept).first
+      end
+      break if Citron::Vocab.eog?(vocab,id)
+      STDOUT.write(Citron::Vocab.piece(vocab,id))
+      STDOUT.flush
+      last = clock
+      first ||= last
+      generated += 1
+      break if generated == limit
+    end
+    if profiled_steps.positive?
+      report_gpu_times(decode_times.transform_values { |total| total/profiled_steps }, "mean of #{profiled_steps} decode steps")
+    elsif ENV['CITRON_PROFILE'] && !ENV['CITRON_PROFILE_PROMPT']
+      report_gpu_times(collect_gpu_times(active, :gpu_times), 'last token')
+    end
+    warn 'generated %d tokens' % generated
+    if ids.size > 1
+      warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' %
+        [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds]
+    end
+    warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
+    warn 'first token %.3f s from ready' % (first-ready) if first
+    warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1
+  end
+ensure
+  embedding&.close
+  Citron::Vocab.close(vocab)
+end

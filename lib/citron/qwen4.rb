@@ -1,0 +1,919 @@
+require_relative 'qwen35'
+
+module Citron
+  # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
+  class Qwen4 < Qwen35
+    # Compact projection IDs occupy the range starting at 32. A nil layout
+    # reads GGUF blocks directly. :compact interleaves an equal-size tile.
+    QWEN4_TILES = (TILES.keys + %w[Q5_K Q6_K]).to_h do |type|
+      layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
+      [type, [32 + GGUF::TYPES.index(type), layout]]
+    end.freeze
+    WMMA_EXPERT_TYPES = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].freeze
+    WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| QWEN4_TILES.fetch(type).first }.freeze
+    FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
+    attr_reader :ple_input
+
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil)
+      default = verifier ? 512 : 768
+      if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
+         model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
+         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
+         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
+        default = 4096
+      end
+      Integer(ENV.fetch('CITRON_PREFILL_BATCH', tokens < 4096 ? 32 : default))
+    end
+
+    def initialize(*args, candidates: 0, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+      raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
+      @prompt_cache_layer = prompt_cache_layer
+      @unused_prompt_queries = []
+      @pool_score_grids = {}
+      @stream_prepares = {}
+      @attention_workspaces = {}
+      @ffns = []
+      @short_kernels = {}
+      @routed_quant = {}
+      @prefill_combine = {}
+      @combined_norm = {}
+      @prefill_mix = {}
+      @q8_mix_weights = {}.compare_by_identity
+      @split_ffn = split_ffn
+      @candidates = candidates
+      @keep_checkpoints = checkpoints
+      super(*args, batch: batch, **kwargs)
+      @dispatches = short_operations(scalar: true) unless @split_ffn
+      @dispatches.each do |op|
+        op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op[2].first == 31
+      end
+      if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
+        # The immediate replay overwrites the same gate output. Give it a
+        # separate timing label so each layer is its own cache-reuse control.
+        @dispatches = @dispatches.flat_map do |op|
+          name = @prompt_kernels.key(op.first)&.first
+          %w[qwen4_ffn_gate qwen4_ffn_gate_stream qwen4_ffn_gate_expert_major].include?(name) ? [op,op] : [op]
+        end
+      end
+    end
+
+    private
+
+    def select_output(greedy)
+      return super if @candidates.zero?
+      n = @output_size
+      pairs = 0
+      loop do
+        groups = (n+255)/256
+        dest = alloc(groups*@candidates*2)
+        record(0, groups, 32, @output, dest, n, @candidates, pairs)
+        @output = dest
+        n = groups*@candidates
+        pairs = 1
+        break if groups == 1
+      end
+      @output_size = @candidates*2
+    end
+
+    def tile_formats = QWEN4_TILES
+
+    HALF_PLANES = 15
+    def projection_format(tensor)
+      cols,rows = tensor.dims
+      return super unless @batch >= 64 && tensor.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0
+      (@half_planes ||= {})[tensor.name] = true
+      HALF_PLANES
+    end
+
+    def weight_layout(tensor)
+      @half_planes&.key?(tensor.name) ? :half_planes : super
+    end
+
+    def weight_row_bytes(t, expand)
+      raise "unsupported compact weight format #{t.type} in #{t.name}" if expand && t.type != 'BF16'
+      Weights.row_size(t)
+    end
+
+    def meta(key) = @model.metadata.fetch("qwen4exp.#{key}")
+    def streams = meta('hyper_connection.count')
+    def input_width = @emb * streams
+    def extra_inputs = @ple_input ? [[@ple_input,@emb]] : []
+    def relocate_extra_inputs(resolve)
+      @ple_input = resolve.call(@ple_input) if @ple_input
+      @ffns.each do |ffn|
+        %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
+      end
+    end
+
+    def variant_loader(shader)
+      return :add_wave32_variant if %w[qwen4_routed_wmma tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      super
+    end
+
+    def decode_shader = 'decode_qwen4'
+
+    def temporary_operands(kernel, args)
+      if kernel >= KERNELS.size && (dest = @routed_quant[args[2]])
+        return args + [dest]
+      end
+      if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
+        return args + combined + @stream_prepares.fetch(args[2])[1,3]
+      end
+      if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
+        return args + [mix.last]
+      end
+      if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
+        # Later score windows still read the queries after the first selector writes.
+        return args + [grid.last[1]]
+      end
+      super
+    end
+
+    def attention_workspace(stride, slots)
+      return super unless @sparse
+      @attention_workspaces[[stride,slots]] ||= reserve(stride*slots)
+    end
+
+    def attention_shader = @sparse ? 'qwen4_attention' : super
+
+    def prompt_shader(kernel)
+      return 'decode_qwen4_prompt' if kernel.zero?
+      return 'qwen4_attention_prompt' if kernel == 1 && @sparse
+      super
+    end
+
+    QWEN4_FIELDS = {
+      8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
+      25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
+      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3]
+    }.freeze
+    def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
+    def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
+
+    def view(base, offset)
+      @strides[base+offset] = @strides.fetch(base)
+      base+offset
+    end
+
+    def projection_workspace
+      jobs = @batch * meta('expert_used_count')
+      @expert_tile = if @batch >= 512
+                       16
+                     elsif @batch >= 64
+                       4
+                     else
+                       1
+                     end
+      # Round each expert's run up to a whole tile when ordering the jobs.
+      # Each of the 256 experts may need up to tile-1 padding slots.
+      @ordered_jobs = (jobs + 256 * (@expert_tile-1)) / @expert_tile * @expert_tile
+      if @batch >= 8 && meta('expert_count') == 256
+        @expert_order = @shared_scratch ? scratch_prefix(:order,@ordered_jobs) : reserve(@ordered_jobs)
+      end
+      stride = 4 * meta('ssm.time_step_rank')
+      @delta_coefficients ||= @shared_scratch ? scratch_prefix(:coefficients,@batch*stride) : reserve(@batch*stride)
+      @strides[@delta_coefficients] = stride
+      nil
+    end
+
+    def delta_snapshot_address(_state) = nil
+
+    # Hard expert routing amplifies small recurrent errors. Keep the scalar
+    # multiplication and summation order while reusing state across the batch.
+    def schedule_delta(args, groups)
+      vh = groups / 128
+      coefficients = @delta_coefficients
+      prepared = args.dup
+      prepared[0], prepared[7] = 33, coefficients
+      prompt_op(0, vh, prepared, 0, @batch)
+      saved = delta_snapshot_address(args[6])
+      if @batch >= 32 || saved
+        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
+        shader = if saved
+                   'qwen4_verify_delta'
+                 elsif @batch >= 128
+                   'qwen4_delta_wave'
+                 else
+                   'qwen4_delta_prompt'
+                 end
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
+        return
+      end
+      update = args.dup
+      update[0], update[8] = 34, coefficients
+      prompt_op(0, groups, update, 0, @batch)
+    end
+
+    def prompt_op(kernel, groups, args, first, count)
+      # Independent prompt positions already occupy many waves; the additional
+      # cross-workgroup histogram pays off only for single-token decode.
+      return if kernel.zero? && [35,39,40].include?(args.first)
+      return if kernel==2 && first.zero? && count>=512 && @routed_quant.key?(args[0])
+      if kernel.zero? && first.zero? && count>=64
+        return if args.first==23 && @prefill_combine.key?(args[4])
+        if args.first==36 && (combined=@combined_norm[args[2]])
+          residual,norm,normalized,qx,eps = @stream_prepares.fetch(args[2])
+          x,branch,inject = combined
+          params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject)]
+          @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),params.pack('L*').ljust(64,"\0"),4,count]
+          return
+        end
+      end
+      if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
+        weight,quantized = mix
+        params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
+        @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
+        return
+      end
+      if first.zero? && count >= 64
+        if kernel.zero? && args.first == 36 && (params = @stream_prepares[args[2]])
+          @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
+          return
+        end
+        return if kernel == 2 && @stream_prepares.key?(args[7])
+      end
+      if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
+        params = [*args[1,4],groups]
+        wide = count >= 64 && (groups % 8).zero?
+        shader = wide ? 'qwen4_router8_prompt' : 'qwen4_router_prompt'
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),wide ? groups/8 : groups,count/8]
+        return
+      end
+      if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
+        params = args[1,8]+[count]
+        @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
+        return
+      end
+      if kernel.zero? && args.first == 30 && @pool_score_grids.key?(args[3])
+        # Select the pools for each window before the next window reuses its scores.
+        return
+      end
+      if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
+        scores = args[1]
+        slots = @partial_slots.fetch(scores)
+        _,score_groups,score_args = grid
+        (first...first+count).step(slots) do |start|
+          n = [slots,first+count-start].min
+          if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
+            _,query,pooled,_,position,keep = score_args
+            params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
+            shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
+            @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),256,(n+rows-1)/rows]
+          else
+            super(0,score_groups,score_args,start,n)
+          end
+          params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
+          @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
+        end
+        return
+      end
+      super
+    end
+
+    # Retain each selected position's softmax weight once. Four value sums per
+    # channel preserve the scalar tile order while avoiding a 256-channel
+    # partial vector for every 16-position tile.
+    def schedule_prompt_attention(groups, args, head_groups, merge)
+      q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
+      return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
+      heads = kvheads * repeats
+      if repeats == 8 && @batch >= 64
+        splits = (tiles+7)/8
+        stride = heads*splits*258
+        slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+        (0...@batch).step(slots) do |first|
+          count = [slots,@batch-first].min
+          params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
+          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix'),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
+          final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
+          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+        end
+        return
+      end
+      factors = heads * tiles * 18
+      stride = factors + heads * 4 * 257
+      slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+      (0...@batch).step(slots) do |first|
+        count = [slots,@batch-first].min
+        params = [q,k,scratch,last,selected,tiles,heads,kvheads,repeats,@strides.fetch(selected),stride,first]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_qk'),params.pack('L*').ljust(64,"\0"),[tiles,heads/8],count]
+        params[1] = v
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_value'),params.pack('L*').ljust(64,"\0"),[4,heads/4],count]
+        final = [scratch+factors,merge[2],merge[3],stride,first,heads]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+      end
+    end
+
+    def projection_layout(cols, rows, first, second)
+      # One lane consumes 32 columns. Pack several short rows into a wave.
+      if cols == 256 && rows % 16 == 0
+        first |= 1024
+        groups = rows/16
+      elsif cols == 512 && rows % 8 == 0
+        first |= 512
+        groups = rows/8
+      else
+        return super
+      end
+      [@variants[[first,second]] ||= KERNELS.size + @variants.size, groups]
+    end
+
+    def prompt_operations
+      return short_operations if @batch<=8 && !@split_ffn
+      return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
+      super
+    end
+
+    def matrix(name,x)
+      y = super
+      if @prompt_cache_layer && @layer==@prompt_cache_layer && %w[attn_q indexer.q_proj].include?(name)
+        @unused_prompt_queries << y
+      end
+      y
+    end
+
+    def schedule_projection(kernel, groups, args, staging)
+      if @short_kernels.key?(kernel)
+        @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
+        return
+      end
+      unless groups.is_a?(Array)
+        return if (@batch%128).zero? && @prefill_mix.key?(args[2])
+        first, second = @variants.key(kernel)
+        if @saving_prefix && [3,5,6,7].include?(@batch)
+          tile = prompt_kernel('qwen4_verify_partial',[first,second])
+          params = args.dup
+          params[14] = @batch
+          @prompt_dispatches << [tile,params.pack('L16'),groups,1]
+          return
+        end
+        if [2,4].include?(@batch)
+          tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
+          @prompt_dispatches << [tile,args.pack('L16'),groups,1]
+          return
+        end
+        # The hyperconnection has 256 low-rank channels and four injection gates.
+        if (@batch%64).zero? && first==QWEN4_TILES.fetch('Q8_0').first &&
+           second.zero? && args[3]==8192 && args[9]==260
+          @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
+          tail = args.dup
+          tail[10] = 256
+          @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
+          return
+        end
+        if (@batch%128).zero? && (first & 255) == QWEN4_TILES.fetch('Q8_0').first &&
+           second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
+          return
+        end
+        if @batch >= 64 && first == HALF_PLANES && second.zero?
+          transpose = prompt_kernel('qwen4_transpose_input')
+          address = [args[0]].pack('L').ljust(64,"\0")
+          grid = @batch*args[3]/1024
+          @prompt_dispatches << [transpose,address,grid,1]
+          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          @prompt_dispatches << [transpose,address,grid,1]
+          return
+        end
+        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+          shader = case first
+                   when QWEN4_TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
+                   when QWEN4_TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
+                   end
+          if shader
+            @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/64,@batch/64]
+            return
+          end
+        end
+        if @batch >= 64 && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
+          panel = case args[3]
+                  when 256 then [1,2,32] if (first & 1024) != 0
+                  when 512 then [1,2,32] if (first & 512) != 0
+                  when 2048 then [2,4,64]
+                  when 4096 then [4,2,64]
+                  end
+          if panel
+            blocks,rows,tokens = panel
+            projection = prompt_kernel("qwen4_panel#{blocks}_prompt",[first,second])
+            @prompt_dispatches << [projection,args.pack('L16'),(groups+rows-1)/rows,@batch/tokens]
+            return
+          end
+        end
+        # Wider projections amortize each weight load across 32 prompt positions.
+        if @batch >= 64 && (first & 255) >= 32 && second.zero?
+          wide = args[3] >= 1024 && args[9] >= 512
+          shader = wide ? 'qwen4_projection32_prompt' : 'qwen4_projection_prompt'
+          projection = prompt_kernel(shader, [first,second])
+          @prompt_dispatches << [projection,args.pack('L16'),(groups+1)/2,@batch/(wide ? 32 : 16)]
+          return
+        end
+        return super
+      end
+      if @expert_order
+        first, second = @variants.key(kernel)
+        segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
+                    args[6].zero? && args[7].zero? &&
+                    ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
+                     (args[3] == 512 && second.zero? && (first & 1536) == 512))
+        order = [args[10],segmented]
+        jobs = @batch*args[14]
+        segments = (jobs+256*63)/64
+        if args[13].zero? || @previous_order != order
+          sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
+                             [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
+          @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
+          @previous_order = order
+        end
+        if segmented
+          args = args.dup
+          args[15] = @expert_order
+          if WMMA_EXPERT_FORMATS.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+            args[6] = @routed_quant.fetch(args[2]) unless second.zero?
+            projection = prompt_kernel('qwen4_routed_wmma',[first,second])
+            @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
+            return
+          end
+          projection = prompt_kernel('qwen4_segment_prompt',[first,second])
+          @prompt_dispatches << [projection,args.pack('L16'),groups.first/2,segments]
+          return
+        end
+        shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
+        groups_x = groups.first
+        if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&
+           (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
+          shader = 'qwen4_routed16_prompt'
+          groups_x /= 2
+        end
+        kernel = prompt_kernel(shader,[first,second])
+        args = args.dup
+        args[15] = @expert_order
+        if @expert_tile > 1
+          @prompt_dispatches << [kernel,args.pack('L16'),groups_x,@ordered_jobs/@expert_tile]
+          return
+        end
+      end
+      @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch]
+    end
+
+    def write_attention_cache(vec,blocks,dim)
+      return super unless dim == 256 && @capacity > meta('attention.indexer.top_k')
+      cache = reserve(@capacity * (blocks/2) * 17)
+      record(0,blocks/2,41,vec,cache,@position,blocks)
+      cache
+    end
+
+    def attention_selection(x)
+      budget = meta('attention.indexer.top_k')
+      return super if @capacity <= budget
+      width = meta('attention.indexer.key_length')
+      heads = meta('attention.indexer.head_count')
+      pool = meta('attention.compress_ratios').fetch(@layer)
+      raise 'unsupported QSA geometry' unless pool == 4 && width == 128 && heads == 4 && budget % pool == 0
+      raise 'expected groups of four query heads per KV head' unless (meta('attention.head_count') / meta('attention.head_count_kv')) % 4 == 0
+      @sparse = true
+      blocks = (@capacity+pool-1)/pool
+      q = matrix('indexer.q_proj', x)
+      k = matrix('indexer.k_proj', x)
+      query = alloc(width*heads)
+      record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
+             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
+      pooled = reserve(blocks*width/2)
+      record(0, 1, 29, k, state(pool*width), pooled, @position, weight('indexer.k_norm.weight').first,
+             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+      slots = [64,@batch].min
+      scores = alloc(blocks,rows:slots)
+      @partial_slots[scores] = slots
+      record(0, [(blocks+3)/4,512].min, 30, query, pooled, scores, @position, budget/pool)
+      @pool_score_grids[scores] = @dispatches.last
+      selected = alloc(budget/pool+1)
+      last = alloc(1)
+      tiles = (blocks+511)/512
+      bins = reserve(tiles*256)
+      record(0, tiles, 35, scores, bins, @position, budget/pool)
+      tiles256 = (blocks+255)/256
+      ranked = reserve(1+2*tiles256)
+      record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
+      [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }
+      [selected,last,budget+pool-1]
+    end
+
+    def grouped_norm(x, name)
+      y = alloc(input_width)
+      record(0, streams, 0, x, weight("#{name}.weight").first, y, @emb, @eps, @emb)
+      y
+    end
+
+    def mix(x, prefix, head: false)
+      # The down projection and stream mixer consume quantized and float
+      # versions of the same weighted RMS-normalized residual.
+      inverse = alloc(streams)
+      if @batch>=64 && @emb==2048 && streams==4 && (previous=@dispatches.last) && previous[0]==0 && previous[2][0]==23 && previous[2][4]==x
+        @prefill_combine[x] = true
+        @combined_norm[inverse] = previous[2][1,3]
+      end
+      record(0, streams, 36, x, inverse, @emb, @eps)
+      normalized = alloc(input_width)
+      blocks = input_width/32
+      quantized = @quantized[normalized] = alloc(10*blocks)
+      norm = weight("#{prefix}_norm.weight").first
+      @stream_prepares[inverse] = [x,norm,normalized,quantized,@eps,streams] if @emb == 2048
+      record(2, blocks, x, 0, 0, norm, normalized,
+             quantized, 0, inverse, @emb)
+      down = matrix(head ? "#{prefix}_down" : "#{prefix}_down_inject", normalized)
+      rank = meta('hyper_connection.low_rank')
+      low = alloc(rank)
+      record(0, (rank+63)/64, 21, down, 0, low, rank, streams)
+      up = weight("#{prefix}_up.weight")
+      gates = fused_projection(low, up)
+      mixed = alloc(@emb)
+      record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
+      if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
+        @prefill_mix[gates] = [up.first,@quantized.fetch(low)] if @batch >= 128
+        @q8_mix_weights[@dispatches.last] = up.first
+      end
+      [mixed, view(down,rank)]
+    end
+
+    def combine(x, branch, inject)
+      y = alloc(input_width)
+      record(0, (input_width+63)/64, 23, x, branch, inject, y, @emb, streams)
+      y
+    end
+
+    def head_input(x) = mix(x, 'output_hc', head: true).first
+
+    def build_layer(x, layer)
+      @layer = layer
+      start = @dispatches.size
+      x = ple(x) if meta('ple.layers').include?(layer)
+      mixed, inject = mix(x, 'hc_attn')
+      branch = meta('attention.recurrent_layers').fetch(layer) == 1 ? recurrent(mixed) : attention(mixed)
+      x = combine(x, branch, inject)
+      mixed, inject = mix(x, 'hc_ffn')
+      first = @dispatches.size
+      output = combine(x, experts(mixed), inject)
+      @ffns << FeedForward.new(layer:layer,first:first,limit:@dispatches.size,input:mixed,residual:x,
+                               injection:inject,output:output,injection_stride:@strides.fetch(inject))
+      # Multi-token prefill stops before the final prompt token. Only the
+      # final layer's state (K/V and the indexer's pooled keys) survives until
+      # that token. Verification and scalar decode still compute the logits.
+      if @prompt_cache_layer == layer
+        prefix = @dispatches.drop(start)
+        pool = prefix.index { |kernel,_,args| kernel==0 && args.first==29 }
+        if pool
+          @cache_only_prompt = @dispatches.take(start) + prefix.take(pool+1).reject do |kernel,_,args|
+            (kernel>=KERNELS.size && @unused_prompt_queries.include?(args[2])) ||
+              (kernel==0 && args.first==5 && @unused_prompt_queries.include?(args[1]))
+          end
+        end
+      end
+      @checkpoints[layer] = output if @keep_checkpoints
+      output
+    end
+
+    def short_operations(scalar: false)
+      ops = streamed_ffn_operations(scalar)
+      return ops unless @emb == 2048
+      # The scalar and short verification schedules share this kernel. Sixteen
+      # groups per stream keep more waves busy when only a few tokens are live.
+      ops.each_with_object([]) do |op,result|
+        kernel,_,args = op
+        previous = result.last
+        if kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
+           previous[2][1]==args[0] && previous[2][2]==args[7]
+          _,streams,norm = result.pop
+          shader = prompt_kernel('qwen4_norm_decode')
+          @short_kernels[shader] = true
+          params = [args[0],args[3],args[4],args[5],norm[4],streams]
+          result << [shader,streams*16,params.fill(0,params.size...16)]
+        elsif scalar && (weight = @q8_mix_weights[op])
+          # Replace SiLU, Q8 packing, the up projection and stream mixing.
+          activation = result.pop(3).first
+          shader = prompt_kernel('qwen4_mix_q8')
+          params = [activation[2][1],weight,args[1],args[3]]
+          result << [shader,64,params.fill(0,params.size...16)]
+        else
+          result << op
+        end
+      end
+    end
+
+    # One row for scalar decode and up to eight rows for target verification.
+    # All layers in this arena reuse the same device scratch. Wide prefill has
+    # enough jobs to group tokens by expert and uses its own projection path.
+    def streamed_ffn_operations(scalar)
+      return @dispatches if @ffns.empty?
+      return @dispatches unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
+      @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
+      logits,ids,routing,input_q,hidden_q = @ffn_scratch
+      group_size = scalar ? Integer(ENV.fetch('CITRON_EXPERT_GROUP',8)) : 8
+      raise ArgumentError, 'expert group must be 1, 2, 4 or 8' unless [1,2,4,8].include?(group_size)
+      four_rows = scalar && ENV['CITRON_GATE_ROWS']=='4'
+      expert_major = scalar && ENV['CITRON_GATE_ORDER']=='expert'
+      gate_streams = Integer(ENV['CITRON_GATE_STREAMS']) if scalar && ENV['CITRON_GATE_STREAMS']
+      raise ArgumentError, 'gate streams must be 1, 2, 4 or 8' if gate_streams && ![1,2,4,8].include?(gate_streams)
+      fused_rows = Integer(ENV['CITRON_FUSED_EXPERT_ROWS']) if scalar && ENV['CITRON_FUSED_EXPERT_ROWS']
+      raise ArgumentError, 'fused expert rows must be 32, 64, 128, 256 or 512' if fused_rows && ![32,64,128,256,512].include?(fused_rows)
+      raise ArgumentError, 'fused expert tile count exceeds available prompt scratch rows' if fused_rows && 512/fused_rows>@batch
+      serial_grid = Integer(ENV['CITRON_SERIAL_EXPERT_GRID']) if scalar && ENV['CITRON_SERIAL_EXPERT_GRID']
+      raise ArgumentError, 'serial grid must be 32, 64 or 128' if serial_grid && ![32,64,128].include?(serial_grid)
+      ops = @dispatches.dup
+      @ffns.reverse_each do |ffn|
+        fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
+        gate, up, down, sg, su, sd = %w[gate_exps up_exps down_exps gate_shexp up_shexp down_shexp].map(&fetch)
+        next unless gate[1].dims==[@emb,512,256] && up[1].dims==gate[1].dims && down[1].dims==[512,@emb,256]
+        next unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
+        next unless gate[1].type==up[1].type && sg[1].type==su[1].type
+        next unless [sg,sd].all? { |weight| tile_formats.key?(weight[1].type) }
+        gf = tile_formats.fetch(gate[1].type).first
+        df = tile_formats.fetch(down[1].type).first
+        sgf = tile_formats.fetch(sg[1].type).first
+        sdf = tile_formats.fetch(sd[1].type).first
+        input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
+        gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
+        output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
+        stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
+        if serial_grid
+          packed = ENV['CITRON_SERIAL_PACK_HIDDEN']=='1'
+          # Each expert uses the same addresses in every order. All nine
+          # activation vectors and the running output fit in existing scratch.
+          stagger = ENV['CITRON_STAGGER_EXPERTS']=='1'
+          all_ups = ENV['CITRON_ALL_UPS_FIRST']=='1'
+          raw = hidden_q+9*160
+          accum = raw+9*512
+          gate_shader = prompt_kernel('qwen4_expert_gate',[gf,sgf])
+          down_shader = prompt_kernel(packed ? 'qwen4_expert_down_packed' : 'qwen4_expert_down',[df,sdf])
+          stages << [0,1,[8,logits,ids,routing,256,8]]
+          batches = 9.times.map do |slot|
+            raw_slot = raw+slot*512
+            packed_slot = hidden_q+slot*160
+            gate_args = gates.dup
+            gate_args[1] = raw_slot
+            down_args = output.dup
+            down_args[0] = packed ? packed_slot : raw_slot
+            batch = [[gate_shader,serial_grid,gate_args+[slot]]]
+            batch << [2,16,[raw_slot,0,0,0,0,packed_slot]] if packed
+            batch << [down_shader,serial_grid,down_args+[slot,accum]]
+          end
+          # Transpose [expert][stage] into consecutive serial passes.
+          stages.concat(all_ups ? batches.transpose.flatten(1) : schedule_expert_stages(batches,stagger:stagger))
+        elsif fused_rows
+          mix_op,residual_op = ops[ffn.limit-2,2]
+          _,routed,_,shared,branch = mix_op[2]
+          partials = 512/fused_rows
+          # Use idle rows of the original projection buffers. If the arena
+          # planner placed the residual output over a partial, combine into
+          # the original branch buffer before updating the residual streams.
+          routed += (@batch-partials)*8*@emb
+          shared += (@batch-partials)*@emb
+          overlap = [[routed,8],[shared,1]].any? do |start,slots|
+            start < ffn.output+4*@emb && ffn.output < start+slots*partials*@emb
+          end
+          formats = [gf|(sgf<<8),df|(sdf<<8)|(fused_rows<<16)]
+          args = [input_q,ids,gate.first,up.first,expert_stride(gate[1]),sg.first,su.first,
+                  down.first,expert_stride(down[1]),sd.first,@emb,@table_offset,routed,shared]
+          case ENV.fetch('CITRON_FUSED_EXPERT_ORDER','concurrent')
+          when 'concurrent'
+            stages << [prompt_kernel('qwen4_expert_fused',formats),9*partials,args+[logits,routing]]
+          when 'serial','strict'
+            stages << [0,1,[8,logits,ids,routing,256,8]]
+            shader = prompt_kernel('qwen4_expert_serial',formats)
+            slots = ENV['CITRON_FUSED_EXPERT_ORDER']=='strict' ? 1 : 9
+            (0...9).step(slots) { |i| stages << [shader,partials,args+[i,i+slots]] }
+          else
+            raise ArgumentError, 'unknown fused expert order'
+          end
+          merge = [routed,routing,shared,overlap ? branch : ffn.output,@emb,logits+256,partials,
+                   ffn.residual,ffn.injection,overlap ? 0 : 4]
+          stages << [prompt_kernel('qwen4_expert_merge'),@emb*partials/128,merge]
+          stages << residual_op if overlap
+        elsif gate_streams
+          raw = hidden_q+9*16*10
+          gates[1] = raw
+          stages << [0,1,[8,logits,ids,routing,256,8]]
+          stages << [prompt_kernel('qwen4_ffn_gate_stream',[gf,sgf]),512,gates+[0,0,gate_streams.bit_length-1]]
+          stages << [2,16*9,[raw,0,0,0,0,hidden_q]]
+          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
+        elsif group_size==8 && !four_rows
+          shader = expert_major ? 'qwen4_ffn_gate_expert_major' : 'qwen4_ffn_gate'
+          if scalar && ENV['CITRON_DISPATCH_CONTROL']=='1'
+            # Match the extra eight pairs of joined, 128-group dispatches in
+            # serial decode. Use idle verifier scratch for observable stores.
+            idle = %w[gate down].map { |k| prompt_kernel("qwen4_control_#{k}",[0,0]) }
+            8.times do |i|
+              idle.each { |k| stages << [k,128,[hidden_q+9*160,i]] }
+            end
+          end
+          stages << [prompt_kernel(shader,[gf,sgf]),16*9,gates]
+          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
+        else
+          stages.concat(grouped_expert_stages(gates,output,[gf,sgf],[df,sdf],group_size,four_rows,expert_major))
+        end
+        ops[ffn.first...ffn.limit] = stages.map do |kernel,groups,args,*ordering|
+          @short_kernels[kernel] = true if kernel >= KERNELS.size
+          [kernel,groups,args.fill(0,args.size...16),*ordering]
+        end
+      end
+      ops
+    end
+
+    def grouped_expert_stages(gates,output,gate_formats,down_formats,size,four_rows,expert_major)
+      gate = prompt_kernel(four_rows ? 'qwen4_ffn_gate_rows4' : 'qwen4_ffn_gate_grouped',gate_formats)
+      down = prompt_kernel('qwen4_ffn_down_grouped',down_formats)
+      stages = []
+      chunks = four_rows ? 128 : 16
+      if four_rows
+        # Only scalar decode uses this schedule. The other seven verifier rows
+        # of hidden scratch are idle and can hold the unquantized gate output.
+        hidden = gates[1]
+        raw = hidden+9*16*10
+        gates = gates.dup
+        gates[1] = raw
+        stages << [0,1,[8,gates[11],gates[2],gates[12],256,8]]
+      end
+      batches = (0...8).step(size).map do |slot|
+        count = size+(slot+size==8 ? 1 : 0)
+        ops = [[gate,chunks*count,gates+[slot,count,expert_major ? chunks : 1]]]
+        ops << [2,16*count,[raw+slot*512,0,0,0,0,hidden+slot*16*10]] if four_rows
+        ops << [down,@emb/8,output+[slot,size]]
+      end
+      stages+schedule_expert_stages(batches)
+    end
+
+    def schedule_expert_stages(batches,stagger: false)
+      overlap = ENV['CITRON_EXPERT_OVERLAP']=='1'
+      return batches.flatten(1) unless stagger || overlap
+      stages = []
+      # Each diagonal reads only earlier diagonals' results. Gate the next
+      # batch while reducing the previous one, then join at the last dispatch.
+      depth = batches.first.size
+      (batches.size+depth-1).times do |tick|
+        ready = depth.times.filter_map do |stage|
+          batch = tick-stage
+          batches[batch][stage] if batch.between?(0,batches.size-1)
+        end
+        ready[0...-1].each { |op| op << :independent } if overlap
+        stages.concat(ready)
+      end
+      stages
+    end
+
+    def recurrent(x)
+      width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
+      channels = width * (2*kh+vh)
+      qkvz = matrix('attn_qkv_gate', x)
+      beta_alpha = matrix('ssm_beta_alpha', x)
+      conv = alloc(channels)
+      record(0, (channels+63)/64, 1, qkvz, weight('ssm_conv1d.weight').first,
+             state(channels*3), conv, channels)
+      core = alloc(width*vh)
+      record(0, width*vh, 2, conv, view(beta_alpha,vh), beta_alpha, weight('ssm_dt.bias').first,
+             weight('ssm_a').first, state(width*width*vh), core, 0, 0, width, kh, @eps)
+      matrix('ssm_out', elementwise(24, view(qkvz,channels), norm(core, 'ssm_norm', width, vh), width*vh))
+    end
+
+    def ple(x)
+      raise 'unsupported PLE convolution geometry' unless meta('ple.conv_kernel') == 4 && meta('ple.ngram_size') == 3
+      @ple_input = alloc(@emb)
+      key = grouped_norm(matrix('ple_key', @ple_input), 'ple_norm_key')
+      query = grouped_norm(x, 'ple_norm_query')
+      value = matrix('ple_value', @ple_input)
+      gated = alloc(input_width)
+      record(0, streams, 27, key, query, value, gated, @emb)
+      normalized = grouped_norm(gated, 'ple_norm_conv')
+      y = alloc(input_width)
+      record(0, (input_width+63)/64, 28, x, gated, normalized, weight('ple_conv1d.weight').first,
+             state(input_width*9), y, input_width)
+      y
+    end
+
+    def router_projection(name, x)
+      offset, t = weight("#{name}.weight")
+      raise 'expected FP32 router' unless t.type == 'F32'
+      cols, rows = t.dims
+      rows ||= 1
+      y = alloc(rows)
+      record(0, rows, 25, offset, x, y, cols)
+      y
+    end
+
+    def expert_stride(tensor)
+      Weights.row_size(tensor) * tensor.dims[1] / 4
+    end
+
+    def expert_projection(name, x, ids, used, up: nil, per_slot: false)
+      offset, t = weight("#{name}.weight")
+      cols, rows, count = t.dims
+      raise 'invalid expert matrix' unless count == meta('expert_count')
+      fmt = tile_formats.fetch(t.type).first
+      other, up_fmt, up_stride = 0, 0, 0
+      if up
+        other, u = weight("#{up}.weight")
+        raise 'incompatible expert projections' unless u.dims == t.dims
+        up_fmt = tile_formats.fetch(u.type).first
+        up_stride = expert_stride(u)
+      end
+      blocks = cols / 32
+      qx = @quantized[x] ||= begin
+        n = blocks * (per_slot ? used : 1)
+        dest = alloc(n*10)
+        record(2, n, x, 0, 0, 0, 0, dest, 0)
+        dest
+      end
+      kernel, groups = projection_layout(cols, rows, fmt|256, up_fmt)
+      y = alloc(rows*used)
+      record(kernel, [groups,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
+             rows, ids, expert_stride(t), up_stride, per_slot ? 1 : 0, used)
+      y
+    end
+
+    def experts(x)
+      used = meta('expert_used_count')
+      ids, routing = alloc(used), alloc(used)
+      logits = router_projection('ffn_gate_inp', x)
+      record(0, 1, 8, logits, ids, routing, meta('expert_count'), used)
+      hidden = expert_projection('ffn_gate_exps', x, ids, used, up: 'ffn_up_exps')
+      routed = expert_projection('ffn_down_exps', hidden, ids, used, per_slot: true)
+      if @batch>=512 && @emb==2048 && used==8 && meta('expert_count')==256
+        gate = @model.tensors.fetch("blk.#{@layer}.ffn_gate_exps.weight")
+        up = @model.tensors.fetch("blk.#{@layer}.ffn_up_exps.weight")
+        if gate.dims.first(2)==[2048,512] && gate.type==up.type && WMMA_EXPERT_TYPES.include?(gate.type)
+          @routed_quant[hidden] = @quantized.fetch(hidden)
+        end
+      end
+      shared_hidden = fused_projection(x, weight('ffn_gate_shexp.weight'), second: weight('ffn_up_shexp.weight'))
+      shared = matrix('ffn_down_shexp', shared_hidden)
+      coefficient = router_projection('ffn_gate_inp_shexp', x)
+      y = alloc(@emb)
+      record(0, (@emb+63)/64, 26, routed, routing, shared, y, @emb, used, coefficient)
+      y
+    end
+  end
+
+  # The 21 GB PLE table stays on the host. Fetch only the sixteen rows
+  # selected for this position, using the checkpoint's unsigned 64-bit hash.
+  class Qwen4Embedding
+    def initialize(model)
+      @embedding = model.tensors.fetch('token_embd.weight')
+      @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
+      shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+      shard = GGUF.new(shard_path)
+      raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
+      @table = shard.tensors.fetch('per_layer_token_embd.weight')
+      @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
+      depth = @multipliers.size-1
+      raise 'invalid PLE hash geometry' unless depth.positive? && @per_gram.positive? &&
+        @offsets.size==depth*@per_gram && @sizes.size==@offsets.size && @offsets.zip(@sizes).all? { |off,n| off>=0 && n>0 && off+n<=[@table.dims.last,2**32].min }
+      @heads = @sizes.size
+      @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
+      @history = Array.new(depth, @eos)
+      @main = Weights::MappedRows.new(model.path,@embedding)
+      @shard = Weights::MappedRows.new(shard_path,@table)
+    rescue StandardError
+      @main&.close
+      raise
+    end
+
+    def checkpoint = @history.dup
+    def restore(history) = @history.replace(history)
+
+    def next_token(id) = tokens([id])
+
+    def tokens(ids)
+      packed,rows = ple_rows(ids)
+      [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
+    end
+
+    def write_inputs(active,ids)
+      packed,rows = ple_rows(ids)
+      graph,_,arena = active.first
+      # A decode window can touch sixteen unrelated PLE rows per token.
+      prefetch = ids.size <= 8
+      @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
+      active.each do |g,_,dst|
+        @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+      end
+    end
+
+    def ple_rows(ids)
+      raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
+      packed = ids.pack('L*')
+      history = @history.pack('L*')
+      rows = "\0" * (ids.size*@heads*4)
+      Weights.ple_rows(packed,ids.size,history,@history.size,@multipliers,@offsets,@sizes,@per_gram,@eos,rows)
+      @history.replace(history.unpack('L*'))
+      [packed,rows]
+    end
+    private :ple_rows
+
+    def advance_history(id)
+      @history.unshift(id).pop
+      @history.fill(@eos) if id == @eos
+    end
+
+    def close
+      @main.close
+      @shard.close
+    end
+  end
+end
