@@ -47,10 +47,10 @@ On the RX 7900 XTX, ordinary Qwen4 generation uses 16.486 GiB of target arenas a
 bin/citron-bench ordinary --model "$qwen4" --prompt examples/summary-prompt.txt --limit 96
 ```
 
-Run `rake test` for the Ruby extension checks. `rake diagnostics` builds the extra Vulkan shaders for GPU checks, memory benchmarks and experimental expert schedules under `tools/`. `rake reference` builds the optional llama.cpp Vulkan comparison tools. Set `LLAMA_BUILD` to reuse an existing comparison build. Only the optional compute-unit benchmark, built with `rake hip`, requires HIP.
+Run `rake test` for the Ruby extension checks. `rake diagnostics` builds the extra Vulkan shaders for GPU checks, memory benchmarks and experimental expert schedules under `diagnostics/`. `rake reference` builds the optional llama.cpp Vulkan comparison tools. Set `LLAMA_BUILD` to reuse an existing comparison build. Only the optional compute-unit benchmark, built with `rake hip`, requires HIP.
 
 ```sh
 rake diagnostics
-tools/check-qwen4-selection
-tools/check-tile-matvec "$qwen4"
+diagnostics/check-qwen4-selection
+diagnostics/check-tile-matvec "$qwen4"
 ```

@@ -236,7 +236,7 @@ ENV['CITRON_PROFILE'] = '1'
 Dir.mktmpdir do |dir|
   if fetch
     spv = File.join(dir,'fetch.spv')
-    system('glslc','--target-env=vulkan1.3','-O',"-DFETCH_THREADS=#{threads}",'tools/shaders/qwen4_expert_fetch.comp','-o',spv,exception:true)
+    system('glslc','--target-env=vulkan1.3','-O',"-DFETCH_THREADS=#{threads}",'diagnostics/shaders/qwen4_expert_fetch.comp','-o',spv,exception:true)
     fetch_experts(model,ids,File.binread(spv),threads)
     next
   end

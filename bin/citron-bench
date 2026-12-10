@@ -11,7 +11,7 @@ if ARGV == %w[memory --cu-split]
   exec({'HIP_VISIBLE_DEVICES'=>'0'},exe)
 end
 if ARGV.first == 'memory'
-  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.expand_path('../tools/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
+  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.expand_path('../diagnostics/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
 end
 
 # Run one cold completion through llama.cpp's DFlash2 server implementation.
@@ -266,8 +266,8 @@ args = case mode
           '--expert-profile',File.join(dir,'profile.bin'),'--expert-cache','auto','--prefill',options.fetch(:batch,8192).to_s,
           '--max-context',env.fetch('CITRON_CONTEXT'),'--kv','int8','--vram-reserve-mib','512',
           '--greedy',*spec,'--suffix-draft','0','--max-new',limit.to_s]
-       when 'routes' then ['tools/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
-       when 'verify' then ['tools/bench-qwen4-verifier', options[:model], prompt]
+       when 'routes' then ['diagnostics/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
+       when 'verify' then ['diagnostics/bench-qwen4-verifier', options[:model], prompt]
        when 'llama-dflash'
          cmd = [File.join(llama_bin,'llama-server'),'-m',options[:model],'-md',draft,
                 '--spec-type','draft-dflash2','--spec-draft-n-max','7','--spec-draft-n-min','0',

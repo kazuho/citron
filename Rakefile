@@ -34,12 +34,12 @@ task default: :compile
 
 desc 'Compile the extra shaders for diagnostics and experimental benchmark modes'
 task diagnostics: :native do
-  sh 'make', '-f', 'tools/shaders.mk', '-j', JOBS, 'diagnostics'
+  sh 'make', '-f', 'diagnostics/shaders.mk', '-j', JOBS, 'diagnostics'
 end
 
 desc 'Build the optional HIP compute-unit diagnostic'
 task :hip do
-  sh 'make', '-f', 'tools/shaders.mk', 'build/bench-cu-split'
+  sh 'make', '-f', 'diagnostics/shaders.mk', 'build/bench-cu-split'
 end
 
 desc 'Build the optional llama.cpp Vulkan comparison tools (LLAMA_BUILD can select an existing build)'
@@ -54,8 +54,8 @@ task reference: :submodule do
   libdir = File.join(LLAMA_BUILD, 'bin')
   cxx = [ENV.fetch('CXX', 'c++'), '-O2', "-I#{LLAMA_SRC}/include", "-I#{LLAMA_SRC}/ggml/include"]
   libs = ["-L#{libdir}", "-Wl,-rpath,#{libdir}"]
-  sh(*cxx, 'tools/reference-logits.cpp', '-o', 'build/reference-logits', *libs, '-lllama', '-lggml', '-lggml-base')
-  sh(*cxx, 'tools/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
+  sh(*cxx, 'diagnostics/reference-logits.cpp', '-o', 'build/reference-logits', *libs, '-lllama', '-lggml', '-lggml-base')
+  sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
 desc 'Test the Ruby/native interface'

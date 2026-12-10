@@ -12,24 +12,24 @@ EXPERIMENTAL_GRAPH_SHADERS = $(filter qwen4_control_% qwen4_expert_% qwen4_ffn_%
 diagnostics: $(addprefix build/workspace/,$(addsuffix .spv,$(EXPERIMENTAL_GRAPH_SHADERS)))
 diagnostics: all $(addprefix build/,$(addsuffix .spv,$(DIAGNOSTIC_SHADERS)))
 
-build/q8_matvec.spv: tools/shaders/matvec.comp | build
+build/q8_matvec.spv: diagnostics/shaders/matvec.comp | build
 	glslc -Ishaders -O $< -o $@
 
-build/iq4_xs_matvec.spv: tools/shaders/matvec.comp | build
+build/iq4_xs_matvec.spv: diagnostics/shaders/matvec.comp | build
 	glslc -Ishaders -O -DIQ4_XS $< -o $@
 
 build/decode.spv: shaders/decode.comp | build
 	glslc -Ishaders -O $< -o $@
 
-build/f32_matvec.spv: tools/shaders/matvec.comp | build
+build/f32_matvec.spv: diagnostics/shaders/matvec.comp | build
 	glslc -Ishaders -O -DF32_WEIGHT $< -o $@
 
-build/moe.spv: tools/shaders/moe.comp | build
+build/moe.spv: diagnostics/shaders/moe.comp | build
 	glslc -Ishaders -O $< -o $@
 
 build/decode.spv: shaders/token_dispatch.glsl
 
-build/read_bandwidth.spv: tools/shaders/read_bandwidth.comp | build
+build/read_bandwidth.spv: diagnostics/shaders/read_bandwidth.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_ffn_gate_stream.spv: shaders/qwen4_ffn_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
@@ -44,23 +44,23 @@ build/qwen4_ffn_gate_expert_major.spv: shaders/qwen4_ffn_gate.comp shaders/tile_
 build/qwen4_ffn_%_grouped.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DEXPERT_GROUP $< -o $@
 
-build/qwen4_control_gate.spv: tools/shaders/qwen4_dispatch_control.comp | build
+build/qwen4_control_gate.spv: diagnostics/shaders/qwen4_dispatch_control.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DGROUP_THREADS=128 $< -o $@
-build/qwen4_control_down.spv: tools/shaders/qwen4_dispatch_control.comp | build
+build/qwen4_control_down.spv: diagnostics/shaders/qwen4_dispatch_control.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DGROUP_THREADS=256 $< -o $@
 
 build/qwen4_expert_gate.spv: shaders/qwen4_ffn_gate.comp shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DSINGLE_GATE $< -o $@
-build/qwen4_expert_down.spv: tools/shaders/qwen4_expert_down.comp tools/shaders/qwen4_local_dot.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_expert_down.spv: diagnostics/shaders/qwen4_expert_down.comp diagnostics/shaders/qwen4_local_dot.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
-build/qwen4_expert_down_packed.spv: tools/shaders/qwen4_expert_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_expert_down_packed.spv: diagnostics/shaders/qwen4_expert_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DPACKED_HIDDEN $< -o $@
 
-build/qwen4_expert_serial.spv: tools/shaders/qwen4_expert_fused.comp tools/shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_expert_serial.spv: diagnostics/shaders/qwen4_expert_fused.comp diagnostics/shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DORDERED_EXPERTS $< -o $@
-build/qwen4_expert_fused.spv: tools/shaders/qwen4_expert_fused.comp tools/shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+build/qwen4_expert_fused.spv: diagnostics/shaders/qwen4_expert_fused.comp diagnostics/shaders/qwen4_local_dot.glsl shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
-build/qwen4_expert_merge.spv: tools/shaders/qwen4_expert_merge.comp | build
+build/qwen4_expert_merge.spv: diagnostics/shaders/qwen4_expert_merge.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_ffn_gate_rows4.spv build/qwen4_ffn_gate_grouped.spv build/qwen4_ffn_gate_expert_major.spv build/qwen4_ffn_gate_stream.spv: shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl
@@ -71,5 +71,5 @@ build/qwen4_routed_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
 
 HIPCC ?= hipcc
-build/bench-cu-split: tools/bench_cu_split.hip | build
+build/bench-cu-split: diagnostics/bench_cu_split.hip | build
 	$(HIPCC) -O3 --offload-arch=gfx1100 $< -o $@
