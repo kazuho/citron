@@ -24,6 +24,7 @@ module Hamaguri
       @attention_workspaces = {}
       @ffns = []
       @short_kernels = {}
+      @q8_mix_weights = {}.compare_by_identity
       @split_ffn = split_ffn
       @candidates = candidates
       @keep_checkpoints = checkpoints
@@ -420,9 +421,13 @@ module Hamaguri
       rank = meta('hyper_connection.low_rank')
       low = alloc(rank)
       record(0, (rank+63)/64, 21, down, 0, low, rank, streams)
-      gates = matrix("#{prefix}_up", low)
+      up = weight("#{prefix}_up.weight")
+      gates = fused_projection(low, up)
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
+      if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
+        @q8_mix_weights[@dispatches.last] = up.first
+      end
       [mixed, view(down,rank)]
     end
 
@@ -464,6 +469,12 @@ module Hamaguri
           @short_kernels[shader] = true
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
           result << [shader,streams*16,params.fill(0,params.size...16)]
+        elsif scalar && (weight = @q8_mix_weights[op])
+          # Replace SiLU, Q8 packing, the up projection and stream mixing.
+          activation = result.pop(3).first
+          shader = prompt_kernel('qwen4_mix_q8')
+          params = [activation[2][1],weight,args[1],args[3]]
+          result << [shader,64,params.fill(0,params.size...16)]
         else
           result << op
         end

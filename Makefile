@@ -156,7 +156,10 @@ all: build/qwen4_expert_tile4.spv build/qwen4_expert_tile8.spv build/qwen4_exper
 build/qwen4_expert_tile%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl | build
 	glslc --target-env=vulkan1.3 -O -DEXPERT_TILE -DTOKEN_TILE=$* $< -o $@
 
-all: build/qwen4_norm_decode.spv
+all: build/qwen4_mix_q8.spv build/qwen4_norm_decode.spv
+build/qwen4_mix_q8.spv: shaders/qwen4_mix_q8.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
 build/qwen4_norm_decode.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O -DSTREAM_TILES=16 $< -o $@
 

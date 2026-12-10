@@ -40,6 +40,15 @@ On the production GSQ-RCO-IQ3_XXS checkpoint with more memory headroom, English 
 
 The central driver can run the locally built HIP verifier at width one with suffix lookup disabled. On English trial zero both the Q4 and IQ3 controls produced 256 rounds, zero proposals and incoherent continuations that diverged from Hamaguri on the first token. The Q4 timing was 103.27 emitted tok/s and the IQ3 timing was 115.69. Numerical parity is unresolved for this local build and pack, so the published runs remain the reference for valid Strata output.
 
+On a repeat with both UD-Q4_K_M shards checked against their published SHA-256 hashes, ordinary decode on the same RX 7900 XTX gave the following rates. Each engine received the frozen trial-zero token IDs with a 256-token generation limit. The Strata-rdna3 build at `5a2a4d3` used the width-one HIP graph with zero proposals in all 256 rounds.
+
+| Prompt | Hamaguri emitted tok/s | Local Strata-rdna3 emitted tok/s |
+|---|---:|---:|
+| English | 126.67 | 102.38 |
+| Python | 100.28 | 103.17 |
+
+Both local Strata continuations were incoherent. These timings provide no evidence of a large ordinary-decode deficit for Hamaguri. They also leave the ranking on correct output open. The published 227.5 and 269.8 tok/s measure DFlash2.
+
 ```sh
 q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 draft=build/iterate/compare-q4-draft-head.gguf
@@ -268,7 +277,11 @@ bin/bench-qwen4 memory --cu-split
 
 #### Where production ordinary decode spends time
 
-On the 53,140-token RFC prose prompt, production emitted the reference 1,209 tokens at 143.81 tok/s, or 6.95 ms/token. A separate `--profile weights` run splits the generic projection label by tensor name. The first 32 generated steps averaged 7.23 ms/token in summed GPU timestamps. The table groups those timestamps without double-counting.
+The ordinary scalar path now fuses SiLU, Q8 activation packing, the Q8 mixer up projection and the four-stream weighted sum. In the 40-layer sampled graph this removes 240 dispatches, leaving 900 per token. The 80 fused sites took 0.353 ms/token in an RFC GPU profile. The former up projections, SiLU and weighted sums alone took about 0.65 ms/token. All weights retain their packed size.
+
+End-to-end rates varied more than the kernel timings. With the same 65,024-token English prompt and identical 256-token output, the control reached 144.78 tok/s. Fused runs reached 147.20 and 149.03, and the final scalar-only build reached 141.71. On the full RFC, two control runs gave 136.38 and 144.30 tok/s and two fused runs gave 144.00 and 143.18 with identical 1,209-token output. These runs establish the dispatch and mixer-time savings. They leave the size of any sustained generation gain unresolved. Multi-row DFlash2 verification retains its existing mixer after the fusion increased Python verification time.
+
+Before mixer fusion, on the 53,140-token RFC prose prompt, production emitted the reference 1,209 tokens at 143.81 tok/s, or 6.95 ms/token. A separate `--profile weights` run splits the generic projection label by tensor name. The first 32 generated steps averaged 7.23 ms/token in summed GPU timestamps. The table groups those timestamps without double-counting.
 
 | Production stages | Timed ms/token |
 |---|---:|

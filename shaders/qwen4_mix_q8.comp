@@ -1,0 +1,40 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint down, weight, normalized, output_row; } p;
+
+shared uint codes[64];
+shared float scales[8];
+
+void main() {
+    uint thread=gl_LocalInvocationIndex;
+    float low=uintBitsToFloat(w[p.down+thread])*0.25;
+    low*=1.0/(1.0+exp(-low));
+    float scale=subgroupClusteredMax(abs(low),32)/127.0;
+    uint q=scale==0 ? 0 : uint(int(roundEven(low/scale)))&255;
+    uint pack=q|(subgroupShuffleXor(q,1)<<8)|(subgroupShuffleXor(q,2)<<16)|(subgroupShuffleXor(q,3)<<24);
+    if(thread%4==0) codes[thread/4]=pack;
+    if(thread%32==0) scales[thread/32]=scale;
+    barrier();
+
+    // Eight lanes cover one 256-column Q8_0 row. Apply the four gates
+    // directly to the resident normalized streams, in model order.
+    uint channel=gl_WorkGroupID.x*32+thread/8, block=thread%8;
+    uint plane=thread%32;
+    float mixed=0;
+    [[unroll]] for(uint stream=0;stream<4;stream++) {
+        uint row=stream*2048+channel, tile=p.weight+(row/4)*272;
+        uint pair=w[tile+256+plane/2];
+        float d=unpackHalf2x16(pair)[plane%2];
+        int sum=0;
+        [[unroll]] for(uint j=0;j<8;j++)
+            sum+=dotPacked4x8EXT(int(w[tile+32*j+plane]),int(codes[8*block+j]));
+        float gate=subgroupClusteredAdd(scales[block]*d*float(sum),8);
+        mixed+=uintBitsToFloat(w[p.normalized+row])*(1.0/(1.0+exp(-gate)));
+    }
+    if(block==0) w[p.output_row+channel]=floatBitsToUint(mixed*0.25);
+}
