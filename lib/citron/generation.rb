@@ -5,14 +5,16 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, sampling: Sampling.new(draft: draft),
-            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil)
+    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, sampling: nil,
+            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
       width = dflash2_width || 8
       confidence = dflash2_confidence || 0.35
+      text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
+      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       adaptive = dflash2_adaptive.nil? ? sampling.temperature.zero? : dflash2_adaptive
       raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
@@ -25,7 +27,6 @@ module Citron
       maximum = model.metadata.fetch('qwen4exp.context_length')
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
       vocab = Vocab.open(path)
-      text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?

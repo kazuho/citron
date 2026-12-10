@@ -32,10 +32,10 @@ Citron automatically selects the first Radeon RX 7900 XTX visible to Vulkan. To 
 
 The context defaults to 262,144 tokens. Use `--context-size N` to change it. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context.
 
-Use `--reasoning off|low|high|xhigh` to select the Qwen4 reasoning effort. Pass a plain user message or a formatted conversation ending at the assistant generation prefix or a completed turn. Citron adds the model’s effort instruction and opens or closes the thinking prefix accordingly. Omit `--reasoning` to pass stdin verbatim, as `citron-bench` does for its frozen prompts.
+Citron treats plain text on stdin as a user message and defaults to reasoning off. Use `--reasoning off|low|high|xhigh` to select an effort explicitly. If stdin already starts with `<|im_start|>`, Citron preserves it unless you specify an effort. Use `--raw-prompt` for verbatim text completion.
 
 ```sh
-printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 --model "$model" --max-output-tokens 256
+echo 'What is the purpose of HTTP caching?' | bin/citron --temperature 0.7 --model "$model" --max-output-tokens 256
 ```
 
 | Reasoning | `--top-p` | `--top-k` | `--min-p` | `--presence-penalty` | `--repetition-penalty` |

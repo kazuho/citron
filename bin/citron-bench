@@ -236,7 +236,7 @@ end
 args = case mode
        when 'ordinary', 'dflash'
          # The benchmark prompts already contain the complete generation prefix.
-         cmd = ['bin/citron', '--model', options[:model], '--context-size', context_size.to_s,
+         cmd = ['bin/citron', '--raw-prompt', '--model', options[:model], '--context-size', context_size.to_s,
                 '--max-output-tokens', limit.to_s, '--seed', seed.to_s,
                 '--temperature', temperature.to_s,
                 '--top-p', top_p.to_s, '--top-k', top_k.to_s,

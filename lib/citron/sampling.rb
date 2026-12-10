@@ -4,6 +4,12 @@ module Citron
     HISTORY = 64
     attr_reader :temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
+    def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
+      raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
+      reasoning ||= 'off' unless raw_prompt || text.start_with?('<|im_start|>')
+      new(reasoning: reasoning, **options)
+    end
+
     def initialize(reasoning: nil, draft: nil, temperature: nil, top_p: nil, top_k: nil,
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
