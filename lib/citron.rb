@@ -1,2 +1,1 @@
-require_relative 'citron/qwen4_completion'
-require_relative 'citron/dflash2'
+require_relative 'citron/generation'

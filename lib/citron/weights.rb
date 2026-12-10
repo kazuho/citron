@@ -35,8 +35,6 @@ module Citron
         elsif tile_words == :compact
           status = compact_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*stride, cols, count)
           raise "invalid compact tile for #{tensor.name}" unless status.zero?
-        elsif tile_words
-          pack_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*cols/32*tile_words*4, cols, count)
         elsif expand
           convert.call(data, floats, count * cols)
           ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)
@@ -77,15 +75,6 @@ module Citron
         Weights.unmap_weights(@mapping) if @mapping
         @mapping = nil
       end
-    end
-
-    def self.embedding(io, tensor, token)
-      raise RangeError unless token.between?(0, tensor.dims[1] - 1)
-      size = row_size(tensor)
-      io.seek(tensor.offset + token * size)
-      result = "\0" * (tensor.dims.first * 4)
-      decoder(tensor).call(read_exact(io, size), result, tensor.dims.first)
-      result
     end
   end
 end

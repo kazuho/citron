@@ -5,9 +5,9 @@ Both engines read the complete text of RFC 9113 followed by H2O’s HTTP/2 heade
 Run the ordinary target, DFlash2 or the rollback check through the same benchmark driver. The English and Python presets select the frozen 65,024-token inputs and greedy sampling. The RFC presets use the 262,144-token allocation and seed 42. A label saves the generated text and timing log under `build/iterate`. Use `--expect FILE` to compare the answer byte for byte.
 
 ```sh
-bin/citron-bench-qwen4 ordinary --prompt rfc-code --label rfc-ordinary
-bin/citron-bench-qwen4 dflash --prompt python --trial 1 --label python-r1
-bin/citron-bench-qwen4 verify --prompt rfc-code --label rollback
+bin/citron-bench ordinary --prompt rfc-code --label rfc-ordinary
+bin/citron-bench dflash --prompt python --trial 1 --label python-r1
+bin/citron-bench verify --prompt rfc-code --label rollback
 ```
 
 ## Q4 and IQ3 on the same RX 7900 XTX, December 10
@@ -90,7 +90,7 @@ The matrix kernel narrows its multiply operands to FP16 and accumulates in FP32.
 
 To reproduce earlier greedy DFlash2 measurements in this document, select `--dflash2 cutoff`.
 
-`bin/citron-bench-qwen4 dflash --prompt python --trial 1` uses adaptive verification by default for greedy generation. For an explicit selection use `--dflash2 adaptive`, `--dflash2 cutoff` or `--dflash2 off` in place of the positional mode. The direct `bin/citron-qwen4-dflash2` runner accepts `CITRON_ADAPTIVE_WINDOW=0` to select the cutoff policy. Sampled DFlash2 defaults to cutoff. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
+`bin/citron-bench dflash --prompt python --trial 1` uses adaptive verification by default for greedy generation. For an explicit selection use `--dflash2 adaptive`, `--dflash2 cutoff` or `--dflash2 off` in place of the positional mode. The direct `bin/citron --draft FILE` runner accepts `CITRON_ADAPTIVE_WINDOW=0` to select the cutoff policy. Sampled DFlash2 defaults to cutoff. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
 
 The first 12 rounds use the baseline confidence cutoff of 0.35. The controller calibrates forecast confidence in eight bins, with six prior observations weighted by forecast confidence and a 0.97 decay per round. It updates acceptance only through the first rejected proposal. Timing estimates start from the earlier Q4 width replay and update from the current request. The policy can extend a prefix past the first low-confidence token or shorten one that passed the cutoff. It allocates no additional GPU buffers.
 
@@ -132,9 +132,9 @@ At width eight the raw Q8 drafter has 272.35 MiB of device-resident weights in a
 
 ```sh
 q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-bin/citron-bench-qwen4 dflash --model "$q4" --draft build/iterate/draft-q8.gguf --batch 128 --prompt python
-bin/citron-bench-qwen4 dflash --prompt python
-bin/citron-bench-qwen4 dflash --prompt rfc-code
+bin/citron-bench dflash --model "$q4" --draft build/iterate/draft-q8.gguf --batch 128 --prompt python
+bin/citron-bench dflash --prompt python
+bin/citron-bench dflash --prompt rfc-code
 ```
 
 ## Whole-model comparison with Strata
@@ -213,13 +213,13 @@ Prefill favored upstream. On Python, elapsed time to first token after model rea
 ```sh
 q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 draft=build/iterate/compare-q4-draft-head.gguf
-bin/citron-prepare-dflash2 build/iterate/draft-q8.gguf "$q4" "$draft"
-bin/citron-bench-qwen4 ordinary --model "$q4" --prompt english --label q4-control
-bin/citron-bench-qwen4 dflash --model "$q4" --draft "$draft" --batch 128 \
+tools/prepare-dflash2 build/iterate/draft-q8.gguf "$q4" "$draft"
+bin/citron-bench ordinary --model "$q4" --prompt english --label q4-control
+bin/citron-bench dflash --model "$q4" --draft "$draft" --batch 128 \
     --prompt english --label q4-snapshots --expect build/iterate/q4-control.txt
-bin/citron-bench-qwen4 strata-target --model "$q4" --prompt english --label q4-width-one
-bin/citron-bench-qwen4 strata-dflash --model "$q4" --prompt python --label q4-strata-python
-bin/citron-bench-qwen4 dflash --model "$q4" --draft "$draft" --batch 128 --prompt python --label q4-citron-python
+bin/citron-bench strata-target --model "$q4" --prompt english --label q4-width-one
+bin/citron-bench strata-dflash --model "$q4" --prompt python --label q4-strata-python
+bin/citron-bench dflash --model "$q4" --draft "$draft" --batch 128 --prompt python --label q4-citron-python
 ```
 
 The Strata modes default to the upstream executable at `build/iterate/upstream-rx7900-qwen4/strata`. Use `--strata-bin FILE` to select another installation, `--fixed-window 8` to measure full verification windows or `--profile draft` to collect drafter GPU timestamps.
@@ -243,7 +243,7 @@ At fixed width 8,192, two instrumented Strata runs measured the effect of its RD
 
 For Citron at 512, GPU timestamps cover 64,512 tokens in complete batches and sum to 20.72 s. The three dense panel projection shaders took 5.50 s, routed gate/up and down projections took 4.89 s, and the sparse attention QK and value shaders took 3.08 s together. The two projection groups account for half the measured GPU time. Both use packed dot products and subgroup reductions. The upstream engine enables RDNA3 matrix-core prompt kernels. Its timing categories group operations differently, so the traces give no direct per-kernel decomposition of the gap between engines.
 
-Use `bin/citron-bench-qwen4 dflash --model "$q4" --batch 512 --prompt python --profile full` for the Citron shader timings and the corresponding `strata-dflash` command with `--batch 8192` for upstream timings. Set `STRATA_PREFILL_CPU_SHARE=0` to repeat the 512-token GPU-only Strata control.
+Use `bin/citron-bench dflash --model "$q4" --batch 512 --prompt python --profile full` for the Citron shader timings and the corresponding `strata-dflash` command with `--batch 8192` for upstream timings. Set `STRATA_PREFILL_CPU_SHARE=0` to repeat the 512-token GPU-only Strata control.
 
 ### One model-wide prefill workspace on the 7900 XTX
 
@@ -269,8 +269,8 @@ An intermediate GPU trace compared complete batches only, covering 64,512 tokens
 Layer replay on the first 8,192 real prompt embeddings compared one wide dispatch with sixteen 512-token dispatches. Layers 0, 2, 4 and 20 reproduced every output row bit for bit given the same input. In a staged replay of layer 1, the normalized input matched and the BF16 `ple_key` projection differed by up to 4.77e-7 in the first differing row. The replay establishes a batch-sensitive arithmetic difference. Its contribution to the later greedy-token divergence is unresolved.
 
 ```sh
-bin/citron-bench-qwen4 ordinary --model "$q4" --batch 8192 --prompt python --limit 256 --label wide-target
-bin/citron-bench-qwen4 dflash --model "$q4" --batch 8192 --prompt python --limit 256 \
+bin/citron-bench ordinary --model "$q4" --batch 8192 --prompt python --limit 256 --label wide-target
+bin/citron-bench dflash --model "$q4" --batch 8192 --prompt python --limit 256 \
     --label wide-dflash --expect build/iterate/wide-target.txt
 ```
 
@@ -300,15 +300,15 @@ On the separate 53,145-token RFC 9113 and H2O header prompt, the IQ3_XXS target 
 The matrix attention check compares nine selected-context lengths against the FP32 split-softmax reference. Maximum absolute output error was 0.0000830. The pooled indexer test covers causal boundaries, a partial 16-row tile and multiple groups of keys. Splitting each FP32 query into high and low components before narrowing to FP16 reduced the maximum absolute score difference from the FP32 reference to 0.0000086.
 
 ```sh
-bin/citron-bench-qwen4 dflash --model "$q4" --prompt python --limit 256 --label local-python
-bin/citron-bench-qwen4 ordinary --model "$q4" --prompt python --limit 256 \
+bin/citron-bench dflash --model "$q4" --prompt python --limit 256 --label local-python
+bin/citron-bench ordinary --model "$q4" --prompt python --limit 256 \
     --label target-python --expect build/iterate/local-python.txt
-bin/citron-bench-qwen4 strata-dflash --model "$q4" --batch 8192 --prompt python --limit 256 --label upstream-python
+bin/citron-bench strata-dflash --model "$q4" --batch 8192 --prompt python --limit 256 --label upstream-python
 ```
 
 ### GPU memory and the 256k context
 
-These measurements used greedy Q8 DFlash2 on the same RX 7900 XTX. The AMD driver reported 23.984 GiB of VRAM and 0.026 GiB in use before each run. The peak is the board-wide `mem_info_vram_used` counter sampled every 50 ms across model loading, prefill and generation. Pass `--vram` to `bin/citron-bench-qwen4` to repeat the measurement.
+These measurements used greedy Q8 DFlash2 on the same RX 7900 XTX. The AMD driver reported 23.984 GiB of VRAM and 0.026 GiB in use before each run. The peak is the board-wide `mem_info_vram_used` counter sampled every 50 ms across model loading, prefill and generation. Pass `--vram` to `bin/citron-bench` to repeat the measurement.
 
 | Target | Allocated context | Actual input | Batch | Peak board VRAM | Time to first token |
 |---|---:|---:|---:|---:|---:|
@@ -363,16 +363,16 @@ The embedding lookup decodes GGUF rows directly into the mapped upload ranges. T
 Before packing K/V scales, the ordinary RFC code run took 18.528 seconds to first token and emitted 141.92 tok/s. The DFlash2 decode medians were 140.90 on English and 211.82 on Python. The compact cache primarily saves memory. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
 
 ```sh
-bin/citron-bench-qwen4 llama --prompt rfc-code --label llama-rfc
-bin/citron-bench-qwen4 llama --prompt english --batch 8192 --label llama-english-b8192
-bin/citron-bench-qwen4 llama-dflash --prompt rfc-code --draft build/verifier/dflash2-shared-head.gguf --label llama-dflash-rfc
-bin/citron-bench-qwen4 llama-dflash --prompt english --trial 0 --label llama-dflash-english
-bin/citron-bench-qwen4 dflash --prompt english --trial 0 --label citron-dflash-english
+bin/citron-bench llama --prompt rfc-code --label llama-rfc
+bin/citron-bench llama --prompt english --batch 8192 --label llama-english-b8192
+bin/citron-bench llama-dflash --prompt rfc-code --draft build/verifier/dflash2-shared-head.gguf --label llama-dflash-rfc
+bin/citron-bench llama-dflash --prompt english --trial 0 --label llama-dflash-english
+bin/citron-bench dflash --prompt english --trial 0 --label citron-dflash-english
 ```
 
 ## Lane and stride measurements on the RX 7900 XTX
 
-`bin/citron-bench-qwen4 memory` reads a 512 MiB device-local buffer filled with seeded random words. Each layout consumes every input word once and returns one checksum per 64 KiB of input. Timing covers submission through checksum readback. The driver shuffles the order on each round and reports the median and quartiles from 36 rounds after five warm-ups. It checks sums against the CPU and reads back the subgroup size from every workgroup. GB/s counts useful input bytes.
+`bin/citron-bench memory` reads a 512 MiB device-local buffer filled with seeded random words. Each layout consumes every input word once and returns one checksum per 64 KiB of input. Timing covers submission through checksum readback. The driver shuffles the order on each round and reports the median and quartiles from 36 rounds after five warm-ups. It checks sums against the CPU and reads back the subgroup size from every workgroup. GB/s counts useful input bytes.
 
 | Access pattern | Default wave64, GB/s | Requested wave32, GB/s |
 |---|---:|---:|
@@ -392,10 +392,10 @@ On the 65,024-token English prompt, forcing wave32 on the wide quantized project
 Scalar decode has fewer token rows. The new down projection keeps each wave32 on two neighboring output channels and visits all eight selected experts in routing order. Each workgroup computes eight channels. Across 32 actual decode steps the down stage fell from 0.349 to 0.321 ms and gate/up from 0.639 to 0.602 ms. Running one 32-lane team on the old two-channel workgroup raised down time to 0.437 ms. The new path also fuses residual-stream RMS and Q8 preparation for short windows. At RFC depth the median scalar step took 6.789 ms, or 337.7 GB/s for one useful read of the 2.292 GB of active weights. All 29 rollback checks passed. In alternating cold RFC prose runs, `ed17b19` emitted 139.90 and 141.27 tok/s and the new build emitted 142.41 and 143.03 tok/s. All four produced the same 1,209-token answer and used 16.486 GiB of target arenas.
 
 ```sh
-bin/citron-bench-qwen4 memory
-bin/citron-bench-qwen4 memory --wave32 --defer-neighbors
-bin/citron-bench-qwen4 routes --prompt english --label expert-read-sweep
-bin/citron-bench-qwen4 ordinary --prompt rfc-code --profile decode --label decode-stages
+bin/citron-bench memory
+bin/citron-bench memory --wave32 --defer-neighbors
+bin/citron-bench routes --prompt english --label expert-read-sweep
+bin/citron-bench ordinary --prompt rfc-code --profile decode --label decode-stages
 ```
 
 ### How many experts should run together during decode?
@@ -418,7 +418,7 @@ The one-expert pipeline also passed all 29 accepted-prefix and rollback checks a
 
 #### Reading one expert after another in one dispatch
 
-`bin/citron-bench-qwen4 routes --fetch --prompt english` samples 16 real top-eight router rows from the first 8,192 tokens of the frozen English prompt. Each timed dispatch reads the eight IDs on device and all 10,813,440 bytes of their block-7 IQ3_S gate, up and down tensors in the same compact layout as inference. A separate dispatch streams through a disjoint 256 MiB buffer before each timed fetch. The driver shuffles the configurations and rows together, collects nine timed rounds after two warm-ups, and checks the output against a CPU checksum over every 32-bit word of the selected tensors. The table gives median useful GB/s with eager reads of all eight IDs.
+`bin/citron-bench routes --fetch --prompt english` samples 16 real top-eight router rows from the first 8,192 tokens of the frozen English prompt. Each timed dispatch reads the eight IDs on device and all 10,813,440 bytes of their block-7 IQ3_S gate, up and down tensors in the same compact layout as inference. A separate dispatch streams through a disjoint 256 MiB buffer before each timed fetch. The driver shuffles the configurations and rows together, collects nine timed rounds after two warm-ups, and checks the output against a CPU checksum over every 32-bit word of the selected tensors. The table gives median useful GB/s with eager reads of all eight IDs.
 
 | 64-thread workgroups | One expert at a time | Eight streams |
 |---:|---:|---:|
@@ -432,9 +432,9 @@ Every lane reads adjacent 16-byte values with its neighbors. In the one-stream c
 The full-group inference down projection now resolves all eight compact weight addresses before starting its unrolled loop. It consumes one expert at a time and accumulates in routing order. On the project brief, alternating builds in control, eager, eager, control order took 0.321, 0.311, 0.312 and 0.323 ms per token in the down stage. All four runs matched the 96-token control. On the full RFC, ordinary decode with eager addresses emitted the same 1,209 tokens at 142.82 tok/s. The previous 142.41 and 143.03 tok/s runs bracket that result. At RFC code depth all 29 accepted-prefix cases matched the independent scalar candidate rows and full next-token logits.
 
 ```sh
-bin/citron-bench-qwen4 ordinary --prompt rfc-prose --label all-eight
-bin/citron-bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --label serial --expect build/iterate/all-eight.txt
-bin/citron-bench-qwen4 ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --overlap-experts --label pipelined --expect build/iterate/all-eight.txt
+bin/citron-bench ordinary --prompt rfc-prose --label all-eight
+bin/citron-bench ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --label serial --expect build/iterate/all-eight.txt
+bin/citron-bench ordinary --prompt rfc-prose --expert-group 1 --gate-rows 4 --overlap-experts --label pipelined --expect build/iterate/all-eight.txt
 ```
 
 #### Gate/up with real dot products
@@ -458,7 +458,7 @@ The fused kernel took 0.775, 0.606, 0.552 and 0.600 ms with 128, 256, 512 and 1,
 
 On the 53,140-token RFC prose prompt, one and eight streams in the 512-wave kernel delivered 134.49 and 136.55 emitted tok/s. The previous and new fused layouts delivered 141.75 and 142.14 tok/s. All four runs produced the same 1,209-token answer and used 16.486 GiB of device arenas, including 13.060 GiB of weights. The 0.39 tok/s difference between the fused layouts is within ordinary whole-run variation.
 
-`bin/citron-bench-qwen4 ordinary --prompt examples/summary-prompt.txt --limit 96 --profile gate-replay` records each scalar gate/up dispatch twice in succession. The second dispatch reads the same compact weights, inputs and tables and overwrites the same output. The new fused kernel took 0.551 and 0.555 ms on its first pass in two runs, and 0.376 and 0.384 ms on immediate replay. With `--gate-streams 1` the first pass and replay took 0.750 and 0.535 ms, and with eight streams they took 0.768 and 0.536 ms. All runs matched the 96-token control. These timings show sensitivity to data reuse. They include the arithmetic, synchronization and cache effects, and provide no individual DRAM stall counters. At RFC depth the new fused kernel also passed all 29 rollback and next-token logit checks.
+`bin/citron-bench ordinary --prompt examples/summary-prompt.txt --limit 96 --profile gate-replay` records each scalar gate/up dispatch twice in succession. The second dispatch reads the same compact weights, inputs and tables and overwrites the same output. The new fused kernel took 0.551 and 0.555 ms on its first pass in two runs, and 0.376 and 0.384 ms on immediate replay. With `--gate-streams 1` the first pass and replay took 0.750 and 0.535 ms, and with eight streams they took 0.768 and 0.536 ms. All runs matched the 96-token control. These timings show sensitivity to data reuse. They include the arithmetic, synchronization and cache effects, and provide no individual DRAM stall counters. At RFC depth the new fused kernel also passed all 29 rollback and next-token logit checks.
 
 #### Fusing gate/up and down for one expert at a time
 
@@ -485,9 +485,9 @@ In the isolated single-expert control, eight groups and above took about 10.12 �
 On the 53,140-token RFC prose prompt, ordinary decode produced the same 1,209-token answer at 143.78 tok/s with the production kernels, 136.00 with the concurrent 64-value fused kernel, 92.27 with the ordered single dispatch and 73.07 with strict device-wide ordering. These runs used no per-stage timestamps. The 64-value ordered path also passed all 29 reference prefix and next-token logit checks on the 53,145-token RFC code prompt.
 
 ```sh
-bin/citron-bench-qwen4 routes --fetch --fetch-threads 512 --prompt english --label serial-fetch
-bin/citron-bench-qwen4 ordinary --fused-expert-rows 64 --fused-order serial --prompt rfc-prose --label serial-rfc
-bin/citron-bench-qwen4 verify --fused-expert-rows 64 --fused-order serial --prompt rfc-code --label serial-logits
+bin/citron-bench routes --fetch --fetch-threads 512 --prompt english --label serial-fetch
+bin/citron-bench ordinary --fused-expert-rows 64 --fused-order serial --prompt rfc-prose --label serial-rfc
+bin/citron-bench verify --fused-expert-rows 64 --fused-order serial --prompt rfc-code --label serial-logits
 ```
 
 #### Spreading one serial expert across the GPU
@@ -520,13 +520,13 @@ With the same gate/up and down shaders, `--all-ups-first` runs nine gate/up disp
 Removing eight barriers from the staggered order improved emitted throughput by 13.4%. Earlier overlap trials using two alternating activation buffers reached 125.24 and 127.65 tok/s. With a separate Q8 packing stage, overlap reached 124.68 tok/s. These runs used ordinary decode, and each answer matched the production control byte for byte.
 
 ```sh
-bin/citron-bench-qwen4 ordinary --prompt rfc-prose --label spread-control
-bin/citron-bench-qwen4 ordinary --serial-grid 128 --prompt rfc-prose --label spread-local --expect build/iterate/spread-control.txt
-bin/citron-bench-qwen4 ordinary --serial-grid 128 --pack-hidden --prompt rfc-prose --label spread-packed --expect build/iterate/spread-control.txt
-bin/citron-bench-qwen4 ordinary --serial-grid 128 --all-ups-first --prompt rfc-prose --label spread-passes --expect build/iterate/spread-control.txt
-bin/citron-bench-qwen4 ordinary --serial-grid 128 --stagger-experts --prompt rfc-prose --label spread-stagger --expect build/iterate/spread-control.txt
-bin/citron-bench-qwen4 ordinary --serial-grid 128 --overlap-experts --prompt rfc-prose --label spread-overlap --expect build/iterate/spread-control.txt
-bin/citron-bench-qwen4 verify --serial-grid 128 --prompt rfc-code --label spread-logits
+bin/citron-bench ordinary --prompt rfc-prose --label spread-control
+bin/citron-bench ordinary --serial-grid 128 --prompt rfc-prose --label spread-local --expect build/iterate/spread-control.txt
+bin/citron-bench ordinary --serial-grid 128 --pack-hidden --prompt rfc-prose --label spread-packed --expect build/iterate/spread-control.txt
+bin/citron-bench ordinary --serial-grid 128 --all-ups-first --prompt rfc-prose --label spread-passes --expect build/iterate/spread-control.txt
+bin/citron-bench ordinary --serial-grid 128 --stagger-experts --prompt rfc-prose --label spread-stagger --expect build/iterate/spread-control.txt
+bin/citron-bench ordinary --serial-grid 128 --overlap-experts --prompt rfc-prose --label spread-overlap --expect build/iterate/spread-control.txt
+bin/citron-bench verify --serial-grid 128 --prompt rfc-code --label spread-logits
 ```
 
 #### Bandwidth on disjoint halves of the 7900 XTX
@@ -535,7 +535,7 @@ The optional HIP diagnostic creates streams with complementary hardware masks. A
 
 ```sh
 rake hip
-bin/citron-bench-qwen4 memory --cu-split
+bin/citron-bench memory --cu-split
 ```
 
 #### Where production ordinary decode spends time
@@ -562,8 +562,8 @@ During ordinary generation, 76 samples of the RX 7900 XTX's amdgpu sysfs sensors
 As a scheduling control, `--dispatch-control` adds eight pairs of joined dispatches before the production expert projections in every layer. Each launches 128 groups with the corresponding gate or down workgroup size, reads zero weights and writes one scratch word per group. This adds the 640 projection dispatches per token that distinguish the two-stage serial grid from production, while retaining production arithmetic. Two uninstrumented runs reached 132.66 and 132.26 tok/s. Their extra cost was 0.58 and 0.61 ms/token. All runs matched the RFC answer byte for byte. This measures the cost of the added grids and their barriers together.
 
 ```sh
-bin/citron-bench-qwen4 ordinary --profile weights --prompt rfc-prose --label production-weights
-bin/citron-bench-qwen4 ordinary --dispatch-control --prompt rfc-prose --label dispatch-cost --expect build/iterate/production-weights.txt
+bin/citron-bench ordinary --profile weights --prompt rfc-prose --label production-weights
+bin/citron-bench ordinary --dispatch-control --prompt rfc-prose --label dispatch-cost --expect build/iterate/production-weights.txt
 ```
 
 ## Same-card comparison with Strata-rdna3
@@ -583,7 +583,7 @@ On IQ3, Citron's first 64,512 input tokens spent 3.25 s scoring selected keys an
 
 The recurrent kernel reads keys, queries, value pairs and coefficients eight positions ahead while each workgroup holds two state columns. In a 256-position GPU replay with a padded tail it fell from 0.188 to 0.145 ms. All final state words and output rows matched. On the frozen English prompt ordinary generation took 22.101 s (2,942 input tok/s). On frozen Python it took 22.966 s (2,831 input tok/s). The RFC code runs took 19.251 and 19.486 s (2,761 and 2,727 input tok/s). All four ordinary continuations matched their controls.
 
-The verifier now groups up to eight layers per arena and keeps each of the five draft feature taps accessible. At 262,144 positions, its 512-token prompt schedule fits in 17.166 GiB of target arenas. With the former four-layer grouping the 128-token schedule required about 17.35 GiB. Speculative windows of two or four tokens share each decoded backbone weight across the window. A 256-lane radix selector handles the cutoff at short widths. The recurrent kernel writes the exact rollback state as it advances each verified token. At 64k depth the old eight-token cutoff took 2.56 ms, and the new one took 0.42 ms. The recurrent update and prefix saves fell from 1.54 to 0.44 ms. Use `CITRON_PROFILE_VERIFY_WIDTH=8 bin/citron-bench-qwen4-verifier MODEL PROMPT` to profile that width.
+The verifier now groups up to eight layers per arena and keeps each of the five draft feature taps accessible. At 262,144 positions, its 512-token prompt schedule fits in 17.166 GiB of target arenas. With the former four-layer grouping the 128-token schedule required about 17.35 GiB. Speculative windows of two or four tokens share each decoded backbone weight across the window. A 256-lane radix selector handles the cutoff at short widths. The recurrent kernel writes the exact rollback state as it advances each verified token. At 64k depth the old eight-token cutoff took 2.56 ms, and the new one took 0.42 ms. The recurrent update and prefix saves fell from 1.54 to 0.44 ms. Use `CITRON_PROFILE_VERIFY_WIDTH=8 tools/bench-qwen4-verifier MODEL PROMPT` to profile that width.
 
 On the full RFC, DFlash2 with the BF16 draft took 22.394 s to first token (2,373 input tok/s) and emitted 204.99 tok/s, up from 1,906 and 180.68 respectively. Both runs accepted 273 of 493 proposals in 97 rounds and emitted the same 368 tokens. A separate check exercised all 13 rollback cases at widths 1, 2, 4 and 8 against sequential candidate rows and full next-token logits.
 
@@ -594,7 +594,7 @@ The verifier processes the remaining prompt in complete groups of 32 before step
 | English | 122.19 / 91.46 / 95.63 | 95.63 | 227.5 |
 | Python | 212.60 / 159.20 / 181.32 | 181.32 | 269.8 |
 
-Each run reproduced the ordinary runner’s 256 output tokens. The English trials emitted 2.06–2.53 tokens per round and the Python trials 3.81–4.11. These are measured end-to-end rates including draft, target verification, rollback and feature transfer. The Q8 draft used 912.70 MiB in the llama.cpp Vulkan model buffer, compared with 1,151.76 MiB for BF16. Reproduce the Q8 draft from the BF16 draft with `llama-quantize --tensor-type 'selector_.*=bf16' DRAFT_BF16.gguf DRAFT_Q8.gguf q8_0`, then run `bin/citron-prepare-dflash2 DRAFT_Q8.gguf TARGET.gguf DRAFT_Q8_HEAD.gguf` to attach the target embedding and output head.
+Each run reproduced the ordinary runner’s 256 output tokens. The English trials emitted 2.06–2.53 tokens per round and the Python trials 3.81–4.11. These are measured end-to-end rates including draft, target verification, rollback and feature transfer. The Q8 draft used 912.70 MiB in the llama.cpp Vulkan model buffer, compared with 1,151.76 MiB for BF16. Reproduce the Q8 draft from the BF16 draft with `llama-quantize --tensor-type 'selector_.*=bf16' DRAFT_BF16.gguf DRAFT_Q8.gguf q8_0`, then run `tools/prepare-dflash2 DRAFT_Q8.gguf TARGET.gguf DRAFT_Q8_HEAD.gguf` to attach the target embedding and output head.
 
 Batching the disjoint state copies in each verifier arena reduced the median partial-prefix restore from 1.381 to 1.055 ms at 53,145 active positions. All 13 full-logit checks passed. The complete RFC run emitted 207.41 tok/s, and greedy English and Python trial zero emitted 126.13 and 215.50 tok/s, with identical answers. Strata also uses cumulative selector confidence. Applying its 0.35 cumulative cutoff to Citron’s Q8 draft with a top-one greedy target gave 128.95 English and 194.11 Python on trial zero. The per-position cutoff gave 125.44 and 214.62 in the same experiment. Citron retains the per-position cutoff.
 
@@ -632,11 +632,11 @@ Citron measures from model readiness to first emitted token. The English and Pyt
 
 The previous ordinary runner reached 2,128–2,133 input tokens/s on the RFC code prompt. The same IQ3_XXS checkpoint in llama.cpp measured 1,875 tokens/s for prompt evaluation. On the frozen English input, Citron now reaches 36.3% of Strata-rdna3’s published 6,916 tokens/s aggregate near 64k. The fork used UD-Q4_K_M. [Strata configuration and results](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
 
-A layer-7 replay evaluated all 65,536 real expert assignments from the first 8,192 RFC tokens. With 768-token batches, the paired 16-assignment projection took 11.02 ms and the 64-assignment segments took 9.08 ms. The 64-assignment segments averaged 28.0 real assignments each at this batch width. They used 67,878 order words including descriptors, down from 82,544 including padding. All 33,554,432 float32 outputs matched bit for bit. These GPU times exclude order construction and transfers. [Reproduce the replay](../bin/citron-bench-qwen4-expert-prefill)
+A layer-7 replay evaluated all 65,536 real expert assignments from the first 8,192 RFC tokens. With 768-token batches, the paired 16-assignment projection took 11.02 ms and the 64-assignment segments took 9.08 ms. The 64-assignment segments averaged 28.0 real assignments each at this batch width. They used 67,878 order words including descriptors, down from 82,544 including padding. All 33,554,432 float32 outputs matched bit for bit. These GPU times exclude order construction and transfers. [Reproduce the replay](../tools/bench-qwen4-expert-prefill)
 
 In the last full 768-token RFC batch, GPU timestamps totaled 56.5 ms for the routed projections and 102.8 ms for the dense and shared-expert projections. The latter included 25.5 ms on the checkpoint’s BF16 projections. Pool scoring, cutoff selection and sparse attention took another 75.4 ms. Reaching 5,900 input tokens/s allows 130.2 ms for the entire batch. The routed and dense projections together already exceed that budget.
 
-Reusing sparse-attention scratch across layers and allocating larger overlapping intermediates first made room for the wider batch. With the initial paired projection kernels alone, a batch-width sweep over the 53,145-token RFC took 23.905, 23.086 and 25.317 s at 512, 768 and 1,024 tokens respectively. The corresponding target device arenas measured 16.503, 16.650 and 16.832 GiB. Every width reproduced the reference answer. [Arena allocation](../lib/citron/qwen4_completion.rb)
+Reusing sparse-attention scratch across layers and allocating larger overlapping intermediates first made room for the wider batch. With the initial paired projection kernels alone, a batch-width sweep over the 53,145-token RFC took 23.905, 23.086 and 25.317 s at 512, 768 and 1,024 tokens respectively. The corresponding target device arenas measured 16.503, 16.650 and 16.832 GiB. Every width reproduced the reference answer. [Arena allocation](../lib/citron/qwen4_prompt_graph.rb)
 
 ## Compact integer matrix prefill on the RX 7900 XTX
 
@@ -655,11 +655,11 @@ The RFC C and prose answers matched the earlier 302- and 1,209-token answers byt
 
 For large 2,048-column IQ4_XS projections, a 256-invocation workgroup unpacks a tile of compact GGUF weights into shared memory, stages the matching Q8 inputs there, and computes 64 output channels for 64 prompt positions. Eight wave32 subgroups use integer matrix instructions. The kernel applies each 32-column block's float32 scale and reproduces the packed-dot reduction order. The routed gate/up and down projections group eight token assignments by expert and reuse their Q8 inputs for pairs of output channels. These shapes use the 7900 fork's on-chip weight reuse and the 5090 branch's token-indexed grouping. [Integer matrix shader](../shaders/qwen4_iq4_matrix_prompt.comp) · [Routed projection](../shaders/qwen4_routed_prompt.comp)
 
-Sparse attention unpacks a selected Q8 key once for eight query heads. Each 16-position tile writes its softmax factors, maximum and denominator. The value stage combines four ordered sums per output channel. Limiting the number of live score rows lets the next window reuse the same storage. Independent workgroups normalize and rotate each completed pool of four index keys. Only the first group reads the preceding batch's raw keys and writes the final four-key history. A GPU regression test compares both history and pooled keys with scalar replay for all four possible starting offsets. [Query and key shader](../shaders/qwen4_sparse_qk.comp) · [Value accumulation](../shaders/qwen4_sparse_value.comp) · [Index key pooling](../shaders/qwen4_pool_prompt.comp) · [GPU checks](../bin/citron-check-qwen4-selection)
+Sparse attention unpacks a selected Q8 key once for eight query heads. Each 16-position tile writes its softmax factors, maximum and denominator. The value stage combines four ordered sums per output channel. Limiting the number of live score rows lets the next window reuse the same storage. Independent workgroups normalize and rotate each completed pool of four index keys. Only the first group reads the preceding batch's raw keys and writes the final four-key history. A GPU regression test compares both history and pooled keys with scalar replay for all four possible starting offsets. [Query and key shader](../shaders/qwen4_sparse_qk.comp) · [Value accumulation](../shaders/qwen4_sparse_value.comp) · [Index key pooling](../shaders/qwen4_pool_prompt.comp) · [GPU checks](../tools/check-qwen4-selection)
 
 The Gated DeltaNet workgroup advances two adjacent state columns through the prompt together. They share the key, query and coefficients, while each column retains the scalar 64-lane reduction and contraction points. A 48-position GPU comparison checked all 12,288 output and 32,768 final state words. In a late 512-token batch, the recurrent kernel went from 15.75 to 12.45 ms. The sparse Q/K pass went from 25.3 to 10.9 ms, and pooling from 6.13 to 0.044 ms. The largest remaining stages were routed projections at 53.5 ms and backbone/shared projections at 79.6 ms combined. Together these exceed the entire 86.8 ms batch budget for 5,900 input tokens/s. [Recurrent shader](../shaders/qwen4_delta_prompt.comp)
 
-An FP16 matrix trial reached 2,052 input tokens/s on the RFC code prompt. Its generated function failed the `SIZE_MAX` case. At 20 fixed next-token positions across five RFC depths, its top prediction matched the packed-dot control at 12 positions. The production integer matrix tile matches the control's float32 projection output bit for bit in the isolated IQ4_XS replay. A separate integer matrix trial for routed IQ3_S gate/up also matched all 33.6 million reference outputs, but took 25.22 ms for 512-token routing batches against 13.10 ms with the paired packed-dot shader. At 8,192 tokens the two 16-assignment kernels took 18.05 ms with matrix instructions and 11.06 ms with packed dots. [Matrix regression](../bin/citron-check-tile-matvec) · [Routed replay](../bin/citron-bench-qwen4-expert-prefill)
+An FP16 matrix trial reached 2,052 input tokens/s on the RFC code prompt. Its generated function failed the `SIZE_MAX` case. At 20 fixed next-token positions across five RFC depths, its top prediction matched the packed-dot control at 12 positions. The production integer matrix tile matches the control's float32 projection output bit for bit in the isolated IQ4_XS replay. A separate integer matrix trial for routed IQ3_S gate/up also matched all 33.6 million reference outputs, but took 25.22 ms for 512-token routing batches against 13.10 ms with the paired packed-dot shader. At 8,192 tokens the two 16-assignment kernels took 18.05 ms with matrix instructions and 11.06 ms with packed dots. [Matrix regression](../tools/check-tile-matvec) · [Routed replay](../tools/bench-qwen4-expert-prefill)
 
 ## Compact prefill compared with llama.cpp
 
@@ -681,7 +681,7 @@ The full prose prompt produced its previous 1,209-token answer, and the DFlash2 
 
 ## Routing batch size and matrix throughput
 
-Ordinary generation groups up to eight layers in one Vulkan arena so they reuse the same token-local storage. Intermediate layer outputs can be recycled after their last consumer. The diagnostic runner can still retain them. At 512 input tokens per batch the routed projections reuse each compact weight tile across eight assignments. When fewer than 512 tokens remain, the runner processes exact groups of 32 and leaves the final positions for scalar replay. This preserves causal and recurrent state without padding. For a 262,144-token allocation the target arenas fell from 17.609 to 17.471 GiB and host transfer buffers grew from 10.01 to 20.01 MiB. Resident weights remained at 13.060 GiB. [Prompt runner](../bin/citron-qwen4-completion) · [Arena and tail schedule](../lib/citron/qwen4_completion.rb)
+Ordinary generation groups up to eight layers in one Vulkan arena so they reuse the same token-local storage. Intermediate layer outputs can be recycled after their last consumer. The diagnostic runner can still retain them. At 512 input tokens per batch the routed projections reuse each compact weight tile across eight assignments. When fewer than 512 tokens remain, the runner processes exact groups of 32 and leaves the final positions for scalar replay. This preserves causal and recurrent state without padding. For a 262,144-token allocation the target arenas fell from 17.609 to 17.471 GiB and host transfer buffers grew from 10.01 to 20.01 MiB. Resident weights remained at 13.060 GiB. [Prompt runner](../bin/citron) · [Arena and tail schedule](../lib/citron/qwen4_prompt_graph.rb)
 
 | Ordinary prefill on one 7900 XTX | Input tokens | Time to first output (s) | Input tokens/s | Verified continuation |
 |---|---:|---:|---:|---|
@@ -693,7 +693,7 @@ The English trial used greedy decoding and a 65,536-token allocation. Its device
 
 In a timestamped 512-token batch near position 53k, the two dense and shared-expert projection kernels totaled 91.65 ms. Routed projections took 59.28 ms, sparse attention took 48.83 ms, index scoring took 21.84 ms and attention merge took 14.54 ms. The 5,900 input tokens/s target allows 86.78 ms per 512 tokens. The fork’s 6,916 rate allows 74.03 ms. Dense and shared projections alone exceed both budgets. Sparse attention, index scoring and merge together take another 85.22 ms. These stage timings describe one late batch. The throughput table measures the full prompt.
 
-A separate GPU replay captured block 7’s eight expert IDs and Q8 input for each of the first 8,192 RFC tokens. It evaluated that layer’s actual IQ3_S gate and up weights and SwiGLU on all 65,536 assignments, with the same work split into different routing batches. Times are medians of the last five of eight warm GPU replays, summed across dispatches. They exclude constructing the expert order, transfers and readback. All integer-dot configurations produced the same 33,554,432 float32 values bit for bit. Run `bin/citron-bench-qwen4-expert-prefill "$model" build/qwen4/code.prompt` to capture the routing and replay all six configurations. [GPU replay](../bin/citron-bench-qwen4-expert-prefill)
+A separate GPU replay captured block 7’s eight expert IDs and Q8 input for each of the first 8,192 RFC tokens. It evaluated that layer’s actual IQ3_S gate and up weights and SwiGLU on all 65,536 assignments, with the same work split into different routing batches. Times are medians of the last five of eight warm GPU replays, summed across dispatches. They exclude constructing the expert order, transfers and readback. All integer-dot configurations produced the same 33,554,432 float32 values bit for bit. Run `tools/bench-qwen4-expert-prefill "$model" build/qwen4/code.prompt` to capture the routing and replay all six configurations. [GPU replay](../tools/bench-qwen4-expert-prefill)
 
 | Routing batch | Assigned rows per tile | Actual / padded assignments | Gate, up and SwiGLU (ms) |
 |---:|---:|---:|---:|
@@ -830,12 +830,12 @@ export MESA_VK_DEVICE_SELECT='1002:744c!' CITRON_CONTEXT=262144
 export CITRON_TEMP=1 CITRON_TOP_K=20 CITRON_TOP_P=0.95 CITRON_SEED=42
 unset CITRON_PREFILL_BATCH
 rake
-bin/citron-prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
-bin/citron-qwen4-dflash2 "$model" build/dflash2-shared.gguf build/qwen4/prose.prompt 2048
-bin/citron-qwen4-dflash2 "$model" build/dflash2-shared.gguf build/qwen4/code.prompt 1024
-bin/citron-bench-qwen4-verifier "$model" build/qwen4/code.prompt
-rake shaders
-bin/citron-bench-read-bandwidth
+tools/prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
+bin/citron --draft build/dflash2-shared.gguf "$model" build/qwen4/prose.prompt 2048
+bin/citron --draft build/dflash2-shared.gguf "$model" build/qwen4/code.prompt 1024
+tools/bench-qwen4-verifier "$model" build/qwen4/code.prompt
+rake diagnostics
+tools/bench-read-bandwidth
 ```
 
 ## Earlier RX 7900 XTX results at `4d1d9c2`
@@ -895,7 +895,7 @@ for task in prose code; do
     examples/qwen4-reading-prompt build/qwen4/rfc9113.txt build/qwen4/http2_common.h "$task" > "$prompt"
     limit=512
     if [ "$task" = prose ]; then limit=2048; fi
-    bin/citron-qwen4-completion "$model" "$prompt" "$limit"
+    bin/citron "$model" "$prompt" "$limit"
     "$llama" -m "$model" -bf "$prompt" --no-escape -no-cnv --no-display-prompt --simple-io --color off \
         -ngl 99 -ctk q8_0 -ctv q8_0 -c 262144 --temp 1 --top-k 20 --top-p 0.95 --min-p 0 \
         --repeat-penalty 1 --seed 42 -n "$limit" --no-warmup --perf

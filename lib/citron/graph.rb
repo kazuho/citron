@@ -1,16 +1,11 @@
 require_relative 'compute'
 require_relative 'weights'
-require_relative 'qwen35_prefill'
+require_relative 'graph_prefill'
 
 module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
-  class Qwen35
+  class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    # Shader format and words of storage per 32 weights.
-    TILES = { 'IQ2_XXS' => [2,3], 'IQ2_XS' => [7,3], 'IQ2_S' => [8,3],
-              'IQ3_XXS' => [3,4], 'IQ3_S' => [4,4], 'IQ4_XS' => [5,9],
-              'Q8_0' => [5,9], 'Q4_K' => [6,5], 'IQ1_S' => [9,9], 'IQ1_M' => [9,9],
-              'Q3_K' => [9,9], 'Q2_K' => [10,4] }.freeze
     attr_reader :input, :output, :position, :checkpoints
 
     def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1)
@@ -27,7 +22,6 @@ module Citron
       @variants = {}
       @prompt_kernels = {}
       @quantized = {}
-      @normalizer = {}
       @weights = {}
       @dispatches = []
       @zero = []
@@ -46,18 +40,6 @@ module Citron
         select_output(greedy)
       end
       build_prompt_schedule if @batch > 1
-      # Prompt replay already has its own dispatch grid and packed arguments.
-      # Scalar replay groups queries in threes and merges 64 positions per tile.
-      if @grouped_decode
-        @dispatches.each_with_index do |(kernel, _, args), i|
-          next unless kernel == 1
-          tiles = (@capacity + 63) / 64
-          @dispatches[i][1] = [tiles, args[6] * args[7] / 3]
-          args[8] = tiles
-          merge = @dispatches.fetch(i + 1).last
-          merge[6, 2] = [tiles, 64]
-        end
-      end
       place_temporaries unless @temporary.empty?
     end
 
@@ -100,8 +82,8 @@ module Citron
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
-                       Compute.add_matrix_kernel(ctx, code, code.bytesize, k.start_with?('prompt_gemm') ? 1 : 0)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                       Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)
                      end
@@ -161,8 +143,6 @@ module Citron
         kernel, _, params = @dispatches[i]
         label = if kernel.zero?
                   "decode_op_#{params.first}"
-                elsif kernel == 1 && @grouped_decode
-                  'decode_attention'
                 else
                   @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
                 end
@@ -216,27 +196,19 @@ module Citron
     end
 
     def record_aux_outputs(ctx,width); end
-    def relocate_extra_inputs(resolve); end
     def relocate_extra_schedules(resolve); end
     def pinned_temporaries = [@position,@input,@output,*extra_inputs.map(&:first),*@checkpoints.values]
     def upload_extra_parameters(arena); end
     def record_extra_schedules(ctx, previous, readback); end
-    def matrix_prompt_enabled? = true
     def attention_workspace(stride, slots) = reserve(stride*slots)
     def variant_loader(_shader) = :add_variant
-    def tile_formats = TILES
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
-    def input_width = @emb
-    def extra_inputs = []
     def extra_transfer_ranges = []
-    def decode_shader = 'decode'
-    def attention_shader = @grouped_decode ? 'decode_attention' : 'attention_tile'
+    def attention_shader = 'attention_tile'
     def attention_selection(_x) = [0, @position, @capacity]
-    def head_input(x) = prepared_norm(x, 'output_norm').last
 
     def bits(x) = [x].pack('e').unpack1('L<')
-    def meta(key) = @model.metadata.fetch("qwen35.#{key}")
 
     def reserve(words)
       offset = @words
@@ -264,12 +236,6 @@ module Citron
       offset = reserve(words)
       @zero << [offset, words]
       offset
-    end
-
-    def weight_row_bytes(t, expand)
-      words = tile_formats[t.type]&.last
-      return t.dims.first / 32 * words * 4 if words
-      expand ? t.dims.first * 2 : Weights.row_size(t)
     end
 
     def weight(name)
@@ -309,7 +275,7 @@ module Citron
       end
       kernel, groups = projection_layout(cols, rows, *formats)
       y = alloc(rows)
-      record(kernel, groups, x, qx, y, cols, offset, other, residual, @normalizer.fetch(x, 0), @table_offset, rows)
+      record(kernel, groups, x, qx, y, cols, offset, other, residual, 0, @table_offset, rows)
       y
     end
 
@@ -333,42 +299,6 @@ module Citron
       y
     end
 
-    def prepared_norm(x, name, addend = 0)
-      blocks = @emb / 32
-      residual = addend.zero? ? x : alloc(@emb)
-      weighted, qx, sums, inv = alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
-      record(2, blocks, x, addend, residual, weight(name + '.weight').first, weighted, qx, sums)
-      record(0, 1, 12, sums, inv, blocks, @emb, @eps)
-      @normalizer[weighted] = inv
-      @quantized[weighted] = qx
-      [residual, weighted]
-    end
-
-    def build_layer(x, layer)
-      @layer = layer
-      _, y = prepared_norm(x, 'attn_norm')
-      attn = (layer + 1) % meta('full_attention_interval') == 0 ? attention(y) : recurrent(y)
-      residual, y = prepared_norm(x, 'post_attention_norm', attn)
-      ffn = fused_projection(y, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
-      @checkpoints[layer] = fused_projection(ffn, weight('ffn_down.weight'), residual: residual)
-    end
-
-    def recurrent(x)
-      width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
-      channels = width * (2 * kh + vh)
-      raise 'expected 4-tap convolution' unless meta('ssm.conv_kernel') == 4
-      qkv = matrix('attn_qkv', x)
-      z = matrix('attn_gate', x)
-      convolved = alloc(channels)
-      record(0, (channels + 63) / 64, 1, qkv, weight('ssm_conv1d.weight').first, state(channels * 3), convolved, channels)
-      core = alloc(width * vh)
-      record(0, width * vh, 2, convolved, matrix('ssm_alpha', x), matrix('ssm_beta', x),
-             weight('ssm_dt.bias').first, weight('ssm_a').first, state(width * width * vh),
-             core, 0, 0, width, kh, @eps)
-      gated = elementwise(3, z, norm(core, 'ssm_norm', width, vh), width * vh)
-      matrix('ssm_out', gated)
-    end
-
     def write_attention_cache(vec,blocks,_dim)
       cache = reserve(@capacity * blocks * 9)
       record(0, blocks, 6, vec, cache, @position, blocks)
@@ -377,7 +307,6 @@ module Citron
 
     def attention(x)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
-      @grouped_decode = @capacity >= 1024 && dim == 256 && (heads/kvheads) % 3 == 0
       raise 'unsupported attention head width' unless dim <= 256 && dim % 32 == 0
       qg = matrix('attn_q', x)
       k = matrix('attn_k', x)
@@ -397,13 +326,7 @@ module Citron
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
-      matrix_prompt = matrix_prompt_enabled? && selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
-      # The matrix prompt uses its own windowed partials. Only scalar decode
-      # needs this buffer when there is no 16-position prompt replay.
-      if @grouped_decode && (matrix_prompt || @batch == 1)
-        stride = heads * ((@capacity + 63) / 64) * (dim + 2)
-        slots = 1
-      end
+      matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       partial = attention_workspace(stride,slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots

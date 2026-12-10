@@ -1,5 +1,4 @@
 require_relative 'qwen4_prompt_graph'
-require_relative 'vocab'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.

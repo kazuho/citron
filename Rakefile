@@ -32,9 +32,14 @@ desc 'Build Citron'
 task compile: [:native, :shaders]
 task default: :compile
 
+desc 'Compile the extra shaders for diagnostics and experimental benchmark modes'
+task diagnostics: :native do
+  sh 'make', '-f', 'tools/shaders.mk', '-j', JOBS, 'diagnostics'
+end
+
 desc 'Build the optional HIP compute-unit diagnostic'
 task :hip do
-  sh 'make', '-f', 'ext/citron/shaders.mk', 'build/bench-cu-split'
+  sh 'make', '-f', 'tools/shaders.mk', 'build/bench-cu-split'
 end
 
 desc 'Build the optional llama.cpp Vulkan comparison tools (LLAMA_BUILD can select an existing build)'

@@ -11,7 +11,7 @@ if ARGV == %w[memory --cu-split]
   exec({'HIP_VISIBLE_DEVICES'=>'0'},exe)
 end
 if ARGV.first == 'memory'
-  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.join(__dir__,'citron-bench-read-bandwidth'),'--sweep',*ARGV.drop(1))
+  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.expand_path('../tools/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
 end
 
 # Run one cold completion through llama.cpp's DFlash2 server implementation.
@@ -50,7 +50,7 @@ end
 
 # Give the native Strata runner the same token IDs as Citron.
 def strata_generate(env, args, model, prompt, out, log)
-  require_relative '../lib/citron/vocab'
+  require_relative '../lib/citron/native'
   vocab = Citron::Vocab.open(model)
   Dir.mktmpdir('citron-strata') do |dir|
     ids = Citron::Vocab.tokens(vocab,File.binread(prompt))
@@ -83,8 +83,8 @@ llama_bin = File.join(File.expand_path(ENV.fetch('LLAMA_BUILD', File.join(root, 
 options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
-  o.banner = 'Usage: bin/citron-bench-qwen4 ordinary|llama|dflash|llama-dflash|strata-target|strata-dflash|verify|routes [options], or bin/citron-bench-qwen4 memory [--cu-split | --wave32 --defer-neighbors]'
-  o.separator '       bin/citron-bench-qwen4 --dflash2 off|cutoff|adaptive [options]'
+  o.banner = 'Usage: bin/citron-bench ordinary|llama|dflash|llama-dflash|strata-target|strata-dflash|verify|routes [options], or bin/citron-bench memory [--cu-split | --wave32 --defer-neighbors]'
+  o.separator '       bin/citron-bench --dflash2 off|cutoff|adaptive [options]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
   o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
   o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
@@ -227,7 +227,7 @@ if %w[dflash llama-dflash].include?(mode)
   draft = options.fetch(:draft,default_draft)
 end
 args = case mode
-       when 'ordinary' then ['bin/citron-qwen4-completion', options[:model], prompt, limit.to_s]
+       when 'ordinary' then ['bin/citron', options[:model], prompt, limit.to_s]
        when 'llama'
          cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
                 '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
@@ -266,8 +266,8 @@ args = case mode
           '--expert-profile',File.join(dir,'profile.bin'),'--expert-cache','auto','--prefill',options.fetch(:batch,8192).to_s,
           '--max-context',env.fetch('CITRON_CONTEXT'),'--kv','int8','--vram-reserve-mib','512',
           '--greedy',*spec,'--suffix-draft','0','--max-new',limit.to_s]
-       when 'routes' then ['bin/citron-bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
-       when 'verify' then ['bin/citron-bench-qwen4-verifier', options[:model], prompt]
+       when 'routes' then ['tools/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
+       when 'verify' then ['tools/bench-qwen4-verifier', options[:model], prompt]
        when 'llama-dflash'
          cmd = [File.join(llama_bin,'llama-server'),'-m',options[:model],'-md',draft,
                 '--spec-type','draft-dflash2','--spec-draft-n-max','7','--spec-draft-n-min','0',
@@ -277,7 +277,7 @@ args = case mode
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
        when 'dflash'
-         ['bin/citron-qwen4-dflash2',options[:model],draft,prompt,limit.to_s]
+         ['bin/citron','--draft',draft,options[:model],prompt,limit.to_s]
        end
 files = [options[:model],prompt,options[:expect]]
 files << draft if draft

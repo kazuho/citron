@@ -15,7 +15,7 @@ find_package(Vulkan REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS C)
 
 add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c
-    "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/pack.c")
+    "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/weights.c")
 set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")

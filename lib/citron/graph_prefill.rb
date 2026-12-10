@@ -1,5 +1,5 @@
 module Citron
-  class Qwen35
+  class Graph
     def prompt_times(ctx, base = @prompt_base, params_buffer = @prompt_params, dispatches = @prompt_dispatches)
       return {} unless dispatches
       n = dispatches.size
@@ -12,7 +12,7 @@ module Citron
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
-                elsif %w[decode_prompt decode_qwen4_prompt decode_qwen4_prompt_strided].include?(shader)
+                elsif %w[decode_qwen4_prompt decode_qwen4_prompt_strided].include?(shader)
                   address = params.unpack1('L')
                   op = @shared_opcodes&.[](address) || params_buffer.unpack1('L',offset:(address-base/16)*64)
                   "prompt op #{op}"
@@ -43,7 +43,7 @@ module Citron
 
     def build_prompt_schedule
       ops = prompt_operations.each
-      staging = projection_workspace
+      prepare_prompt_workspace
       @words = (@words + 15) & ~15
       @prompt_base = @words
       @prompt_params = String.new(encoding: Encoding::BINARY)
@@ -65,7 +65,7 @@ module Citron
         elsif kernel.zero? && args[0] == 2 && args[10] == 128 && (@batch >= 64 || @capacity >= 1024)
           schedule_delta(args, groups)
         elsif kernel >= KERNELS.size
-          schedule_projection(kernel, groups, args, staging)
+          schedule_projection(kernel, groups, args)
         else
           prompt_op(kernel, groups, args, 0, @batch)
         end
@@ -86,28 +86,6 @@ module Citron
         prompt_op(1, groups, args, first, count)
         prompt_op(0, heads, merge, first, count)
       end
-    end
-
-    def projection_workspace
-      chunk = @matrix_partials.empty? ? 1024 : 2048
-      splits_k = 4
-      return unless @batch >= 64 && @batch % 64 == 0
-      mats = @dispatches.select { |k,_,_| k >= KERNELS.size }
-      return if mats.empty?
-      cols = mats.map { |_,_,args| args[3] }.max
-      @words = (@words+15) & ~15
-      stage_x = reserve(@batch*cols/2)
-      stage_w = reserve(mats.map { |_,g,args| [g*4,chunk].min*args[3]*(args[5].zero? ? 1 : 2)/2 }.max)
-      # Projection results are consumed before attention dispatches begin.
-      # Reuse the attention partials for split-K sums when the aligned span fits.
-      partial = @matrix_partials.values.first&.first
-      words = @batch * chunk * 2 * splits_k
-      stage_y = if partial && @strides.fetch(partial) * @partial_slots.fetch(partial) >= words + 15
-                  (partial + 15) & ~15
-                else
-                  reserve(words)
-                end
-      [chunk,splits_k,stage_x,stage_w,stage_y]
     end
 
     def schedule_matrix_attention(args, merge)
@@ -140,42 +118,11 @@ module Citron
       end
     end
 
-    def schedule_delta(args, groups)
-      prepared = args.dup
-      prepared[0] = 18
-      vh = groups / 128
-      prompt_op(0, vh, prepared, 0, @batch)
-      update = [args[1],args[2],args[3],args[6],args[7],args[11],vh,@batch,@position,@strides.fetch(args[2])]
-      @prompt_dispatches << [prompt_kernel('prompt_delta'), update.pack('L*').ljust(64, "\0"), groups/4, 1]
-    end
-
-    def schedule_projection(kernel, groups, args, staging)
-      chunk,splits_k,stage_x,stage_w,stage_y = staging
-      params = args.dup
+    def schedule_projection(kernel, groups, args)
       formats = @variants.key(kernel)
-      if stage_x && params[9] % 32 == 0 && !formats.include?(1) && params[9] >= 256
-        gemm = prompt_kernel(params[5].zero? ? 'prompt_gemm' : 'prompt_gemm_dual')
-        index = prompt_kernel('prompt_projection', formats)
-        cols = params[3]
-        rows = params[9]
-        act = [16,params[1],stage_x,cols]
-        @prompt_dispatches << [0, act.pack('L*').ljust(64, "\0"), cols/128, @batch]
-        (0...rows).step(chunk) do |row|
-          n = [rows-row,chunk].min
-          dual = !params[5].zero?
-          other = dual ? stage_w+n*cols/2 : 0
-          params[10,6] = [row,n,stage_w,other,stage_x,@batch]
-          @prompt_dispatches << [index, params.pack('L16'), [cols/32,dual ? 2 : 1], n/16]
-          args_gemm = [stage_x,stage_w,other,stage_y,cols,n,splits_k]
-          @prompt_dispatches << [gemm, args_gemm.pack('L*').ljust(64, "\0"), [n/32,splits_k], @batch/64]
-          reduce = [17,stage_y,params[2],rows,n,other,splits_k,params[6],params[7],row]
-          @prompt_dispatches << [0, reduce.pack('L*').ljust(64, "\0"), (n+63)/64, @batch]
-        end
-        return
-      end
       tile = @batch % 8 == 0 ? 8 : 1
       kernel = prompt_kernel('tile_prompt', formats) if tile == 8
-      @prompt_dispatches << [kernel, params.pack('L16'), groups, @batch / tile]
+      @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch / tile]
     end
 
     def prompt_op(kernel, groups, args, first, count)

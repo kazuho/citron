@@ -1,0 +1,254 @@
+require_relative 'qwen4_prompt_graph'
+require_relative 'dflash2'
+
+module Citron
+  module Generation
+    extend self
+
+    def run(path, prompt, limit, draft: nil)
+      raise ArgumentError, 'expected a positive output limit' unless limit.positive?
+      start = clock
+      model = GGUF.new(path)
+      raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
+      vocab = Vocab.open(path)
+      ids = Vocab.tokens(vocab, File.binread(prompt))
+      if draft
+        speculative(model, vocab, ids, limit, draft)
+      else
+        ordinary(model, vocab, ids, limit, start)
+      end
+    ensure
+      Vocab.close(vocab) if vocab
+    end
+
+    private
+
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    def collect_gpu_times(active, method, sums = Hash.new(0.0))
+      active.each { |graph,ctx,_| graph.public_send(method,ctx).each { |name,ms| sums[name] += ms } }
+      sums
+    end
+
+    def report_gpu_times(sums, label)
+      sums.sort_by { |_,ms| -ms }.each { |name,ms| warn "%s %-24s %8.3f ms" % [label,name,ms] }
+    end
+
+    def with_groups(groups, active = [], &work)
+      return yield(active) if active.size == groups.size
+      graph = groups.fetch(active.size)
+      previous = [active.last[1], active.last[0].output] unless active.empty?
+      graph.run(resident: true, previous: previous, readback: active.size+1 == groups.size) do |ctx, arena, device|
+        warn device if active.empty?
+        with_groups(groups, active + [[graph,ctx,arena]], &work)
+      end
+    end
+
+    def ordinary(model, vocab, ids, limit, start)
+      capacity = Integer(ENV.fetch('CITRON_CONTEXT', ids.size + limit))
+      raise ArgumentError, 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
+      layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
+      embedding = Qwen4Embedding.new(model)
+      batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
+      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
+      temp = Float(ENV.fetch('CITRON_TEMP',0))
+      top_p = Float(ENV.fetch('CITRON_TOP_P',0.95))
+      top_k = Integer(ENV.fetch('CITRON_TOP_K',20))
+      raise ArgumentError, 'invalid sampling parameters' unless temp.finite? && temp >= 0 && top_p > 0 && top_p <= 1 && top_k.between?(1,64)
+      rng = Random.new(Integer(ENV.fetch('CITRON_SEED',1)))
+      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k)
+      with_groups(graphs) do |active|
+        chain = active.map { |_,ctx,_| ctx }
+        gib = 1024.0**3
+        warn 'target device arenas %.3f GiB including %.3f GiB of weights, host transfers %.2f MiB' %
+          [(graphs.sum(&:arena_bytes)+graphs.first.workspace_bytes.to_i)/gib,graphs.sum(&:resident_weight_bytes)/gib,
+           active.sum { |_,_,arena| arena.bytesize } / 1024.0**2]
+        ready = clock
+        warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
+        pos = generated = 0
+        full_times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT'] == 'full'
+        widths = [[batch,1]] + graphs.first.tail_modes
+        prompt_start = clock
+        prefill_seconds = prompt_eval_seconds = nil
+        widths.each do |width, mode|
+          while width > 1 && pos+width < ids.size
+            embedding.write_inputs(active,ids.slice(pos,width))
+            positions = (pos...pos+width).to_a.pack('L<*')
+            active[0...-1].each do |g,_,arena|
+              arena[g.position*4,positions.bytesize] = positions
+            end
+            Compute.check(Compute.run_chain(chain,active.size-1,mode))
+            collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
+            pos += width
+            warn "prefill #{pos}/#{ids.size}" if ENV['CITRON_PROGRESS'] && pos % 2048 < width
+          end
+          if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
+            report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
+            report_gpu_times(full_times, "first #{pos} prompt tokens") if full_times
+          end
+        end
+        id = ids[pos]
+        first = last = nil
+        decode_times = Hash.new(0.0) if ENV['CITRON_PROFILE'] == 'decode'
+        profiled_steps = 0
+        loop do
+          prefill_seconds = clock-prompt_start if pos == ids.size-1
+          embedding.write_inputs(active,[id])
+          position = [pos].pack('L<')
+          active.each do |g,_,arena|
+            arena[g.position*4,4] = position
+          end
+          pos += 1
+          Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+          prompt_eval_seconds = clock-prompt_start if pos == ids.size
+          if pos < ids.size
+            id = ids[pos]
+            next
+          end
+          if decode_times && generated.between?(1,32)
+            collect_gpu_times(active, :gpu_times, decode_times)
+            profiled_steps += 1
+          end
+          addr = graphs.last.output*4
+          if temp.zero?
+            id = active.last.last[addr,4].unpack1('L<')
+          else
+            pairs = active.last.last[addr,8*top_k].unpack('L<e'*top_k).each_slice(2).to_a
+            peak = pairs.first.last
+            probs = pairs.map { |_,v| Math.exp((v-peak)/temp) }
+            total = probs.sum
+            cumulative = 0.0
+            last_kept = probs.index { |v| (cumulative += v) >= total*top_p } || probs.size-1
+            draw = rng.rand*cumulative
+            id = pairs.fetch((0..last_kept).find { |i| (draw -= probs[i]) < 0 } || last_kept).first
+          end
+          break if Vocab.eog?(vocab,id)
+          STDOUT.write(Vocab.piece(vocab,id))
+          STDOUT.flush
+          last = clock
+          first ||= last
+          generated += 1
+          break if generated == limit
+        end
+        if profiled_steps.positive?
+          report_gpu_times(decode_times.transform_values { |total| total/profiled_steps }, "mean of #{profiled_steps} decode steps")
+        elsif ENV['CITRON_PROFILE'] && !ENV['CITRON_PROFILE_PROMPT']
+          report_gpu_times(collect_gpu_times(active, :gpu_times), 'last token')
+        end
+        warn 'generated %d tokens' % generated
+        if ids.size > 1
+          warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' %
+            [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds]
+        end
+        warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
+        warn 'first token %.3f s from ready' % (first-ready) if first
+        warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1
+      end
+    ensure
+      embedding&.close
+    end
+
+    def speculative(model, vocab, ids, limit, draft)
+      # Leave room for an entire speculative window at the final position.
+      capacity = Integer(ENV.fetch('CITRON_CONTEXT',ids.size+limit+8))
+      raise 'context too small for prompt and generation' if capacity<ids.size+limit
+      temp = Float(ENV.fetch('CITRON_TEMP',1))
+      top_p = Float(ENV.fetch('CITRON_TOP_P',0.95))
+      k = Integer(ENV.fetch('CITRON_TOP_K',20))
+      width = Integer(ENV.fetch('CITRON_VERIFY_WIDTH',8))
+      raise ArgumentError, 'invalid sampler settings' unless temp.finite? && temp>=0 && top_p>0 && top_p<=1 && k.between?(1,64)
+      raise ArgumentError, 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
+      confidence = Float(ENV.fetch('CITRON_DRAFT_CONFIDENCE',0.35))
+      raise ArgumentError, 'confidence must be between 0 and 1' unless confidence.between?(0,1)
+      adaptive = DFlash2::AdaptiveWindow.new if ENV.fetch('CITRON_ADAPTIVE_WINDOW',temp.zero? ? '1' : '0')=='1'
+      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !temp.zero?
+      seed = Integer(ENV.fetch('CITRON_SEED',42))
+      rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
+      graph = DraftGraph.new(draft,width,target:model)
+      taps = graph.taps
+      batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
+      candidates = temp.zero? ? 1 : k
+      Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+        graph.run(buffers:v.draft_buffers) do |handle|
+          warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
+          start = clock
+          times = Hash.new(0.0) if ENV['CITRON_PROFILE_PROMPT']=='full'
+          timed_tokens = 0
+          injection_seconds = 0.0
+          v.prefill(ids[0...-1]) do |pos,n|
+            if times && n==batch
+              v.accumulate_prefill_times(times)
+              timed_tokens += n
+            end
+            next if pos+n<=ids.size-2048
+            injection_start = clock
+            retained = [n-2048,0].max
+            ([ids.size-2048-pos,0].max...n).step(32) do |offset|
+              count = [32,n-offset].min
+              handle.inject(pos+offset,count,source_row:offset-retained)
+            end
+            injection_seconds += clock-injection_start
+          end
+          prefill_seconds = clock-start
+          first_row = v.step(ids.last)
+          prompt_eval_seconds = clock-start
+          handle.inject(ids.size-1,1,defer:true)
+          anchor = DFlash2.draw(DFlash2.target(first_row,temp,top_p),rng)
+          first = clock
+          rounds = emitted = proposed = accepted = 0
+          elapsed = Hash.new(0.0)
+          emit = lambda do |id|
+            break false if Vocab.eog?(vocab,id)
+            STDOUT.write(Vocab.piece(vocab,id))
+            STDOUT.flush
+            emitted += 1
+            emitted<limit
+          end
+          live = emit.call(anchor)
+          while live
+            pos = v.position
+            if pos+width>capacity
+              anchor = DFlash2.draw(DFlash2.target(v.step(anchor),temp,top_p),rng)
+              live = emit.call(anchor)
+              next
+            end
+            t = clock
+            round_start = t if adaptive
+            proposals = DFlash2.propose(handle,pos,anchor,width,temp,draft_rng,confidence,adaptive)
+            elapsed[:inject_and_draft] += clock-t
+            t = clock
+            block = [anchor]+proposals.map(&:first)
+            rows = v.verify(block,minimum_keep:1)
+            good,next_id = DFlash2.accept(proposals,rows,temp,top_p,rng)
+            elapsed[:verify] += clock-t
+            t = clock
+            v.commit(1+good,defer:true)
+            handle.inject(pos,1+good,defer:true)
+            elapsed[:commit] += clock-t
+            adaptive.observe(good,clock-round_start) if adaptive
+            rounds += 1
+            accepted += good
+            proposed += proposals.size
+            proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
+            anchor = next_id
+            live=emit.call(anchor) if live
+          end
+          secs = clock-first
+          if times
+            times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
+          end
+          warn "prefill %d tokens at batch %d in %.3f s (%.1f tokens/s), including %.3f s drafter injection" %
+            [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds,injection_seconds] if ids.size>1
+          warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
+          warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
+            [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
+          if rounds>0
+            warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
+            warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
+            elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
+          end
+        end
+      end
+    end
+  end
+end

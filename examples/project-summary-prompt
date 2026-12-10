@@ -2,7 +2,7 @@
 # Redirect to a file so both engines receive identical prompt bytes.
 root = File.expand_path('..', __dir__)
 puts '<|im_start|>user'
-puts 'Summarize this project in three sentences. State its target workload and one measured result for each model.'
+puts 'Summarize this project in three sentences. State its target workload and one measured result for each decoding mode.'
 puts
 print File.binread(File.join(root, "README.md"))
 print "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"

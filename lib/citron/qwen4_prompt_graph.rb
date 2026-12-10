@@ -147,4 +147,13 @@ module Citron
 
     def pinned_temporaries = super - [@input,@output]
   end
+
+  class Qwen4CompletionGraph < Qwen4PromptGraph
+    private
+
+    def build_prompt_schedule
+      super
+      build_tail_schedules { super }
+    end
+  end
 end

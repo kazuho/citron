@@ -1,16 +1,16 @@
-require_relative 'qwen35'
+require_relative 'graph'
 
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
-  class Qwen4 < Qwen35
+  class Qwen4 < Graph
     # Compact projection IDs occupy the range starting at 32. A nil layout
     # reads GGUF blocks directly. :compact interleaves an equal-size tile.
-    QWEN4_TILES = (TILES.keys + %w[Q5_K Q6_K]).to_h do |type|
+    TILES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0 Q4_K IQ1_S IQ1_M Q3_K Q2_K Q5_K Q6_K].to_h do |type|
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
     WMMA_EXPERT_TYPES = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].freeze
-    WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| QWEN4_TILES.fetch(type).first }.freeze
+    WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| TILES.fetch(type).first }.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
@@ -75,7 +75,7 @@ module Citron
       @output_size = @candidates*2
     end
 
-    def tile_formats = QWEN4_TILES
+    def tile_formats = TILES
 
     HALF_PLANES = 15
     def projection_format(tensor)
@@ -155,7 +155,7 @@ module Citron
       base+offset
     end
 
-    def projection_workspace
+    def prepare_prompt_workspace
       jobs = @batch * meta('expert_used_count')
       @expert_tile = if @batch >= 512
                        16
@@ -173,7 +173,6 @@ module Citron
       stride = 4 * meta('ssm.time_step_rank')
       @delta_coefficients ||= @shared_scratch ? scratch_prefix(:coefficients,@batch*stride) : reserve(@batch*stride)
       @strides[@delta_coefficients] = stride
-      nil
     end
 
     def delta_snapshot_address(_state) = nil
@@ -332,7 +331,7 @@ module Citron
       y
     end
 
-    def schedule_projection(kernel, groups, args, staging)
+    def schedule_projection(kernel, groups, args)
       if @short_kernels.key?(kernel)
         @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
         return
@@ -353,7 +352,7 @@ module Citron
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
-        if (@batch%64).zero? && first==QWEN4_TILES.fetch('Q8_0').first &&
+        if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
           @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
           tail = args.dup
@@ -361,7 +360,7 @@ module Citron
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
-        if (@batch%128).zero? && (first & 255) == QWEN4_TILES.fetch('Q8_0').first &&
+        if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
@@ -377,8 +376,8 @@ module Citron
         end
         if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
           shader = case first
-                   when QWEN4_TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
-                   when QWEN4_TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
+                   when TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
+                   when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
                    end
           if shader
             @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/64,@batch/64]

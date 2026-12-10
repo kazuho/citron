@@ -1,0 +1,19 @@
+#!/usr/bin/env ruby
+require 'optparse'
+
+draft = nil
+parser = OptionParser.new do |opts|
+  opts.banner = 'Usage: citron [--draft DRAFT.gguf] MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS'
+  opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{parser}"
+end
+abort parser.to_s unless ARGV.size == 3
+limit = Integer(ARGV[2], exception: false)
+abort 'expected a positive output limit' unless limit&.positive?
+
+require_relative '../lib/citron'
+Citron::Generation.run(ARGV[0], ARGV[1], limit, draft: draft)

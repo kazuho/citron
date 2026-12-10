@@ -52,28 +52,14 @@ static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
-static VALUE tiles(VALUE format, VALUE input, VALUE output, VALUE cols, VALUE rows, int compact) {
+static VALUE compact(VALUE self, VALUE format, VALUE input, VALUE output, VALUE cols, VALUE rows) {
     enum ggml_type type = weight_type(format);
     int c = NUM2INT(cols), r = NUM2INT(rows);
     if (r < 0 || c <= 0 || c % 256 || r % 4)
         rb_raise(rb_eArgError, "invalid tile dimensions");
     size_t bytes = product(row_bytes(type, c), r);
     const void *src = citron_buffer_input(input, bytes);
-    if (compact)
-        return INT2NUM(citron_compact_tiles(type, src, citron_buffer_output(output, bytes), c, r));
-    int stride = citron_tile_words(type);
-    if (!stride) rb_raise(rb_eArgError, "unsupported packed tile type");
-    size_t words = product((size_t)c / 32 * stride, r);
-    citron_pack_tiles(type, src, citron_buffer_output(output, product(words, 4)), c, r);
-    return Qnil;
-}
-
-static VALUE pack(VALUE self, VALUE type, VALUE src, VALUE dst, VALUE cols, VALUE rows) {
-    return tiles(type, src, dst, cols, rows, 0);
-}
-
-static VALUE compact(VALUE self, VALUE type, VALUE src, VALUE dst, VALUE cols, VALUE rows) {
-    return tiles(type, src, dst, cols, rows, 1);
+    return INT2NUM(citron_compact_tiles(type, src, citron_buffer_output(output, bytes), c, r));
 }
 
 static VALUE map(VALUE self, VALUE fd, VALUE size) {
@@ -121,7 +107,6 @@ void citron_init_weights(VALUE citron) {
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
-    rb_define_singleton_method(mod, "pack_tiles", pack, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);

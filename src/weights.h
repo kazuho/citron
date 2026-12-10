@@ -2,8 +2,6 @@
 #include "ggml.h"
 
 void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count);
-int citron_tile_words(int type);
-void citron_pack_tiles(int type, const uint8_t *src, uint32_t *dst, int cols, int rows);
 void *citron_map_weights(int fd, size_t bytes);
 void citron_unmap_weights(void *base, size_t bytes);
 int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,

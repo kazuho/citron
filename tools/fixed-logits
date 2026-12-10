@@ -9,21 +9,12 @@ abort 'expected nonempty int32 token file' if ids.empty? || ids.bytesize % 4 != 
 ids = ids.unpack('l<*')
 meta = model.metadata
 arch = meta.fetch('general.architecture')
-case arch
-when 'qwen4exp'
-  graph = Citron::Qwen4
-  embedding = Citron::Qwen4Embedding.new(model)
-  begin
-    hidden, ple = ids.map { |id| embedding.next_token(id) }.transpose
-  ensure
-    embedding.close
-  end
-when 'qwen35'
-  graph = Citron::Qwen35
-  emb = model.tensors.fetch('token_embd.weight')
-  hidden = File.open(path, 'rb') { |io| ids.map { |id| Citron::Weights.embedding(io, emb, id) } }
-else
-  abort "unsupported architecture #{arch}"
+abort "unsupported architecture #{arch}" unless arch == 'qwen4exp'
+embedding = Citron::Qwen4Embedding.new(model)
+begin
+  hidden, ple = ids.map { |id| embedding.next_token(id) }.transpose
+ensure
+  embedding.close
 end
 layers = meta.fetch("#{arch}.block_count") - meta.fetch("#{arch}.nextn_predict_layers", 0)
 # Stream consecutive groups across the fixed sequence to bound VRAM usage.
@@ -31,19 +22,19 @@ layers = meta.fetch("#{arch}.block_count") - meta.fetch("#{arch}.nextn_predict_l
 (0...layers).step(4) do |first|
   last = [first + 4, layers].min
   # Keep the large language-model head in a separate arena.
-  group = graph.new(model, first...last, hidden.size)
+  group = Citron::Qwen4.new(model, first...last, hidden.size)
   group.run do |ctx, arena, name|
     warn "#{name} / layers #{first}..#{last - 1}"
     hidden.each_with_index do |x, pos|
       arena[group.position * 4, 4] = [pos].pack('L')
       arena[group.input * 4, x.bytesize] = x
-      arena[group.ple_input*4,ple[pos].bytesize] = ple[pos] if ple && group.ple_input
+      arena[group.ple_input*4,ple[pos].bytesize] = ple[pos] if group.ple_input
       Citron::Compute.check(Citron::Compute.run(ctx))
       hidden[pos] = arena[group.output * 4, x.bytesize]
     end
   end
 end
-head = graph.new(model, [], ids.size, logits: true)
+head = Citron::Qwen4.new(model, [], ids.size, logits: true)
 size = model.tensors.fetch('output.weight').dims.last * 4
 STDOUT.binmode
 head.run do |ctx, arena, _|

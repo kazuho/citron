@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/qwen4_ffn'
+require_relative 'qwen4_ffn'
 
 abort "usage: #{$0} QWEN4_FIRST_SHARD.gguf REFERENCE_DIR" unless ARGV.size == 2
 model = Citron::GGUF.new(ARGV[0])

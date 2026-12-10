@@ -6,7 +6,7 @@ require_relative '../lib/citron/compute'
 bench = ARGV.delete('--bench')
 abort "usage: #{$0} [--bench] MODEL.gguf [TENSOR]" unless (1..2).cover?(ARGV.size)
 model = Citron::GGUF.new(ARGV[0])
-tensor = model.tensors.fetch(ARGV.fetch(1, 'blk.0.ssm_alpha.weight'))
+tensor = model.tensors.fetch(ARGV.fetch(1, 'blk.0.ffn_gate_shexp.weight'))
 cols, rows = tensor.dims
 formats = { 'Q8_0' => [32, 34, 'q8'], 'IQ4_XS' => [256, 136, 'iq4_xs'] }
 block_cols, block_bytes, kernel = formats.fetch(tensor.type) { abort "unsupported tensor type #{tensor.type}" }

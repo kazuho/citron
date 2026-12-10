@@ -1,5 +1,5 @@
-require_relative 'weights'
-require_relative 'compute'
+require_relative '../lib/citron/weights'
+require_relative '../lib/citron/compute'
 
 module Citron
   # The first Qwen4 block has IQ2_XXS gate/up and IQ3_S down projections.
@@ -17,7 +17,7 @@ module Citron
       @dim, ff, @experts = gate.last.dims
       raise 'unsupported expert shapes' unless up.last.dims == gate.last.dims && down.last.dims == [ff, @dim, @experts]
       raise 'invalid expert group size' unless group.positive? && @used % group == 0
-      @build = File.expand_path('../../build', __dir__)
+      @build = File.expand_path('../build', __dir__)
       @tables = File.binread(File.join(@build, 'iq-tables.bin'))
       @table = alloc(@tables.size / 4)
       @x, @ids, @routing, hidden, @mixture = [@dim, @used, @used, @used*ff, @dim].map { |n| alloc(n) }

@@ -2,7 +2,7 @@
 require 'digest'
 require 'tmpdir'
 require_relative '../lib/citron/qwen4'
-require_relative '../lib/citron/vocab'
+require_relative '../lib/citron/native'
 
 # Capture exactly what the gate/up shader consumes before the next operation
 # reuses either input buffer. Only the prefix ending at block 7 needs to run.
@@ -101,7 +101,7 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
   output_bytes = ids.size*rows*4
   vk.open(output*4+output_bytes,'build/prepare.spv') do |ctx,mem|
     raise 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
-    format = Citron::Qwen4::QWEN4_TILES.fetch(gate.type).first
+    format = Citron::Qwen4::TILES.fetch(gate.type).first
     add = wave32 ? :add_wave32_variant : :add_variant
     vk.check(vk.public_send(add,ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))
     [[0,tables],[xi,input],[idbase,ids.pack('L*')],[index,order.pack('L*')]].each do |addr,data|
@@ -138,7 +138,7 @@ def fetch_experts(model, ids, shader, threads)
   bytes = Citron::Weights.row_size(tensors.first)*tensors.first.dims[1]
   experts = tensors.first.dims.last
   raise 'expected equal compact expert strides divisible by 4 KiB' unless bytes%4096==0 && tensors.all? { |t|
-    Citron::Weights.row_size(t)*t.dims[1]==bytes && t.dims.last==experts && Citron::Qwen4::QWEN4_TILES.fetch(t.type).last==:compact
+    Citron::Weights.row_size(t)*t.dims[1]==bytes && t.dims.last==experts && Citron::Qwen4::TILES.fetch(t.type).last==:compact
   }
   random = Random.new(42)
   rows = ids.each_slice(8).to_a.sample(16,random:random)
@@ -236,7 +236,7 @@ ENV['CITRON_PROFILE'] = '1'
 Dir.mktmpdir do |dir|
   if fetch
     spv = File.join(dir,'fetch.spv')
-    system('glslc','--target-env=vulkan1.3','-O',"-DFETCH_THREADS=#{threads}",'shaders/qwen4_expert_fetch.comp','-o',spv,exception:true)
+    system('glslc','--target-env=vulkan1.3','-O',"-DFETCH_THREADS=#{threads}",'tools/shaders/qwen4_expert_fetch.comp','-o',spv,exception:true)
     fetch_experts(model,ids,File.binread(spv),threads)
     next
   end

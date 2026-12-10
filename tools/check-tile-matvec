@@ -9,15 +9,13 @@ weights = Citron::Weights
 tables = File.binread(File.join(build, 'iq-tables.bin'))
 rng = Random.new(42)
 File.open(model.path, 'rb') do |io|
-  qwen4 = model.metadata['general.architecture'] == 'qwen4exp'
-  formats = qwen4 ? Citron::Qwen4::QWEN4_TILES : Citron::Qwen35::TILES
-  formats.each do |type, (format, words)|
+  abort 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
+  Citron::Qwen4::TILES.each do |type, (format, words)|
     t = model.tensors.values.find { |v| v.type == type && v.dims.size == 2 && v.dims[0] % 256 == 0 && v.dims[1] >= 4 }
-    if !t && qwen4
+    unless t
       t = model.tensors.values.find { |v| v.type == type && v.dims.size == 3 }
       next unless t
     end
-    abort "missing #{type} test weight" unless t
     cols = t.dims.first
     rows = [t.dims[1] / 4 * 4, 64].min
     type_id = Citron::GGUF::TYPES.index(type)
@@ -27,7 +25,7 @@ File.open(model.path, 'rb') do |io|
     x = tables.size/4
     qx = x + cols
     w = qx + cols/32*10
-    out = w + (words.is_a?(Integer) ? rows*cols/32*words : rows*stride/4)
+    out = w + rows*stride/4
     vk.open((out+rows)*4, File.join(build,'prepare.spv')) do |ctx, arena|
       abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
       code = File.binread(File.join(build,'tile_matvec.spv'))
@@ -36,8 +34,6 @@ File.open(model.path, 'rb') do |io|
       arena[x*4,input.size] = input
       if words == :compact
         abort "invalid compact tile" unless weights.compact_tiles(type_id,raw,arena+w*4,cols,rows).zero?
-      elsif words
-        weights.pack_tiles(type_id, raw, arena+w*4, cols, rows)
       else
         arena[w*4,raw.bytesize] = raw
       end
@@ -69,44 +65,42 @@ end
 
 # The RDNA3 integer matrix accumulator has a wave32 fragment layout.
 # Exercise multiple 64x64 tiles in both dimensions and compare every output.
-if model.metadata['general.architecture'] == 'qwen4exp'
-  t = model.tensors.values.find { |v| v.type == 'IQ4_XS' && v.dims.size == 2 && v.dims.first == 2048 && v.dims.last >= 8192 }
-  if t
-    rows = tokens = 128
-    cols = t.dims.first
-    blocks = cols/32
-    qx = 0
-    weight = tokens*blocks*10
-    inverse = weight + rows*weights.row_size(t)/4
-    residual = inverse + tokens
-    scalar = residual + rows*tokens
-    matrix = scalar + rows*tokens
-    vk.open((matrix+rows*tokens)*4, File.join(build,'prepare.spv')) do |ctx,arena|
-      code = File.binread(File.join(build,'qwen4_projection_prompt.spv'))
-      format = Citron::Qwen4::QWEN4_TILES.fetch(t.type).first
-      vk.check(vk.add_variant(ctx,code,code.size,2,[format,0].pack('L2')))
-      code = File.binread(File.join(build,'qwen4_iq4_matrix_prompt.spv'))
-      vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
+t = model.tensors.values.find { |v| v.type == 'IQ4_XS' && v.dims.size == 2 && v.dims.first == 2048 && v.dims.last >= 8192 }
+if t
+  rows = tokens = 128
+  cols = t.dims.first
+  blocks = cols/32
+  qx = 0
+  weight = tokens*blocks*10
+  inverse = weight + rows*weights.row_size(t)/4
+  residual = inverse + tokens
+  scalar = residual + rows*tokens
+  matrix = scalar + rows*tokens
+  vk.open((matrix+rows*tokens)*4, File.join(build,'prepare.spv')) do |ctx,arena|
+    code = File.binread(File.join(build,'qwen4_projection_prompt.spv'))
+    format = Citron::Qwen4::TILES.fetch(t.type).first
+    vk.check(vk.add_variant(ctx,code,code.size,2,[format,0].pack('L2')))
+    code = File.binread(File.join(build,'qwen4_iq4_matrix_prompt.spv'))
+    vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
 
-      raw = File.open(model.path,'rb') { |io| io.pread(rows*weights.row_size(t),t.offset) }
-      type_id = Citron::GGUF::TYPES.index(t.type)
-      abort 'invalid IQ4_XS tile' unless weights.compact_tiles(type_id,raw,arena+weight*4,cols,rows).zero?
-      inputs = Array.new(tokens*blocks) do
-        codes = rng.bytes(32)
-        [rng.rand*0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
-      end.join
-      arena[qx*4,inputs.bytesize] = inputs
-      arena[inverse*4,tokens*4] = Array.new(tokens) { rng.rand }.pack('e*')
-      arena[residual*4,rows*tokens*4] = Array.new(rows*tokens) { rng.rand-0.5 }.pack('e*')
-      params = [0,qx,scalar,cols,weight,0,residual,inverse,0,rows]+[0]*6
-      vk.record_grid(ctx,1,params.pack('L16'),rows/8,tokens/16,1)
-      params[2] = matrix
-      vk.record_grid(ctx,2,params.pack('L16'),rows/64,tokens/64,1)
-      vk.check(vk.finish(ctx))
-      vk.check(vk.run(ctx))
-      bytes = rows*tokens*4
-      abort 'IQ4_XS matrix output mismatch' unless arena[scalar*4,bytes] == arena[matrix*4,bytes]
-      puts "IQ4_XS integer matrix matched all #{rows*tokens} packed projection outputs"
-    end
+    raw = File.open(model.path,'rb') { |io| io.pread(rows*weights.row_size(t),t.offset) }
+    type_id = Citron::GGUF::TYPES.index(t.type)
+    abort 'invalid IQ4_XS tile' unless weights.compact_tiles(type_id,raw,arena+weight*4,cols,rows).zero?
+    inputs = Array.new(tokens*blocks) do
+      codes = rng.bytes(32)
+      [rng.rand*0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
+    end.join
+    arena[qx*4,inputs.bytesize] = inputs
+    arena[inverse*4,tokens*4] = Array.new(tokens) { rng.rand }.pack('e*')
+    arena[residual*4,rows*tokens*4] = Array.new(rows*tokens) { rng.rand-0.5 }.pack('e*')
+    params = [0,qx,scalar,cols,weight,0,residual,inverse,0,rows]+[0]*6
+    vk.record_grid(ctx,1,params.pack('L16'),rows/8,tokens/16,1)
+    params[2] = matrix
+    vk.record_grid(ctx,2,params.pack('L16'),rows/64,tokens/64,1)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    bytes = rows*tokens*4
+    abort 'IQ4_XS matrix output mismatch' unless arena[scalar*4,bytes] == arena[matrix*4,bytes]
+    puts "IQ4_XS integer matrix matched all #{rows*tokens} packed projection outputs"
   end
 end
