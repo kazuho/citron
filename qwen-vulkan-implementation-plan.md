@@ -43,7 +43,7 @@ The ordinary runner now groups 768 prompt positions at a time. An expert workgro
 
 ## Qwen4 decode dataflow
 
-Ruby records static Vulkan command buffers when it loads the model. Each target submission runs the layer groups in order. The host gathers the GGUF embedding rows directly into the mapped Vulkan upload buffers. The activation, router scores, selected expert IDs, expert weights and residual stay on the GPU throughout the layers. The host receives the target's final token candidates and, for DFlash2, the five target feature vectors used by the drafter.
+Ruby records static Vulkan command buffers when it loads the model. Each target submission runs the layer groups in order. The host gathers the GGUF embedding rows directly into the mapped Vulkan upload buffers. The activation, router scores, selected expert IDs, expert weights and residual stay on the GPU throughout the layers. The host receives the target's final token candidates. The native DFlash2 drafter reads the five target feature vectors and the packed vocabulary projection directly from the verifier's device buffers.
 
 | GPU stage in one feed-forward layer | Data produced | Parallel work |
 |---|---|---|

@@ -10,6 +10,32 @@ bin/bench-qwen4 dflash --prompt python --trial 1 --label python-r1
 bin/bench-qwen4 verify --prompt rfc-code --label rollback
 ```
 
+## Native DFlash2 on the RX 7900 XTX
+
+Hamaguri uses a Q8_0 drafter with BF16 selector tables. It records the five-layer drafter, the 2,048-position F16 sliding K/V cache, and the learned top-16 selector in Vulkan. It queues accepted-feature injection and the next forecast together. The verifier and drafter share the five tapped feature buffers and the target’s packed vocabulary head. The GPU reads the two sparse selector embedding tables from 242.50 MiB of host-visible memory. The mask embeddings stay on device, and Ruby gathers one anchor embedding per forecast.
+
+| Target and workload | Prompt tokens | Previous emitted tok/s (`ce72d36`) | Native emitted tok/s | Native input tok/s |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_M, greedy Python, Q8 draft, batch 128 | 65,024 | 216.33–217.15 | 250.90–252.13 | 1,969–1,970 |
+| UD-Q4_K_M, greedy Python, Q8 draft, default batch 512 | 65,024 | — | 250.91 | 2,982 |
+| GSQ-RCO-IQ3_XXS, greedy Python, Q8 draft, batch 512 | 65,024 | 224.30 | 261.87 | 2,932 |
+| GSQ-RCO-IQ3_XXS, sampled RFC code, former BF16 draft, batch 512 | 53,145 | 219.95 | 234.05 | 2,712 |
+| GSQ-RCO-IQ3_XXS, sampled RFC code, Q8 draft, batch 512 | 53,145 | — | 233.30 | 2,714 |
+| GSQ-RCO-IQ3_XXS, sampled RFC prose, Q8 draft, batch 512 | 53,140 | — | 190.87 | 2,705 |
+
+Both Python checkpoints reproduced their respective 256-token controls byte for byte. The larger Q4 batch cut time to first token from 33.01–33.03 s to 21.80 s with the same acceptance and output. Q4 accepted 199 out of 345 proposals in 59 rounds. Two runs spent 2.39–2.44 ms/round on feature injection and drafting, 14.69–14.72 ms on verification, and 0.012–0.013 ms on the CPU commit. The original upstream Strata comparison on this Q4 prompt measured 120.08 emitted tok/s and 2.28 ms/round for its draft update and forecast. The two engines verified at different speeds and accepted different numbers of tokens. [Upstream comparison](#original-strata-on-the-same-rx-7900-xtx)
+
+In a direct Q8 versus full BF16 native comparison on IQ3, greedy Python emitted identical text at 261.87 and 248.90 tok/s respectively. Sampled RFC prose reached 190.87 and 175.43 tok/s. Sampled RFC code was essentially tied at 233.30 and 234.05 tok/s. Q8 emitted 404 tokens and BF16 emitted 390. Both functions compiled against the H2O header and passed all nine window-accounting cases. The 707-token prose response discussed multiplexing, both flow-control windows, GOAWAY retry semantics and the signed H2O window field. The BF16 candidate-score audit used the same synthetic features and anchor tokens as the old engine. Across 28 predicted positions, 15 or 16 of the 16 candidate IDs matched at every position. On the same synthetic inputs using the Q8 drafter and Q4 target embedding and head, candidate overlap ranged from 4 to 16 out of 16. The native draft uses Hamaguri’s projection arithmetic. The target still verifies each emitted proposal, and sampled output can change at a fixed seed.
+
+At width eight the raw Q8 drafter has 272.35 MiB of device-resident weights in a 298.73 MiB arena including K/V and scratch. The former BF16 drafter had 511.41 MiB of device-resident weights in a 537.79 MiB arena. These figures exclude the target arenas. The Q4 verifier uses 22.831 GiB at batch 128 and 23.212 GiB at batch 512. Keeping a private Q8 vocabulary head cost another 515 MiB on Q4. In an eight-row, 248,320-logit selector benchmark, retaining candidates in wave registers reduced median submit-to-completion time from 0.384 to 0.138 ms. Both selectors matched a CPU sort including cutoff ties. After filling the 2,048-position K/V cache, four injections crossing the ring boundary produced identical candidate prefixes at widths two, four and eight. Repeating a forecast also gave identical scores. A 264-token document exposed a pre-existing difference between ordinary and verifier prefill at a 1,024-token capacity. Using the ordinary matrix attention kernel for full 16-row tiles fixed the first-token discrepancy. The Q8 verifier then reproduced all 32 ordinary greedy tokens at widths two, four and eight.
+
+```sh
+q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+bin/bench-qwen4 dflash --model "$q4" --draft build/iterate/draft-q8.gguf --batch 128 --prompt python
+bin/bench-qwen4 dflash --prompt python
+bin/bench-qwen4 dflash --prompt rfc-code
+```
+
 ## Whole-model comparison with Strata
 
 The current RX 7900 XTX baseline is the official upstream Strata engine. Earlier comparisons with the RDNA3 fork below are historical. [Same-card results and output checks](#original-strata-on-the-same-rx-7900-xtx)
@@ -598,7 +624,7 @@ With the wide prefill layout, batched embedding reads and parallel sparse select
 
 The prose round averaged 4.91 ms drafting, 17.05 ms verifying and 1.31 ms committing and injecting accepted features. Code took 5.00, 17.28 and 1.46 ms respectively. Against the requested throughput targets, these runs reached 20% of 5,900 input tokens/s, 55% of 227.5 emitted prose tokens/s and 59% of 269.8 emitted code tokens/s. Strata's code benchmark uses Python. Its published runs use greedy decoding, different prompts, UD-Q4_K_M and a 64k allocation. [Published Strata configuration and rates](https://github.com/nicejunjie/Strata-rdna3/blob/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/README.md#rdna3--rx-7900-xtx-fork)
 
-To reproduce, prepare the draft once and use the same prompts and sampler settings as the ordinary target run. Set `$model` to the first target shard and `$draft_gguf` to the BF16 draft file from the linked revision.
+These historical BF16 commands use the earlier llama.cpp-backed runner, available at `ce72d36`. Set `$model` to the first target shard and `$draft_gguf` to the BF16 draft file from the linked revision. The current Q8 runner accepts the raw drafter directly. [Native DFlash2 commands](#native-dflash2-on-the-rx-7900-xtx)
 
 ```sh
 export MESA_VK_DEVICE_SELECT='1002:744c!' HAMAGURI_CONTEXT=262144

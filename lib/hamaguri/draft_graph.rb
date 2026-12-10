@@ -23,6 +23,9 @@ module Hamaguri
       raise 'unsupported DFlash2 architecture' unless expected.all? { |k,v| meta["dflash.#{k}"]==v } &&
         meta['general.architecture']=='dflash' && @taps.size==5 && @taps==@taps.uniq.sort &&
         (meta.fetch('dflash.attention.layer_norm_rms_epsilon')-1e-6).abs<1e-12 && [2,4,8].include?(width)
+      unless @model.tensors.fetch('fc.weight').type=='Q8_0'
+        raise ArgumentError, 'Hamaguri DFlash2 requires a Q8_0 drafter with BF16 selector tables'
+      end
       @vocab = meta.fetch('tokenizer.ggml.tokens').fetch(:array_length)
       raise 'invalid draft vocabulary' unless @vocab.between?(16,262140) && (@vocab%4).zero? && @mask.between?(0,@vocab-1)
       @embedding_model = @model.tensors.key?('token_embd.weight') ? @model : target
@@ -195,25 +198,25 @@ module Hamaguri
             end
         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
       end
-      matrix = MATRIX_FORMAT.keys
+      core = %w[Q8_0]
       check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 F16 F32])
-      check.call('fc.weight',[10240,2048],matrix)
-      check.call('output.weight',[2048,@vocab],matrix)
+      check.call('fc.weight',[10240,2048],core)
+      check.call('output.weight',[2048,@vocab],MATRIX_FORMAT.keys)
       %w[enc.output_norm output_norm].each { |name| check.call(name+'.weight',[2048],%w[F32]) }
-      check.call('selector_hidden.weight',[2048,256],matrix)
+      check.call('selector_hidden.weight',[2048,256],MATRIX_FORMAT.keys)
       %w[predecessor successor].each { |side| check.call("selector_#{side}.weight",[256,@vocab],%w[BF16]) }
       5.times do |i|
         b = "blk.#{i}."
         %w[attn ffn].each do |part|
           check.call(b+part+'_norm.weight',[2048],%w[F32])
           check.call(b+part+'_conv_base',[2048,2,2],%w[F32])
-          check.call(b+part+'_conv_proj.weight',[2048,512],matrix)
+          check.call(b+part+'_conv_proj.weight',[2048,512],core)
         end
         %w[q k].each { |part| check.call(b+"attn_#{part}_norm.weight",[128],%w[F32]) }
-        %w[q output].each { |part| check.call(b+"attn_#{part}.weight",[2048,2048],matrix) }
-        %w[k v].each { |part| check.call(b+"attn_#{part}.weight",[2048,256],matrix) }
-        %w[up gate].each { |part| check.call(b+"ffn_#{part}.weight",[2048,6144],matrix) }
-        check.call(b+'ffn_down.weight',[6144,2048],matrix)
+        %w[q output].each { |part| check.call(b+"attn_#{part}.weight",[2048,2048],core) }
+        %w[k v].each { |part| check.call(b+"attn_#{part}.weight",[2048,256],core) }
+        %w[up gate].each { |part| check.call(b+"ffn_#{part}.weight",[2048,6144],core) }
+        check.call(b+'ffn_down.weight',[6144,2048],core)
       end
     end
 
@@ -268,12 +271,6 @@ module Hamaguri
       dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v)
     end
 
-    def prepare_attention(input,n,names)
-      if names.any? { |name| @model.tensors.fetch(name).type!='BF16' }
-        dispatch(kernel('prepare'),[2048*n/32],input,0,0,0,0,@qx,0,0,0)
-      end
-    end
-
     def record_injection(n)
       Compute.hm_input(@ctx,@inject_params*4,16)
       if @buffers
@@ -283,8 +280,7 @@ module Hamaguri
       end
       matrix('fc.weight',@features,@hidden,n)
       norm(@hidden,@norm,'enc.output_norm.weight',n)
-      tensors = 5.times.flat_map { |i| %w[k v].map { |part| "blk.#{i}.attn_#{part}.weight" } }
-      prepare_attention(@norm,n,tensors)
+      dispatch(kernel('prepare'),[2048*n/32],@norm,0,0,0,0,@qx,0,0,0)
       5.times { |i| kv(i,n,@norm,1) }
     end
 
@@ -303,7 +299,7 @@ module Hamaguri
         norm(residual,@norm,b+'attn_norm.weight',n)
         matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n)
         convolution(b+'attn',@norm,@convolved,0)
-        prepare_attention(@convolved,n,%w[k v q].map { |part| "#{b}attn_#{part}.weight" })
+        dispatch(kernel('prepare'),[2048*n/32],@convolved,0,0,0,0,@qx,0,0,0)
         kv(i,n,@convolved,2)
         matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
