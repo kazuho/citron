@@ -230,6 +230,19 @@ module Hamaguri
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
+      if repeats == 8 && @batch >= 64
+        splits = (tiles+7)/8
+        stride = heads*splits*258
+        slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
+        (0...@batch).step(slots) do |first|
+          count = [slots,@batch-first].min
+          params = [q,k,v,scratch,last,selected,splits,heads,kvheads,@strides.fetch(selected),stride,first]
+          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix'),params.pack('L*').ljust(64,"\0"),[splits,kvheads],count]
+          final = [scratch,merge[2],merge[3],last,stride,first,heads,splits]
+          @prompt_dispatches << [prompt_kernel('qwen4_sparse_matrix_end'),final.pack('L*').ljust(64,"\0"),heads,count]
+        end
+        return
+      end
       factors = heads * tiles * 18
       stride = factors + heads * 4 * 257
       slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min

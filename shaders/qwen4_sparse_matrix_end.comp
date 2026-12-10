@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint scratch,gate,result,last,stride,first,heads,splits; } p;
+shared float factors[32], denom;
+void main() {
+    uint sub=gl_WorkGroupID.y,token=p.first+sub,head=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
+    uint count=w[p.last+token]/128+1,base=p.scratch+sub*p.stride+head*p.splits*258;
+    if(lane==0) {
+        float peak=-1.0/0.0,sum=0.0;
+        for(uint i=0;i<count;i++) peak=max(peak,uintBitsToFloat(w[base+i*258+256]));
+        for(uint i=0;i<count;i++) {
+            float f=exp(uintBitsToFloat(w[base+i*258+256])-peak);
+            factors[i]=f;
+            sum+=f*uintBitsToFloat(w[base+i*258+257]);
+        }
+        denom=sum;
+    }
+    barrier();
+    float num=0.0;
+    for(uint i=0;i<count;i++) num+=factors[i]*uintBitsToFloat(w[base+i*258+lane]);
+    float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+lane]);
+    w[p.result+(token*p.heads+head)*256+lane]=floatBitsToUint((num/denom)*(1.0/(1.0+exp(-gate))));
+}

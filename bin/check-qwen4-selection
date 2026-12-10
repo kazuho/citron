@@ -191,3 +191,59 @@ vk.open((tiled+count*pools)*4, File.expand_path('../build/decode_qwen4.spv', __d
   abort 'tiled pool scores differ from scalar replay' unless arena[tiled*4,sentinel.bytesize] == arena[scalar*4,sentinel.bytesize]
 end
 puts 'tiled pool scores and causal tails matched scalar replay'
+
+# Compare the sparse matrix path against the FP32 split-softmax shaders on
+# the same Q8 cache, with shuffled pools and partial tiles and partitions.
+heads, kvheads, tiles, splits, tokens = 16, 2, 129, 17, 9
+lengths = [1,15,16,17,127,128,129,2048,2051]
+words = 0
+take = ->(n) { base=words; words+=n; base }
+q = take.call(tokens*heads*256)
+gate = take.call(tokens*heads*512)
+k, v = 2.times.map { take.call(2052*kvheads*68) }
+last = take.call(tokens)
+selected = take.call(tokens*513)
+stride = heads*(tiles*18+4*257)
+scratch = take.call(tokens*stride)
+matrix_stride = heads*splits*258
+partials = take.call(tokens*matrix_stride)
+out, reference = 2.times.map { take.call(tokens*heads*256) }
+shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
+vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
+  %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end].each do |name|
+    code = File.binread(shader.call(name))
+    status = name=='qwen4_sparse_matrix' ? vk.hm_add_matrix_kernel(ctx,code,code.size,0) : vk.hm_add_kernel(ctx,code,code.size)
+    vk.check(status)
+  end
+  [q,gate].zip([tokens*heads*256,tokens*heads*512]).each do |addr,n|
+    arena[addr*4,n*4] = Array.new(n) { rng.rand*2-1 }.pack('e*')
+  end
+  [k,v].each do |addr|
+    cache = String.new(encoding:Encoding::BINARY)
+    (2052*kvheads).times do
+      cache << rng.bytes(256)
+      # Positive binary16 scales, including values down to 2^-20.
+      cache << Array.new(8) { [0x0010,0x0c00,0x1800,0x2000,0x2400].sample(random:rng) }.pack('v*')
+    end
+    arena[addr*4,cache.size] = cache
+  end
+  arena[last*4,tokens*4] = lengths.map { |n| n-1 }.pack('L*')
+  tokens.times do |t|
+    arena[(selected+t*513)*4,513*4] = (0...513).to_a.shuffle(random:rng).pack('L*')
+  end
+  grid = ->(id,args,x,y,z) { vk.hm_record_grid(ctx,id,args.pack('L*').ljust(64,"\0"),x,y,z) }
+  args = [q,k,scratch,last,selected,tiles,heads,kvheads,8,513,stride,0]
+  grid.call(0,args,tiles,tokens,heads/8)
+  args[1]=v
+  grid.call(1,args,4,tokens,heads/4)
+  grid.call(2,[scratch+heads*tiles*18,gate,reference,stride,0,heads],heads,tokens,1)
+  grid.call(3,[q,k,v,partials,last,selected,splits,heads,kvheads,513,matrix_stride,0],splits,tokens,kvheads)
+  grid.call(4,[partials,gate,out,last,matrix_stride,0,heads,splits],heads,tokens,1)
+  vk.check(vk.hm_finish(ctx))
+  vk.check(vk.hm_run(ctx))
+  actual, expected = [out,reference].map { |addr| arena[addr*4,tokens*heads*1024].unpack('e*') }
+  errors = actual.zip(expected).map { |a,b| (a-b).abs }
+  abort 'nonfinite sparse attention result' unless errors.all?(&:finite?)
+  abort "sparse attention max error #{errors.max}" if errors.max>0.002
+  puts "sparse matrix attention matched FP32 within %.6g across %d outputs at nine selection lengths" % [errors.max,errors.size]
+end

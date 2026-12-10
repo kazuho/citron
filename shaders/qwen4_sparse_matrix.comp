@@ -1,0 +1,106 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint q,k,v,scratch,last,selected,splits,heads,kvheads,selection_stride,stride,first; } p;
+#include "qwen4_kv.glsl"
+#define MAT(U) coopmat<float16_t,gl_ScopeSubgroup,16,16,U>
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+// On gfx11 each half-wave holds the same 16 input rows (A) or columns
+// (B). A wave owns 64 channels throughout QK, softmax and PV.
+shared float dots[4][8][16], prob[8][16], corr[8], vmax[8], den[8];
+shared uint codes[4][16][17];
+void main() {
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID,col=lane%16;
+    uint part=gl_WorkGroupID.x,sub=gl_WorkGroupID.y,kv=gl_WorkGroupID.z,token=p.first+sub;
+    uint begin=part*128,last=w[p.last+token];
+    if(begin>last) return;
+    MAT(gl_MatrixUseA) q[4];
+    [[unroll]] for(uint k=0;k<4;k++) {
+        [[unroll]] for(uint i=0;i<16;i++) {
+            float x=uintBitsToFloat(w[p.q+((token*p.heads+kv*8+min(col,7))*256)+wave*64+k*16+i]);
+            q[k][i]=float16_t(x);
+        }
+    }
+    if(tid<8) { vmax[tid]=-1.0/0.0; den[tid]=0.0; }
+    barrier();
+    ACC acc[4];
+    [[unroll]] for(uint j=0;j<4;j++) acc[j]=ACC(0.0);
+    for(uint start=begin;start<=min(last,begin+127);start+=16) {
+        uint valid=min(16,last-start+1),cell=min(col,valid-1);
+        uint pool=w[p.selected+token*p.selection_stride+(start+cell)/4];
+        uint at=((pool*4+cell%4)*p.kvheads+kv)*Q8_HEAD_WORDS;
+        uint off=at+wave*16;
+        vec2 ks=unpackHalf2x16(private_words[p.k+at+64+wave]);
+        vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
+        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
+        ACC s=ACC(0.0);
+        [[unroll]] for(uint k=0;k<4;k++) {
+            MAT(gl_MatrixUseB) b;
+            [[unroll]] for(uint j=0;j<4;j++) {
+                int bits=int(private_words[p.k+off+k*4+j]);
+                [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
+            }
+            // Scales vary by cache row and by 32-channel block.
+            if(k%2==0) s=ACC(0.0);
+            s=coopMatMulAdd(q[k],b,s);
+            if(k%2==1) {
+                [[unroll]] for(uint e=0;e<4;e++) {
+                    uint h=e*2+lane/16;
+                    if(k==1) dots[wave][h][col]=s[e]*ks.x;
+                    else dots[wave][h][col]+=s[e]*ks.y;
+                }
+            }
+        }
+        barrier();
+        uint h=tid/16;
+        float score=col<valid ? ((dots[0][h][col]+dots[1][h][col])+(dots[2][h][col]+dots[3][h][col]))*(1.0/16.0) : -1.0/0.0;
+        float peak=max(vmax[h],subgroupClusteredMax(score,16));
+        float alpha=exp(vmax[h]-peak),weight=exp(score-peak);
+        prob[h][col]=weight;
+        float sum=subgroupClusteredAdd(weight,16);
+        if(col==0) { corr[h]=alpha; den[h]=den[h]*alpha+sum; vmax[h]=peak; }
+        barrier();
+        [[unroll]] for(uint group=0;group<2;group++) {
+            MAT(gl_MatrixUseA) a;
+            float peak_scale=subgroupClusteredMax(vs[group],16);
+            int exponent;
+            frexp(peak_scale,exponent);
+            float up=ldexp(1.0,12-exponent);
+            float down=ldexp(1.0,exponent-12);
+            // Apply the per-position scale before the matrix product. A wave
+            // broadcasts its 16 scale values from the lanes owning each row.
+            [[unroll]] for(uint i=0;i<16;i++) {
+                float scale=subgroupBroadcast(vs[group],i);
+                a[i]=float16_t(prob[min(col,7)][i]*(scale*up));
+            }
+            [[unroll]] for(uint j=0;j<2;j++) {
+                MAT(gl_MatrixUseB) b;
+                [[unroll]] for(uint i=0;i<16;i++)
+                    b[i]=float16_t(bitfieldExtract(int(codes[wave][i][group*8+j*4+col/4]),int(col%4)*8,8));
+                uint tile=group*2+j;
+                ACC prod=ACC(0.0);
+                prod=coopMatMulAdd(a,b,prod);
+                [[unroll]] for(uint e=0;e<4;e++) acc[tile][e]=acc[tile][e]*corr[2*e+lane/16]+prod[e]*down;
+            }
+        }
+        barrier();
+    }
+    uint base=p.scratch+sub*p.stride+(kv*8*p.splits+part)*258;
+    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<4;e++) {
+        uint h=2*e+lane/16;
+        w[base+h*p.splits*258+wave*64+j*16+col]=floatBitsToUint(acc[j][e]);
+    }
+    if(tid<8) {
+        uint dst=base+tid*p.splits*258;
+        w[dst+256]=floatBitsToUint(vmax[tid]);
+        w[dst+257]=floatBitsToUint(den[tid]);
+    }
+}
