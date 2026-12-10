@@ -41,7 +41,7 @@ fields = case name
          when /scores_prompt|scores_matrix|norm_prepare|norm_decode/ then [0,1,2,3]
          when /half_planes/ then [0,1,2,4,5,6,7,8]
          when /transpose_input/ then [0]
-         when /delta_prompt|verify_delta/ then [0,1,2,3,7,8]
+         when /delta_wave|delta_prompt|verify_delta/ then [0,1,2,3,7,8]
          when /ffn_gate/ then [0,1,2,3,4,7,8,10,11,12]
          when /ffn_down/ then [0,1,2,3,4,6,8,9,10,11]
          when /ffn_input/ then [0,1,2,3,4]

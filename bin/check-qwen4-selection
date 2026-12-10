@@ -289,3 +289,40 @@ vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,
   end
   puts "pooled indexer matrix scores matched FP32 within %.6g across the selection boundary" % worst
 end
+
+# Each wave owns two value channels and all 128 state elements per channel.
+# Compare the complete state and prompt output, including a padded tail.
+kh, vh, batch = 2,4,129
+tokens = 127
+words = 0
+take = ->(n) { base=words; words+=n; base }
+input = take.call(batch*(2*kh+vh)*128)
+coeff = take.call(batch*vh*4)
+pos = take.call(batch)
+states = 2.times.map { take.call(vh*128*128) }
+outputs = 2.times.map { take.call(batch*vh*128) }
+vk.open(words*4,shader.call('qwen4_delta_prompt')) do |ctx,arena|
+  code = File.binread(shader.call('qwen4_delta_wave'))
+  vk.check(vk.hm_add_wave32_variant(ctx,code,code.size,0,nil))
+  floats = ->(n) { Array.new(n) { rng.rand*2-1 }.pack('e*') }
+  arena[input*4,batch*(2*kh+vh)*512] = floats.call(batch*(2*kh+vh)*128)
+  data = Array.new(batch*vh) { [0.09,0.08,0.90+rng.rand*0.09,rng.rand] }.flatten.pack('e*')
+  arena[coeff*4,data.bytesize] = data
+  arena[pos*4,batch*4] = Array.new(batch) { |i| 973+[i,tokens-1].min }.pack('L*')
+  initial = floats.call(vh*128*128)
+  empty = [0x7fc00001].pack('L')*(batch*vh*128)
+  states.zip(outputs).each_with_index do |(state,out),id|
+    arena[state*4,initial.bytesize] = initial
+    arena[out*4,empty.bytesize] = empty
+    params = [input,coeff,state,out,kh,vh,batch,pos,0].pack('L*').ljust(64,"\0")
+    vk.hm_record_grid(ctx,id,params,vh*64,1,1)
+  end
+  vk.check(vk.hm_finish(ctx))
+  vk.check(vk.hm_run(ctx))
+  [[states,initial.bytesize],[outputs,empty.bytesize]].each do |(a,b),n|
+    abort 'single-wave recurrent state or output differs' unless arena[a*4,n]==arena[b*4,n]
+  end
+  tail = (batch-tokens)*vh*128*4
+  abort 'recurrent kernel wrote padding' unless arena[outputs.last*4+empty.bytesize-tail,tail]==empty.byteslice(-tail,tail)
+  puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows bit for bit"
+end

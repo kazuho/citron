@@ -189,7 +189,13 @@ module Hamaguri
       saved = delta_snapshot_address(args[6])
       if @batch >= 32 || saved
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
-        shader = saved ? 'qwen4_verify_delta' : 'qwen4_delta_prompt'
+        shader = if saved
+                   'qwen4_verify_delta'
+                 elsif @batch >= 128
+                   'qwen4_delta_wave'
+                 else
+                   'qwen4_delta_prompt'
+                 end
         @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
         return
       end
