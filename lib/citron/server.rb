@@ -7,6 +7,39 @@ require_relative 'prompt_cache'
 
 module Citron
   class Server
+    class Timings
+      attr_reader :predicted_n
+
+      def start_prompt(fresh, cached)
+        @prompt_n, @cache_n = fresh, cached
+        @predicted_n = 0
+        @start = clock
+      end
+
+      def finish_prompt
+        @decode_start = clock
+      end
+
+      def record_token
+        @predicted_n += 1
+        @last_token = clock
+      end
+
+      def to_h
+        prompt_ms = @prompt_n.positive? ? @decode_start - @start : 0.0
+        steps = [@predicted_n - 1, 0].max
+        decode_ms = steps.positive? ? @last_token - @decode_start : 0.0
+        {cache_n: @cache_n, prompt_n: @prompt_n, prompt_ms: prompt_ms,
+         prompt_per_token_ms: @prompt_n.positive? ? prompt_ms / @prompt_n : 0.0,
+         prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,
+         predicted_n: @predicted_n, predicted_ms: decode_ms,
+         predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
+         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
+      end
+
+      private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+    end
+
     # Token pieces can split a UTF-8 character or a requested stop sequence.
     # Hold the unfinished suffix until the next token or end of generation.
     class Output
@@ -143,6 +176,8 @@ module Citron
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
+      live_timings = data.fetch('timings_per_token', false)
+      raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
@@ -178,32 +213,40 @@ module Citron
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
+      timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          run_completion(ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          stats = timings.to_h
+          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                      stats[:predicted_n], stats[:predicted_per_second])
+          [reason, usage, stats]
         end
       end
       if stream
-        stream_response(res, base, chat, stream_options['include_usage'], generate)
+        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate)
       else
         complete_response(res, base, chat, generate)
       end
     end
 
-    def stream_response(res, base, chat, include_usage, generate)
+    def stream_response(res, base, chat, include_usage, live_timings, generate)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
         send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
-        chunk = lambda do |field, value, finish|
+        chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
-          send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: finish)]))
+          event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
+          event[:timings] = stats if stats
+          send_event.call(event)
         end
         chunk.call(:role, 'assistant', nil) if chat
-        reason, usage = generate.call { |field,value| chunk.call(field, value, nil) }
-        chunk.call(nil,nil,reason)
-        send_event.call(base.merge(choices: [], usage: usage)) if include_usage
+        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        chunk.call(nil,nil,reason,stats)
+        send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         socket.write("data: [DONE]\n\n")
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
@@ -216,7 +259,7 @@ module Citron
 
     def complete_response(res, base, chat, generate)
       message = {role: 'assistant', content: +''}
-      reason, usage = generate.call do |field,value|
+      reason, usage, stats = generate.call do |field,value|
         if field == :tool_calls
           (message[field] ||= []).concat(value.map { |call| call.reject { |key,_| key == :index } })
         else
@@ -225,19 +268,18 @@ module Citron
       end
       message[:content] = nil if message[:tool_calls] && message[:content].empty?
       choice = chat ? {message: message} : {text: message[:content]}
-      res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage))
+      res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
-      count = 0
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key) do |id|
-          count += 1
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+          timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
@@ -264,7 +306,7 @@ module Citron
         end
         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
         output.finish
-        if count == limit
+        if timings.predicted_n == limit
           'length'
         elsif calls.positive?
           'tool_calls'
@@ -273,7 +315,7 @@ module Citron
         end
       end
       [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
-                completion_tokens: count, total_tokens: ids.size + count}]
+                completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
     end
   end
 end

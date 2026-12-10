@@ -27,7 +27,12 @@ class ServerTest < Minitest::Test
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        @cache.stub(:generate, ->(_, limit, **, &emit) { pieces.each_index(&emit) unless limit.zero? }) do
+        generate = lambda do |ids, limit, timings:, **, &emit|
+          timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
+          timings.finish_prompt
+          pieces.each_index(&emit) unless limit.zero?
+        end
+        @cache.stub(:generate, generate) do
           @server.handle(req,res)
           if res.chunked
             io = StringIO.new
@@ -59,6 +64,9 @@ class ServerTest < Minitest::Test
     assert_equal ['assistant','a','b'], frames.take(3).map { |f| f.dig('choices',0,'delta').values.first }
     assert_equal 'length',frames[-2].dig('choices',0,'finish_reason')
     assert_equal 4,frames.last.dig('usage','total_tokens')
+    assert_nil frames[1]['timings']
+    assert_equal 2,frames[-2].dig('timings','predicted_n')
+    assert_equal frames[-2]['timings'],frames.last['timings']
     assert_equal 1,frames.map { |f| f['id'] }.uniq.size
   end
 
@@ -69,6 +77,23 @@ class ServerTest < Minitest::Test
     assert_equal 1,usage.dig('prompt_tokens_details','cached_tokens')
     assert_equal 2,usage['prompt_tokens']
     assert_equal 3,usage['total_tokens']
+  end
+
+  def test_live_timings_and_request_log
+    @cache.cached_tokens = 1
+    _, log = capture_io do
+      _, body = request({prompt:'Hi', stream:true, timings_per_token:true}, '/v1/completions', pieces:%w[a b c])
+      events = body.scan(/^data: (\{.*\})$/).flatten.map { |line| JSON.parse(line) }
+      timings = events.map { |event| event.fetch('timings') }
+      assert_equal [1,2,3,3], timings.map { |t| t['predicted_n'] }
+      assert_equal 0.0, timings.first['predicted_per_second']
+      final = timings.last
+      assert_equal 1, final['cache_n']
+      assert_equal 1, final['prompt_n']
+      assert_in_delta 2_000.0 / final['predicted_ms'], final['predicted_per_second']
+      assert_in_delta 1_000.0 / final['prompt_ms'], final['prompt_per_second']
+    end
+    assert_match(/prefill 1 tokens .*1 cached; decode 3 tokens/, log)
   end
 
   def test_prompt_and_function_call
@@ -106,6 +131,8 @@ class ServerTest < Minitest::Test
     reply = JSON.parse(body)
     assert_equal 0,reply.dig('usage','completion_tokens')
     assert_equal '',reply.dig('choices',0,'message','content')
+    assert_equal 1, reply.dig('timings','prompt_n')
+    assert_equal 0.0, reply.dig('timings','predicted_per_second')
   end
 
   def test_rejects_bad_requests_before_streaming

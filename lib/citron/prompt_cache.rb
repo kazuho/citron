@@ -27,7 +27,7 @@ module Citron
       @checkpoints = {}
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
@@ -40,6 +40,8 @@ module Citron
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
       @cached_tokens = @target.position
+      fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
+      timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
       while @target.position < boundary
         pos = @target.position
@@ -58,11 +60,15 @@ module Citron
         end
         checkpoint(stop)
       end
-      return if limit.zero?
+      if limit.zero?
+        timings&.finish_prompt
+        return
+      end
 
       rng = Random.new(seed)
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
+      timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.temperature.zero?
