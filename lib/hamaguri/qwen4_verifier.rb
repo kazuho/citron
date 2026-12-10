@@ -8,9 +8,7 @@ module Hamaguri
     SAVE = 5
     RESTORE = 6
     PREFIX_BASE = 6
-    PREFILL_TAIL = 14
     PROMPT_FEATURES = 15
-    PREFILL_512 = 20
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
@@ -98,6 +96,7 @@ module Hamaguri
     end
 
     def relocate_extra_schedules(resolve)
+      super
       @verify.each_value do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
         schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
@@ -148,29 +147,20 @@ module Hamaguri
       end
       @param_prefixes = nil
       @saving_prefix = false
-      if max_batch >= 1024
-        @batch = 512
-        @expert_order = nil
-        super
-        @verify[512] = [@prompt_base,@prompt_params,@prompt_dispatches]
-      end
-      if max_batch > TAIL_WIDTH
-        @batch = TAIL_WIDTH
-        @expert_order = nil
-        super
-        @verify[TAIL_WIDTH] = [@prompt_base,@prompt_params,@prompt_dispatches]
-      end
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
+      build_tail_schedules { super }
     end
 
     def upload_extra_parameters(arena)
+      super
       @verify.each_value { |base,data,_| arena[base*4,data.bytesize] = data }
     end
 
     def record_extra_schedules(ctx, previous, readback)
+      super
       @verify.each do |width,(_,_,dispatches)|
-        mode = {TAIL_WIDTH=>PREFILL_TAIL,512=>PREFILL_512}.fetch(width) { WIDTH_MODES.fetch(width) }
+        mode = WIDTH_MODES.fetch(width)
         Compute.check(Compute.hm_begin_extra(ctx, mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
@@ -205,11 +195,11 @@ module Hamaguri
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, device_features: false, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), &work)
+    def self.open(model, capacity, candidates: 20, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,split_ffn:split_ffn)
+      groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,device_features:device_features,split_ffn:split_ffn,prompt_tokens:prompt_tokens,prompt_cache_layer:layers-1)
       groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,candidates:candidates)
       embedding = Qwen4Embedding.new(model)
       bind = lambda do |active,device|
@@ -241,10 +231,7 @@ module Hamaguri
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
-      widths = [[@batch,1]]
-      widths << [512,Qwen4VerifierGraph::PREFILL_512] if @batch >= 1024
-      widths << [Qwen4VerifierGraph::TAIL_WIDTH,Qwen4VerifierGraph::PREFILL_TAIL] if @batch > Qwen4VerifierGraph::TAIL_WIDTH
-      widths << [1,0]
+      widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       widths.each do |width,mode|
         while offset+width <= ids.size
           forward(ids.slice(offset,width),mode,false)

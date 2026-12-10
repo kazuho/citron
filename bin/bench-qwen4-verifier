@@ -18,7 +18,7 @@ ensure
   Vocab.hm_vocab_close(vocab)
 end
 capacity = Integer(ENV.fetch('HAMAGURI_CONTEXT',262144))
-batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
+batch = Hamaguri::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []

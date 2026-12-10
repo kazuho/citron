@@ -100,7 +100,7 @@ module Hamaguri
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_sparse_matrix qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_gemm prompt_gemm_dual prompt_attention qwen4_scores_matrix qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.hm_add_matrix_kernel(ctx, code, code.bytesize, k.start_with?('prompt_gemm') ? 1 : 0)
                      else
                        Compute.hm_add_kernel(ctx, code, code.bytesize)

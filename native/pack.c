@@ -1,6 +1,7 @@
 // Interleave four consecutive 256-weight blocks for wave-level projection.
 // Each lane owns 32 weights. Corresponding words from all lanes are adjacent.
 #include <stdint.h>
+#include <omp.h>
 #include <string.h>
 #include <sys/mman.h>
 #include "ggml.h"
@@ -236,14 +237,36 @@ int hm_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
     ggml_to_float_t decode = ggml_get_type_traits(type)->to_float;
     if (!decode && type != GGML_TYPE_F32) return -1;
     size_t stride = ggml_row_size(type, cols);
+    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    int threads = omp_get_max_threads();
+    if (threads > 8) threads = 8;
+    #pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256 && (size_t)count*cols >= 262144)
     for (int i = 0; i < count; ++i) {
-        if (ids[i] >= rows) return -1;
+        float *row = out + (size_t)i * copies * cols;
         const uint8_t *src = table + ids[i] * stride;
-        if (decode) decode(src, out, cols);
-        else memcpy(out, src, cols * sizeof(float));
+        if (decode) decode(src, row, cols);
+        else memcpy(row, src, cols * sizeof(float));
         for (int j = 1; j < copies; ++j)
-            memcpy(out + (size_t)j * cols, out, cols * sizeof(float));
-        out += (size_t)copies * cols;
+            memcpy(row + (size_t)j * cols, row, cols * sizeof(float));
     }
     return 0;
+}
+
+// Construct the per-ngram indices directly in the format consumed by gather.
+// Unsigned arithmetic implements the model's modulo-2^64 hash.
+void hm_ple_rows(const uint32_t *ids, size_t count, uint32_t *history, size_t depth,
+                 const uint64_t *multipliers, const uint32_t *offsets, const uint32_t *sizes,
+                 size_t per_gram, uint32_t eos, uint32_t *rows) {
+    for (size_t t = 0; t < count; t++) {
+        uint64_t mixed = ids[t] * multipliers[0];
+        for (size_t d = 0; d < depth; d++) {
+            mixed ^= history[d] * multipliers[d+1];
+            for (size_t j = 0; j < per_gram; j++) {
+                size_t head = d * per_gram + j;
+                *rows++ = offsets[head] + mixed % sizes[head];
+            }
+        }
+        for (size_t d = depth; d > 1; d--) history[d-1] = ids[t] == eos ? eos : history[d-2];
+        history[0] = ids[t];
+    }
 }

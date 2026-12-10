@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+layout(constant_id=0) const uint first_format=44;
+layout(constant_id=1) const uint second_format=44;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
+#include "tile_dot.glsl"
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+shared uint activations[64*36], gate[64*36], up[64*36];
+shared uint jobs[64];
+
+#include "qwen4_matrix_half.glsl"
+
+uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
+    if(fmt==G_Q4 || fmt==G_Q5) return scaled_bytes(block.codes[j],false,block.factors.x,block.factors.y);
+    return scaled_bytes(block.codes[j],true,fmt==G_Q6 ? block.factors[j/4] : block.d,0);
+}
+
+void main() {
+    uint desc=w[p.order+gl_WorkGroupID.y],n=desc>>24;
+    if(n==0) return;
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+    uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
+    uint expert=w[p.ids+w[offset]],first=p.a+expert*p.first_stride,second=p.b+expert*p.second_stride;
+    uint row0=gl_WorkGroupID.x*64, blocks=p.cols/32,fmt=(first_format&255u)-32,uf=second_format-32;
+    uint r=tid/2;
+    if(tid<64) jobs[tid]=w[offset+min(tid,n-1)];
+    barrier();
+    uint token=p.slot_input!=0 ? jobs[r] : jobs[r]/p.used;
+    uint panels=(n+15)/16;
+    MAT(float,gl_MatrixUseAccumulator) acc[4],aux[4];
+    [[unroll]] for(uint i=0;i<4;i++) {acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);aux[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);}
+    for(uint k=0;k<blocks;k+=2) {
+        uint kb=k+tid%2,block=(row0+r)*blocks+kb,q=p.qx+(token*blocks+kb)*10;
+        QuantBlock a,b;
+        load_quant_block(first,fmt,block,a);
+        if(second_format!=0) load_quant_block(second,uf,block,b);
+        float sx=uintBitsToFloat(w[q]);
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uint at=r*36+(tid%2)*16+j*2;
+            uvec2 v=weight_pair(a,fmt,j);
+            gate[at]=v.x; gate[at+1]=v.y;
+            if(second_format!=0) {
+                v=weight_pair(b,uf,j);
+                up[at]=v.x; up[at+1]=v.y;
+            }
+            v=scaled_bytes(w[q+1+j],true,sx,0);
+            activations[at]=v.x; activations[at+1]=v.y;
+        }
+        barrier();
+        [[unroll]] for(uint k16=0;k16<4;k16++) {
+            MAT(float16_t,gl_MatrixUseB) b[2],u[2];
+            [[unroll]] for(uint j=0;j<2;j++) {
+                uint off=((wave%2)*32+j*16)*36+k16*8;
+                coopMatLoad(b[j],gate,off,36,gl_CooperativeMatrixLayoutColumnMajor);
+                if(second_format!=0) coopMatLoad(u[j],up,off,36,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for(uint i=0;i<2;i++) if(wave/2*2+i<panels) {
+                MAT(float16_t,gl_MatrixUseA) x;
+                coopMatLoad(x,activations,(wave/2*32+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for(uint j=0;j<2;j++) {
+                    acc[i*2+j]=coopMatMulAdd(x,b[j],acc[i*2+j]);
+                    if(second_format!=0) aux[i*2+j]=coopMatMulAdd(x,u[j],aux[i*2+j]);
+                }
+            }
+        }
+        barrier();
+    }
+    // Adjacent lanes own adjacent output channels. Each 16-lane group holds
+    // a complete 32-channel Q8 block for one routed job.
+    [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=(wave/2)*32+i*16+e*2+lane/16,row=row0+(wave%2)*32+lane%16;
+        uint job=jobs[min(t,n-1)];
+        if(second_format==0) {
+            if(t<n) {
+                w[p.outvec+job*p.rows+row]=floatBitsToUint(acc[i*2][e]);
+                w[p.outvec+job*p.rows+row+16]=floatBitsToUint(acc[i*2+1][e]);
+            }
+        } else {
+            vec2 g=vec2(acc[2*i][e],acc[2*i+1][e]);
+            vec2 h=(g/(1.0+exp(-g)))*vec2(aux[2*i][e],aux[2*i+1][e]);
+            float scale=subgroupClusteredMax(max(abs(h.x),abs(h.y)),16)/127.0;
+            ivec2 quant=scale==0 ? ivec2(0) : ivec2(roundEven(h/scale));
+            int sum=subgroupClusteredAdd(quant.x+quant.y,16);
+            uvec2 v=uvec2(quant)&255u;
+            uvec2 pack=v|(subgroupShuffleXor(v,1)<<8)|(subgroupShuffleXor(v,2)<<16)|(subgroupShuffleXor(v,3)<<24);
+            uint q=p.residual+((job*p.rows+row)/32)*10;
+            if(t<n && lane%4==0) { w[q+1+lane%16/4]=pack.x; w[q+5+lane%16/4]=pack.y; }
+            if(t<n && lane%16==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(sum); }
+        }
+    }
+}

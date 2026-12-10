@@ -4,7 +4,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 19
+#define EXTRA_COMMANDS 20
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 

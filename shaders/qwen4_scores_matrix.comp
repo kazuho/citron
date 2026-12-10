@@ -1,0 +1,53 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+#include "private_words.glsl"
+layout(push_constant) uniform Params { uint query,keys,scores,pos,keep,stride,count; } p;
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+shared float sums[4][16][64];
+void main() {
+    uint head=gl_SubgroupID,lane=gl_SubgroupInvocationID,col=lane%16,tid=gl_LocalInvocationIndex;
+    uint first=gl_WorkGroupID.y*16,last=min(first+16,p.count)-1;
+    uint end=(w[p.pos+last]+1)/4;
+    if(end<=p.keep || gl_WorkGroupID.x*64>=end) return;
+    uint query=p.query+(min(first+col,last)*4+head)*128;
+    for(uint base=gl_WorkGroupID.x*64;base<end;base+=gl_NumWorkGroups.x*64) {
+        MAT(float,gl_MatrixUseAccumulator) acc[4];
+        [[unroll]] for(uint j=0;j<4;j++) acc[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        for(uint k=0;k<128;k+=16) {
+            MAT(float16_t,gl_MatrixUseA) hi,lo;
+            [[unroll]] for(uint i=0;i<16;i++) {
+                float x=uintBitsToFloat(w[query+k+i]);
+                hi[i]=float16_t(x);
+                lo[i]=float16_t(x-float(hi[i]));
+            }
+            [[unroll]] for(uint j=0;j<4;j++) {
+                MAT(float16_t,gl_MatrixUseB) b;
+                uint off=p.keys+min(base+j*16+col,end-1)*64+k/2;
+                [[unroll]] for(uint i=0;i<8;i++) {
+                    f16vec2 pair=unpackFloat2x16(private_words[off+i]);
+                    b[2*i]=pair.x; b[2*i+1]=pair.y;
+                }
+                acc[j]=coopMatMulAdd(hi,b,acc[j]);
+                acc[j]=coopMatMulAdd(lo,b,acc[j]);
+            }
+        }
+        [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++)
+            sums[head][2*e+lane/16][j*16+col]=max(0,acc[j][e]);
+        barrier();
+        for(uint i=tid;i<16*64;i+=128) {
+            uint t=first+i/64,pool=base+i%64;
+            if(t<=last) {
+                uint n=(w[p.pos+t]+1)/4;
+                if(n>p.keep && pool<n) w[p.scores+t*p.stride+pool]=floatBitsToUint(
+                    ((sums[0][i/64][i%64]+sums[1][i/64][i%64])+sums[2][i/64][i%64])+sums[3][i/64][i%64]);
+            }
+        }
+        barrier();
+    }
+}

@@ -30,13 +30,15 @@ shader.sub!(/^\s*%\d+ = OpFunction /) { declarations + "#{arena} = OpVariable %w
 # across all recorded invocations of the pipeline.
 name = File.basename(source,'.spv')
 fields = case name
-         when /panel|segment_prompt|projection.*_prompt|tile_matvec|tile_prompt|verify[24]|verify_partial|expert_prompt|iq4_matrix/
+         when /panel|segment_prompt|routed_wmma|projection.*_prompt|tile_matvec|tile_prompt|verify[24]|verify_partial|expert_prompt|iq4_matrix/
            [0,1,2,4,5,6,7,8,10]
+         when /combine_norm/ then [0,1,2,3,5,6]
+         when /dense_wmma|hc_wmma/ then [0,1,2,6,7]
          when /sparse_matrix_end/ then [0,1,2,3]
          when /sparse_matrix/ then [0,3,4,5]
          when /sparse_qk|sparse_value/ then [0,1,2,3,4]
          when /sparse_end|router.*prompt/ then [0,1,2]
-         when /scores_prompt|norm_prepare|norm_decode/ then [0,1,2,3]
+         when /scores_prompt|scores_matrix|norm_prepare|norm_decode/ then [0,1,2,3]
          when /half_planes/ then [0,1,2,4,5,6,7,8]
          when /transpose_input/ then [0]
          when /delta_prompt|verify_delta/ then [0,1,2,3,7,8]

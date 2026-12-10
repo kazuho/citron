@@ -32,15 +32,57 @@ module Hamaguri
       slice.each_slice((slice.size+1)/2).flat_map { |half| build_slice(model,half,capacity,batch,options) }
     end
 
-    attr_reader :scratch_bytes
+    attr_reader :scratch_bytes, :tail_modes
 
-    def initialize(model,layers,capacity,batch:,**options)
+    # Record a full-size matrix schedule for the aligned part of a known
+    # remainder. The final short schedule consumes real tokens only.
+    def self.tail_modes(batch, tokens=nil)
+      bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
+      short = tokens ? tokens%batch%32 : 0
+      [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+    end
+
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,**options)
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens)
       @shared_scratch = batch >= 1024 && !layers.empty?
-      super
+      super(model,layers,capacity,batch:batch,**options)
       @workspace_bytes = @scratch_bytes if @shared_scratch
     end
 
     private
+
+    def build_tail_schedules
+      full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      @tails = {}
+      @tail_modes.each do |width,mode|
+        @batch = width
+        @expert_order = nil
+        yield
+        @tails[mode] = [width,@prompt_base,@prompt_params,@prompt_dispatches]
+      end
+      @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
+    end
+
+    def relocate_extra_schedules(resolve)
+      @tails&.each_value do |schedule|
+        schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      end
+    end
+
+    def upload_extra_parameters(arena)
+      @tails&.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
+    end
+
+    def record_extra_schedules(ctx,previous,readback)
+      @tails&.each do |mode,(width,_,_,dispatches)|
+        Compute.check(Compute.hm_begin_extra(ctx,mode-2))
+        record_prompt_rows(ctx,previous,width,dispatches)
+        record_aux_outputs(ctx,width)
+        Compute.hm_output(ctx,@output*4,width*@output_size*4) if readback
+        Compute.check(Compute.hm_finish(ctx))
+      end
+    end
 
     # Place large, simultaneously live prompt tensors first. Small intermediate
     # rows can occupy gaps between them in different layers of the group.

@@ -9,21 +9,35 @@ module Hamaguri
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
+    WMMA_EXPERT_TYPES = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].freeze
+    WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| QWEN4_TILES.fetch(type).first }.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
-    def self.prefill_batch(tokens, verifier: false)
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil)
       default = verifier ? 512 : 768
+      if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
+         model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
+         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
+         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
+        default = 4096
+      end
       Integer(ENV.fetch('HAMAGURI_PREFILL_BATCH', tokens < 4096 ? 32 : default))
     end
 
-    def initialize(*args, candidates: 0, batch: 1, checkpoints: true, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('HAMAGURI_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
+      @prompt_cache_layer = prompt_cache_layer
+      @unused_prompt_queries = []
       @pool_score_grids = {}
       @stream_prepares = {}
       @attention_workspaces = {}
       @ffns = []
       @short_kernels = {}
+      @routed_quant = {}
+      @prefill_combine = {}
+      @combined_norm = {}
+      @prefill_mix = {}
       @q8_mix_weights = {}.compare_by_identity
       @split_ffn = split_ffn
       @candidates = candidates
@@ -92,13 +106,22 @@ module Hamaguri
     end
 
     def variant_loader(shader)
-      return :hm_add_wave32_variant if %w[tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :hm_add_wave32_variant if %w[qwen4_routed_wmma tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
     def decode_shader = 'decode_qwen4'
 
     def temporary_operands(kernel, args)
+      if kernel >= KERNELS.size && (dest = @routed_quant[args[2]])
+        return args + [dest]
+      end
+      if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
+        return args + combined + @stream_prepares.fetch(args[2])[1,3]
+      end
+      if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
+        return args + [mix.last]
+      end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         # Later score windows still read the queries after the first selector writes.
         return args + [grid.last[1]]
@@ -179,6 +202,23 @@ module Hamaguri
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
+      return if kernel==2 && first.zero? && count>=512 && @routed_quant.key?(args[0])
+      if kernel.zero? && first.zero? && count>=64
+        return if args.first==23 && @prefill_combine.key?(args[4])
+        if args.first==36 && (combined=@combined_norm[args[2]])
+          residual,norm,normalized,qx,eps = @stream_prepares.fetch(args[2])
+          x,branch,inject = combined
+          params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject)]
+          @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),params.pack('L*').ljust(64,"\0"),4,count]
+          return
+        end
+      end
+      if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
+        weight,quantized = mix
+        params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
+        @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
+        return
+      end
       if first.zero? && count >= 64
         if kernel.zero? && args.first == 36 && (params = @stream_prepares[args[2]])
           @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
@@ -211,7 +251,7 @@ module Hamaguri
           if n >= 32
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
-            @prompt_dispatches << [prompt_kernel('qwen4_scores_prompt'),params.pack('L*').ljust(64,"\0"),512,(n+31)/32]
+            @prompt_dispatches << [prompt_kernel('qwen4_scores_matrix'),params.pack('L*').ljust(64,"\0"),256,(n+15)/16]
           else
             super(0,score_groups,score_args,start,n)
           end
@@ -272,7 +312,17 @@ module Hamaguri
     end
 
     def prompt_operations
-      @batch<=8 && !@split_ffn ? short_operations : super
+      return short_operations if @batch<=8 && !@split_ffn
+      return @cache_only_prompt if @cache_only_prompt && !@saving_prefix
+      super
+    end
+
+    def matrix(name,x)
+      y = super
+      if @prompt_cache_layer && @layer==@prompt_cache_layer && %w[attn_q indexer.q_proj].include?(name)
+        @unused_prompt_queries << y
+      end
+      y
     end
 
     def schedule_projection(kernel, groups, args, staging)
@@ -281,6 +331,7 @@ module Hamaguri
         return
       end
       unless groups.is_a?(Array)
+        return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
         if @saving_prefix && [3,5,6,7].include?(@batch)
           tile = prompt_kernel('qwen4_verify_partial',[first,second])
@@ -292,6 +343,11 @@ module Hamaguri
         if [2,4].include?(@batch)
           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
+          return
+        end
+        if (@batch%128).zero? && (first & 255) == QWEN4_TILES.fetch('Q8_0').first &&
+           second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
+          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
@@ -355,6 +411,12 @@ module Hamaguri
         if segmented
           args = args.dup
           args[15] = @expert_order
+          if WMMA_EXPERT_FORMATS.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+            args[6] = @routed_quant.fetch(args[2]) unless second.zero?
+            projection = prompt_kernel('qwen4_routed_wmma',[first,second])
+            @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
+            return
+          end
           projection = prompt_kernel('qwen4_segment_prompt',[first,second])
           @prompt_dispatches << [projection,args.pack('L16'),groups.first/2,segments]
           return
@@ -429,6 +491,10 @@ module Hamaguri
       # The down projection and stream mixer consume quantized and float
       # versions of the same weighted RMS-normalized residual.
       inverse = alloc(streams)
+      if @batch>=64 && @emb==2048 && streams==4 && (previous=@dispatches.last) && previous[0]==0 && previous[2][0]==23 && previous[2][4]==x
+        @prefill_combine[x] = true
+        @combined_norm[inverse] = previous[2][1,3]
+      end
       record(0, streams, 36, x, inverse, @emb, @eps)
       normalized = alloc(input_width)
       blocks = input_width/32
@@ -446,6 +512,7 @@ module Hamaguri
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
+        @prefill_mix[gates] = [up.first,@quantized.fetch(low)] if @batch >= 128
         @q8_mix_weights[@dispatches.last] = up.first
       end
       [mixed, view(down,rank)]
@@ -461,6 +528,7 @@ module Hamaguri
 
     def build_layer(x, layer)
       @layer = layer
+      start = @dispatches.size
       x = ple(x) if meta('ple.layers').include?(layer)
       mixed, inject = mix(x, 'hc_attn')
       branch = meta('attention.recurrent_layers').fetch(layer) == 1 ? recurrent(mixed) : attention(mixed)
@@ -470,6 +538,19 @@ module Hamaguri
       output = combine(x, experts(mixed), inject)
       @ffns << FeedForward.new(layer:layer,first:first,limit:@dispatches.size,input:mixed,residual:x,
                                injection:inject,output:output,injection_stride:@strides.fetch(inject))
+      # Multi-token prefill stops before the final prompt token. Only the
+      # final layer's state (K/V and the indexer's pooled keys) survives until
+      # that token. Verification and scalar decode still compute the logits.
+      if @prompt_cache_layer == layer
+        prefix = @dispatches.drop(start)
+        pool = prefix.index { |kernel,_,args| kernel==0 && args.first==29 }
+        if pool
+          @cache_only_prompt = @dispatches.take(start) + prefix.take(pool+1).reject do |kernel,_,args|
+            (kernel>=KERNELS.size && @unused_prompt_queries.include?(args[2])) ||
+              (kernel==0 && args.first==5 && @unused_prompt_queries.include?(args[1]))
+          end
+        end
+      end
       @checkpoints[layer] = output if @keep_checkpoints
       output
     end
@@ -737,6 +818,13 @@ module Hamaguri
       record(0, 1, 8, logits, ids, routing, meta('expert_count'), used)
       hidden = expert_projection('ffn_gate_exps', x, ids, used, up: 'ffn_up_exps')
       routed = expert_projection('ffn_down_exps', hidden, ids, used, per_slot: true)
+      if @batch>=512 && @emb==2048 && used==8 && meta('expert_count')==256
+        gate = @model.tensors.fetch("blk.#{@layer}.ffn_gate_exps.weight")
+        up = @model.tensors.fetch("blk.#{@layer}.ffn_up_exps.weight")
+        if gate.dims.first(2)==[2048,512] && gate.type==up.type && WMMA_EXPERT_TYPES.include?(gate.type)
+          @routed_quant[hidden] = @quantized.fetch(hidden)
+        end
+      end
       shared_hidden = fused_projection(x, weight('ffn_gate_shexp.weight'), second: weight('ffn_up_shexp.weight'))
       shared = matrix('ffn_down_shexp', shared_hidden)
       coefficient = router_projection('ffn_gate_inp_shexp', x)
@@ -757,7 +845,12 @@ module Hamaguri
       raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
       @table = shard.tensors.fetch('per_layer_token_embd.weight')
       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
-      @history = Array.new(@multipliers.size-1, @eos)
+      depth = @multipliers.size-1
+      raise 'invalid PLE hash geometry' unless depth.positive? && @per_gram.positive? &&
+        @offsets.size==depth*@per_gram && @sizes.size==@offsets.size && @offsets.zip(@sizes).all? { |off,n| off>=0 && n>0 && off+n<=[@table.dims.last,2**32].min }
+      @heads = @sizes.size
+      @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
+      @history = Array.new(depth, @eos)
       @main = Weights::MappedRows.new(model.path,@embedding)
       @shard = Weights::MappedRows.new(shard_path,@table)
     rescue StandardError
@@ -771,35 +864,27 @@ module Hamaguri
     def next_token(id) = tokens([id])
 
     def tokens(ids)
-      rows = ple_rows(ids)
-      [@main.gather(ids,@copies),@shard.gather(rows)]
+      packed,rows = ple_rows(ids)
+      [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
     end
 
     def write_inputs(active,ids)
-      rows = ple_rows(ids)
+      packed,rows = ple_rows(ids)
       graph,_,arena = active.first
-      @main.gather(ids,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
+      @main.gather_packed(packed,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
       active.each do |g,_,dst|
-        @shard.gather(rows) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+        @shard.gather_packed(rows) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
     end
 
     def ple_rows(ids)
       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
-      rows = []
-      ids.each do |id|
-        mixed = id * @multipliers.first
-        @history.each_with_index do |previous,i|
-          mixed ^= previous * @multipliers[i+1]
-          mixed &= 0xffffffffffffffff
-          @per_gram.times do |j|
-            head = i*@per_gram+j
-            rows << @offsets[head] + mixed % @sizes[head]
-          end
-        end
-        advance_history(id)
-      end
-      rows
+      packed = ids.pack('L*')
+      history = @history.pack('L*')
+      rows = "\0" * (ids.size*@heads*4)
+      Weights.hm_ple_rows(packed,ids.size,history,@history.size,@multipliers,@offsets,@sizes,@per_gram,@eos,rows)
+      @history.replace(history.unpack('L*'))
+      [packed,rows]
     end
     private :ple_rows
 

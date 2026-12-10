@@ -38,8 +38,8 @@ begin
   abort 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
   layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
   embedding = Hamaguri::Qwen4Embedding.new(model)
-  batch = Hamaguri::Qwen4.prefill_batch(ids.size)
-  graphs = Hamaguri::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch)
+  batch = Hamaguri::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
+  graphs = Hamaguri::Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
   temp = Float(ENV.fetch('HAMAGURI_TEMP',0))
   top_p = Float(ENV.fetch('HAMAGURI_TOP_P',0.95))
   top_k = Integer(ENV.fetch('HAMAGURI_TOP_K',20))
@@ -56,7 +56,7 @@ begin
     warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
     pos = generated = 0
     full_times = Hash.new(0.0) if ENV['HAMAGURI_PROFILE_PROMPT'] == 'full'
-    widths = [[batch,1]] + Hamaguri::Qwen4CompletionGraph.tail_modes(batch)
+    widths = [[batch,1]] + graphs.first.tail_modes
     widths.each do |width, mode|
       while width > 1 && pos+width < ids.size
         embedding.write_inputs(active,ids.slice(pos,width))

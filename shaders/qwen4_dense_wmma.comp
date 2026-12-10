@@ -1,0 +1,85 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+#include "private_words.glsl"
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+shared uint a_tile[128*36], b_tile[128*36];
+#include "qwen4_matrix_half.glsl"
+void main() {
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint row=(linear/gl_NumWorkGroups.y)*128,token=(linear%gl_NumWorkGroups.y)*128;
+#ifdef FUSE_HC
+    uint channel=row/4;
+#endif
+    uint blocks=p.cols/32;
+    MAT(float,gl_MatrixUseAccumulator) acc[8];
+    [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    for(uint k=0;k<blocks;k+=2) {
+        uint r=tid/2,kb=k+tid%2;
+#ifdef FUSE_HC
+        uint wr=(r/32)*2048+channel+r%32;
+#else
+        uint wr=row+r;
+#endif
+        uint wi=wr*blocks+kb,tile=p.a+(wi/32)*272,wl=wi%32;
+        uint q=p.qx+((token+r)*blocks+kb)*10;
+        float ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2],xs=uintBitsToFloat(w[q]);
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
+            uvec2 b=scaled_bytes(private_words[tile+wl+32*j],true,ws,0);
+            uint at=r*36+(tid%2)*16+j*2;
+            a_tile[at]=a.x; a_tile[at+1]=a.y;
+            b_tile[at]=b.x; b_tile[at+1]=b.y;
+        }
+        barrier();
+        [[unroll]] for(uint k16=0;k16<4;k16++) {
+#ifdef FUSE_HC
+            MAT(float16_t,gl_MatrixUseA) a[2];
+            [[unroll]] for(uint i=0;i<2;i++)
+                coopMatLoad(a[i],a_tile,((wave/2)*32+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint stream=0;stream<4;stream++) {
+                MAT(float16_t,gl_MatrixUseB) b;
+                coopMatLoad(b,b_tile,(stream*32+(wave%2)*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for(uint i=0;i<2;i++) acc[stream*2+i]=coopMatMulAdd(a[i],b,acc[stream*2+i]);
+            }
+#else
+            MAT(float16_t,gl_MatrixUseB) b[2];
+            [[unroll]] for(uint j=0;j<2;j++)
+                coopMatLoad(b[j],b_tile,((wave/2)*32+j*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint i=0;i<4;i++) {
+                MAT(float16_t,gl_MatrixUseA) a;
+                coopMatLoad(a,a_tile,((wave%2)*64+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for(uint j=0;j<2;j++) acc[i*2+j]=coopMatMulAdd(a,b[j],acc[i*2+j]);
+            }
+#endif
+        }
+        barrier();
+    }
+#ifdef FUSE_HC
+    [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=token+(wave/2)*32+i*16+2*e+lane/16,c=channel+(wave%2)*16+lane%16;
+        float mixed=0.0;
+        [[unroll]] for(uint stream=0;stream<4;stream++) {
+            float x=uintBitsToFloat(w[p.x+(t*4+stream)*2048+c]);
+            mixed+=x*(1.0/(1.0+exp(-acc[stream*2+i][e])));
+        }
+        w[p.outvec+t*2048+c]=floatBitsToUint(mixed*0.25);
+    }
+#else
+    [[unroll]] for(uint i=0;i<4;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=token+(wave%2)*64+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+        uint at=t*p.rows+r;
+        float v=acc[i*2+j][e];
+        if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
+        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
+        w[p.outvec+at]=floatBitsToUint(v);
+    }
+#endif
+}

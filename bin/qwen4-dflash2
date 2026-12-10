@@ -27,9 +27,9 @@ begin
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
   graph = Hamaguri::DraftGraph.new(draft,width,target:model)
   taps = graph.taps
-  batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
+  batch = Hamaguri::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
   candidates = temp.zero? ? 1 : k
-  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch,device_features:true) do |v|
+  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
     graph.run(buffers:v.draft_buffers) do |handle|
       warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
       start = clock

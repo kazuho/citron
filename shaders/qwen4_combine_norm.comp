@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+#include "private_words.glsl"
+layout(push_constant) uniform Params {uint x,branch,inject,result,norm,normalized,qx,eps,inject_stride;} p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64];
+#define QWEN4
+#include "wave_sum64.glsl"
+void main() {
+    uint token=gl_WorkGroupID.y,stream=gl_WorkGroupID.x,first=(token*4+stream)*2048;
+    float gate=2.0/(1.0+exp(-uintBitsToFloat(w[p.inject+token*p.inject_stride+stream])*0.25));
+    float residual[32],ss=0;
+    [[unroll]] for(uint j=0;j<32;j++) {
+        uint i=lane+j*64;
+        float y=uintBitsToFloat(w[p.x+first+i])+gate*uintBitsToFloat(w[p.branch+token*2048+i]);
+        residual[j]=y;
+        w[p.result+first+i]=floatBitsToUint(y);
+        ss+=y*y;
+    }
+    float inv=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
+    [[unroll]] for(uint j=0;j<32;j++) {
+        uint i=lane+j*64;
+        float v=residual[j]*inv*uintBitsToFloat(private_words[p.norm+stream*2048+i]);
+        w[p.normalized+first+i]=floatBitsToUint(v);
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int sum=subgroupClusteredAdd(code,32);
+        uint q=p.qx+(first+i)/32*10,byte=uint(code)&255;
+        uint pack=byte|(subgroupShuffleXor(byte,1)<<8)|(subgroupShuffleXor(byte,2)<<16)|(subgroupShuffleXor(byte,3)<<24);
+        if(lane%32==0) {w[q]=floatBitsToUint(scale); w[q+9]=uint(sum);}
+        if(lane%4==0) w[q+1+lane%32/4]=pack;
+    }
+}
