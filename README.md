@@ -77,6 +77,8 @@ bin/qwen4-completion "$qwen4" examples/summary-prompt.txt 256
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
+For UD-Q4_K_M prompts of at least 32,768 tokens with up to 65,536 context slots, the ordinary and DFlash2 runners default to batches of 4,096. Set `HAMAGURI_PREFILL_BATCH` to override the width. [Matched prefill timings on the RX 7900 XTX](examples/qwen4-benchmarks.md#matrix-core-prefill-on-the-7900-xtx)
+
 Hamaguri accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh

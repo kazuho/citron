@@ -173,6 +173,38 @@ bin/bench-qwen4 dflash --model "$q4" --batch 8192 --prompt python --limit 256 \
     --label wide-dflash --expect build/iterate/wide-target.txt
 ```
 
+### Matrix-core prefill on the 7900 XTX
+
+Both engines ran on the same RX 7900 XTX. Each fresh process received the same 65,024 trial-zero input token IDs, UD-Q4_K_M target, 65,536 context slots, int8 target K/V, Q8 DFlash2 and greedy generation of 256 tokens. Effective input throughput divides the full prompt length by time from model readiness to the first token. The prefill column uses each engine's own timer for the first 65,023 positions. Model loading and tokenization precede both timers.
+
+| Prompt and DFlash2 engine | Batch | First token | Effective input tok/s | Reported prefill tok/s | Emitted tok/s |
+|---|---:|---:|---:|---:|---:|
+| Python, Hamaguri | 4,096 | 15.076 s | 4,313 | 4,316 | 190.33 |
+| Python, original Strata | 8,192 | 15.250 s | 4,264 | 4,480 | 119.69 |
+| English, Hamaguri | 4,096 | 14.932 s | 4,355 | 4,358 | 140.14 |
+| English, original Strata | 8,192 | 15.523 s | 4,189 | 4,383 | 103.38 |
+
+Python entries are medians of three runs per engine. Hamaguri's first-token times were 15.005, 15.083 and 15.076 s. Strata's were 15.428, 15.250 and 15.240 s. English entries are single runs. The engines generated different text and both retrieved all three codes on each prompt. Hamaguri's Python continuation was byte-identical across its three runs.
+
+Hamaguri's old 512-token default took 21.802 s on this prompt. A shared workspace by itself took 23.701 s at batch 4,096. The new kernels unpack compact weights into workgroup memory and reuse those tiles for RDNA3 matrix multiplies with FP32 accumulators. Gate and up share their activation tile and emit the Q8 input for the down projection directly. Sparse attention reuses each selected key across eight query heads and accumulates the associated values before writing partial results. In the 260-output hyperconnection projection, a 64-row tile processes the 256 low-rank channels and a packed-dot kernel computes the four residual gates.
+
+GPU timestamps during development measured 3.58 s for the earlier routed kernel and 2.88 s for its matrix replacement across 61,440 complete-batch positions. Computing pooled index scores on matrix cores cut 0.89 s to 0.34 s on the same number of positions. In a separate 768-wide trace, sparse attention and its reduction went from 3.07 s to 1.73 s over 64,512 positions. These are intermediate timings with different batch sizes. The end-to-end figures above include the final partial batch, embedding gathers and cache updates. The scheduler runs the aligned portion of the final batch through the matrix pipeline and computes just the persistent state in the last layer before processing the final prompt token.
+
+Ordinary greedy decoding took 14.937 s to first token and reproduced all 256 tokens of the speculative Python answer. The ordinary target allocated 22.490 GiB including 21.150 GiB of resident weights. In the DFlash2 target, the 4,096-wide layout allocated 23.070 GiB including 551.2 MiB of shared scratch and the same 21.150 GiB of weights. Its 512-wide layout allocated 23.222 GiB. The Q8 drafter uses another 0.292 GiB. With the old 512-wide DFlash2 path, the first token arrived 6.73 s later and subsequent generation reached 250.91 tok/s on a different continuation. With the new kernels and a 768-token override, the same Python prompt took 18.622 s to first token and subsequent generation reached 228.36 tok/s.
+
+A fourth Python DFlash2 run spent 0.017 s of its 15.062 s prompt phase injecting features into the drafter. Upstream's log places drafter setup and verification graph capture between its reported prefill and first token. In a separate target-only Python run, upstream reported 4,669 prefill tok/s and reached the first token in 14.732 s, versus Hamaguri ordinary's 14.937 s. The 5,900 tok/s target remains open.
+
+On the separate 53,145-token RFC 9113 and H2O header prompt, the IQ3_XXS target with 262,144 context slots ran at the default 512-wide batch. It reached 3,361 effective input tok/s and 204.14 emitted tok/s. At batch 4,096 it reached 3,437 and 159.28 respectively. The generated C functions from both runs compiled against H2O and passed all nine window-accounting cases.
+
+The matrix attention check compares nine selected-context lengths against the FP32 split-softmax reference. Maximum absolute output error was 0.0000830. The pooled indexer test covers causal boundaries, a partial 16-row tile and multiple groups of keys. Splitting each FP32 query into high and low components before narrowing to FP16 reduced the maximum absolute score difference from the FP32 reference to 0.0000086.
+
+```sh
+bin/bench-qwen4 dflash --model "$q4" --prompt python --limit 256 --label local-python
+bin/bench-qwen4 ordinary --model "$q4" --prompt python --limit 256 \
+    --label target-python --expect build/iterate/local-python.txt
+bin/bench-qwen4 strata-dflash --model "$q4" --batch 8192 --prompt python --limit 256 --label upstream-python
+```
+
 ## Same-card comparison with llama.cpp Vulkan
 
 Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. Hamaguri used its default prefill widths of 768 for ordinary generation and 512 for verification. The first table uses llama.cpp’s defaults of 2,048 logical and 512 physical batch slots. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
