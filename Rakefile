@@ -44,7 +44,7 @@ end
 
 desc 'Build Citron'
 task compile: [:native, :shaders]
-task default: :compile
+task default: [:compile, :chat_ui]
 
 desc 'Compile the extra shaders for diagnostics and experimental benchmark modes'
 task diagnostics: :native do

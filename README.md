@@ -13,12 +13,13 @@ At commit `5caf6c4`, Citron achieved the following throughput (tokens/s) with 65
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, and SPIR-V Tools. The chat UI also requires the Ruby `webrick` gem. From the checkout, build Citron and prepare the bundled llama.cpp chat UI.
+Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, and SPIR-V Tools. The chat UI also requires the Ruby `webrick` gem.
+
+From the checkout, build Citron with the following commands:
 
 ```sh
 git submodule update --init
 rake
-rake chat_ui
 ```
 
 Download both model files and save them side by side with the names below. [Qwen4 GGUF files on Hugging Face](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
