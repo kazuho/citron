@@ -57,6 +57,8 @@ begin
     pos = generated = 0
     full_times = Hash.new(0.0) if ENV['HAMAGURI_PROFILE_PROMPT'] == 'full'
     widths = [[batch,1]] + graphs.first.tail_modes
+    prompt_start = clock
+    prefill_seconds = prompt_eval_seconds = nil
     widths.each do |width, mode|
       while width > 1 && pos+width < ids.size
         embedding.write_inputs(active,ids.slice(pos,width))
@@ -79,6 +81,7 @@ begin
     decode_times = Hash.new(0.0) if ENV['HAMAGURI_PROFILE'] == 'decode'
     profiled_steps = 0
     loop do
+      prefill_seconds = clock-prompt_start if pos == ids.size-1
       embedding.write_inputs(active,[id])
       position = [pos].pack('L<')
       active.each do |g,_,arena|
@@ -86,6 +89,7 @@ begin
       end
       pos += 1
       Hamaguri::Compute.check(Hamaguri::Compute.hm_run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
+      prompt_eval_seconds = clock-prompt_start if pos == ids.size
       if pos < ids.size
         id = ids[pos]
         next
@@ -121,6 +125,11 @@ begin
       report_gpu_times(collect_gpu_times(active, :gpu_times), 'last token')
     end
     warn 'generated %d tokens' % generated
+    if ids.size > 1
+      warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' %
+        [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds]
+    end
+    warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
     warn 'first token %.3f s from ready' % (first-ready) if first
     warn 'decode %.3f emitted tokens/s after first token' % ((generated-1)/(last-first)) if generated > 1
   end

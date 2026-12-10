@@ -54,6 +54,7 @@ begin
       end
       prefill_seconds = clock-start
       first_row = v.step(ids.last)
+      prompt_eval_seconds = clock-start
       handle.inject(ids.size-1,1,defer:true)
       anchor = d.draw(d.target(first_row,temp,top_p),rng)
       first = clock
@@ -101,6 +102,7 @@ begin
       end
       warn "prefill %d tokens at batch %d in %.3f s (%.1f tokens/s), including %.3f s drafter injection" %
         [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds,injection_seconds] if ids.size>1
+      warn 'prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [ids.size,prompt_eval_seconds,ids.size/prompt_eval_seconds]
       warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
         [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
       if rounds>0

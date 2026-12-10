@@ -29,6 +29,10 @@ Hamaguri used prompt batch 4,096 on Q4 and 768 ordinary or 512 speculative on IQ
 
 Upstream Strata used its official RX 7900 engine 0.1.76, release 0.2.28, with prompt chunks of 8,192. The target-only control used one-token verification with zero proposals. llama.cpp used revision `7258196bf` with its default 2,048 logical and 512 physical batch slots. Prior ordinary IQ3 runs with 8,192 slots reached 2,488 PP on Python and 2,483 on English. [llama.cpp batch sweep](#same-card-comparison-with-llamacpp-vulkan)
 
+For new ordinary and DFlash2 runs, compare Hamaguri's `prefill` line against Strata's `prefill` line (65,023 positions here). Compare `prompt eval` against llama.cpp's prompt evaluation (all 65,024 positions, including the final target output head). Both Hamaguri timers begin after model readiness and tokenization and include host input gathering. DFlash2 includes prompt feature injection. First-token latency is reported separately. The ordinary Hamaguri entries above retain the earlier time-to-first-token convention.
+
+One ordinary Q4 Python check reported 4,388.3 tok/s for 65,023 prefill positions and 4,385.3 tok/s for all 65,024 prompt positions. It produced the saved 256-token answer byte for byte. The timers use existing queue completion points.
+
 All three engines returned all three requested codes on Q4 and on IQ3 Python, with drafting both on and off. On IQ3 English, all three declined to return the codes. Its TG measures generation of those responses.
 
 ### Did speculative generation regress after the prefill changes?
@@ -81,6 +85,29 @@ Four consecutive GPU controls used the current engine, the same native Q8 drafte
 | Current | Matrix | 18.901 | 70 | 188 / 397 | 227.89 |
 
 The matrix kernel narrows its multiply operands to FP16 and accumulates in FP32. The earlier kernel computes query-key products in FP32 and combines them in a different order. Switching only sparse prompt attention on the current schedules changed the target's first greedy token, before the first forecast. With earlier attention the answer began “The three secret codes are”, and with matrix attention it began “ALPHA-7391”. All four outputs retrieved all three codes. The all-earlier schedules reproduced the historical 256-token output byte for byte. Switching only attention recovered roughly 260 TG on this prompt with a different continuation and 1.21 s longer to first token.
+
+### Adaptive DFlash2 verification length
+
+`bin/bench-qwen4 dflash --adaptive-window --prompt python --trial 1` enables the greedy experiment. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
+
+The first 12 rounds use the baseline confidence cutoff of 0.35. The controller calibrates forecast confidence in eight bins, with six prior observations weighted by forecast confidence and a 0.97 decay per round. It updates acceptance only through the first rejected proposal. Timing estimates start from the earlier Q4 width replay and update from the current request. The policy can extend a prefix past the first low-confidence token or shorten one that passed the cutoff. It allocates no additional GPU buffers.
+
+The held-out comparison used frozen trials one and two for both English and Python, a fresh process and controller per run, 65,024 input tokens, 256 greedy output tokens, and the production prompt batch for each checkpoint. Baseline and adaptive order alternated across prompts and trials. Both modes ran on the same RX 7900 XTX.
+
+| Checkpoint | Prompt | Trial | Baseline TG | Adaptive TG | Change |
+|---|---|---:|---:|---:|---:|
+| Q4 | English | 1 | 134.73 | 142.78 | +6.0% |
+| Q4 | English | 2 | 152.34 | 160.53 | +5.4% |
+| Q4 | Python | 1 | 185.36 | 191.47 | +3.3% |
+| Q4 | Python | 2 | 180.69 | 188.73 | +4.4% |
+| IQ3 | English | 1 | 171.01 | 177.94 | +4.1% |
+| IQ3 | English | 2 | 158.55 | 162.73 | +2.6% |
+| IQ3 | Python | 1 | 267.31 | 270.68 | +1.3% |
+| IQ3 | Python | 2 | 221.45 | 227.61 | +2.8% |
+
+Each adaptive answer matched its baseline byte for byte. Across the eight pairs, time for the 2,040 tokens after first emission fell from 11.558 to 11.120 seconds, a 3.94% increase in aggregate TG. The target checked 2,845 proposals in 719 rounds with adaptation and 3,207 in 718 rounds at the default cutoff. Most of the 65k-input request time was prefill; total time from readiness through final emission was 146.75 seconds across the eight baseline runs and 146.28 seconds across the adaptive runs.
+
+Repeating trial one in the opposite order gave +3.3% on Q4 English, +3.2% on Q4 Python, −1.1% on IQ3 English, and +2.5% on IQ3 Python. Aggregate TG across those four pairs improved 2.0%, and every answer again matched its initial baseline. The controller remains opt-in. These timings cover greedy single-sequence decode at 64k context on this card.
 
 ## Native DFlash2 on the RX 7900 XTX
 
