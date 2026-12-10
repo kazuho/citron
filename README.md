@@ -34,6 +34,17 @@ Set `model` to the path of the first shard. Citron finds the second shard in the
 model=/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ```
 
+**Optional DFlash2 drafter.** For speculative decoding, download gufo-org’s BF16 GGUF conversion of RadixArk’s Qwen4-35B-A3B drafter. [Download the BF16 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/Qwen4-35B-A3B-DFlash2-BF16.gguf) · [Original RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+
+From the download directory, use llama.cpp’s `llama-quantize` to convert the drafter to Q8_0 while keeping its selector tables in BF16.
+
+```sh
+draft_gguf="$PWD/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
+llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf "$draft_gguf" q8_0
+```
+
+Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
+
 ## Using Citron
 
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`.
