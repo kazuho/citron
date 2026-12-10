@@ -38,7 +38,7 @@ fields = case name
          when /sparse_matrix/ then [0,3,4,5]
          when /sparse_qk|sparse_value/ then [0,1,2,3,4]
          when /sparse_end|router.*prompt/ then [0,1,2]
-         when /scores_prompt|scores_matrix|norm_prepare|norm_decode/ then [0,1,2,3]
+         when /scores_prompt|scores_short|scores_matrix|norm_prepare|norm_decode/ then [0,1,2,3]
          when /half_planes/ then [0,1,2,4,5,6,7,8]
          when /transpose_input/ then [0]
          when /delta_wave|delta_prompt|verify_delta/ then [0,1,2,3,7,8]

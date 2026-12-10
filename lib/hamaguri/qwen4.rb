@@ -254,10 +254,11 @@ module Hamaguri
         _,score_groups,score_args = grid
         (first...first+count).step(slots) do |start|
           n = [slots,first+count-start].min
-          if n >= 32
+          if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
-            @prompt_dispatches << [prompt_kernel('qwen4_scores_matrix'),params.pack('L*').ljust(64,"\0"),256,(n+15)/16]
+            shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
+            @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),256,(n+rows-1)/rows]
           else
             super(0,score_groups,score_args,start,n)
           end

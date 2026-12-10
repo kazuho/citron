@@ -1,19 +1,23 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
-layout(local_size_x=256) in;
+#include "private_words.glsl"
+#ifndef QUERY_ROWS
+#define QUERY_ROWS 32
+#endif
+layout(local_size_x=QUERY_ROWS*8) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint query,keys,scores,pos,keep,stride,count; } p;
 
 shared uint keys[16][64];
-shared float scores[32][17];
+shared float scores[QUERY_ROWS][17];
 
 // Eight lanes score four heads of one query. Combine the two partials
 // eight lanes apart first, as in the original 16-lane reduction.
 void main() {
     uint tid=gl_LocalInvocationIndex, query_row=tid/8, lane=tid%8;
-    uint first=gl_WorkGroupID.y*32, token=first+query_row;
-    uint end=(w[p.pos+min(first+32,p.count)-1]+1)/4;
+    uint first=gl_WorkGroupID.y*QUERY_ROWS, token=first+query_row;
+    uint end=(private_words[p.pos+min(first+QUERY_ROWS,p.count)-1]+1)/4;
     if(end<=p.keep || gl_WorkGroupID.x*16>=end) return;
     vec2 query[2][4][4];
     [[unroll]] for(uint side=0;side<2;side++) {
@@ -26,7 +30,7 @@ void main() {
     }
     for(uint base=gl_WorkGroupID.x*16;base<end;base+=gl_NumWorkGroups.x*16) {
         uint count=min(16,end-base);
-        for(uint i=tid;i<count*64;i+=256) keys[i/64][i%64]=w[p.keys+base*64+i];
+        for(uint i=tid;i<count*64;i+=gl_WorkGroupSize.x) keys[i/64][i%64]=private_words[p.keys+base*64+i];
         barrier();
         for(uint k=0;k<count;k++) {
             vec4 partial[2];
@@ -46,10 +50,10 @@ void main() {
             }
         }
         barrier();
-        for(uint i=tid;i<32*count;i+=256) {
+        for(uint i=tid;i<QUERY_ROWS*count;i+=gl_WorkGroupSize.x) {
             uint t=first+i/count,block=base+i%count;
             if(t<p.count) {
-                uint n=(w[p.pos+t]+1)/4;
+                uint n=(private_words[p.pos+t]+1)/4;
                 if(n>p.keep && block<n) w[p.scores+t*p.stride+block]=floatBitsToUint(scores[i/count][i%count]);
             }
         }
