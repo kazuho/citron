@@ -28,7 +28,7 @@ task shaders: :submodule do
   sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
 end
 
-desc 'Prepare the bundled llama.cpp chat UI for citron-server'
+desc 'Prepare the bundled llama.cpp chat UI for citron --listen'
 task chat_ui: :submodule do
   src = File.expand_path(LLAMA_SRC)
   dest = File.expand_path('build/citron-ui')

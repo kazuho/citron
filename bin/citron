@@ -5,19 +5,41 @@ require_relative '../lib/citron/sampling'
 
 model = nil
 limit = nil
-context_size = nil
+context_size = 262_144
+gpu_index = nil
+listen = false
+server_options = {}
 draft = nil
 generation_options = {}
 parser = OptionParser.new do |opts|
-  opts.banner = 'Usage: citron --model PATH [options] < PROMPT.txt'
+  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen --model PATH [options]"
+  opts.on('--listen', 'Serve the chat UI and OpenAI-compatible HTTP API') { listen = true }
   opts.on('--model PATH', 'Target GGUF (first shard)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--max-output-tokens N', Integer, 'Output token cap (defaults to context size)') { |n| limit = n }
   opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
-    generation_options[:gpu_index] = index
+    gpu_index = index
   end
   opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
+  opts.separator ''
+  opts.separator 'Server options (--listen)'
+  opts.on('--host ADDRESS', 'Listen address (default 127.0.0.1)') { |v| server_options[:host] = v }
+  opts.on('--port N', Integer, 'Listen port (default 8080)') do |v|
+    raise OptionParser::InvalidArgument, 'port must be between 1 and 65535' unless v.between?(1, 65535)
+    server_options[:port] = v
+  end
+  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
+    server_options[:cache_sessions] = v
+  end
+  opts.on('--cache-ram MIB', Integer, 'Host cache payload budget in MiB (default 8192)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
+    server_options[:cache_ram] = v
+  end
+
+  opts.separator ''
+  opts.separator 'Stdin generation options'
+  opts.on('--max-output-tokens N', Integer, 'Output token cap (defaults to context size)') { |n| limit = n }
   opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| generation_options[:seed] = v }
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
@@ -40,13 +62,24 @@ end
 abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
-abort '--context-size must be positive' if context_size && !context_size.positive?
+abort '--context-size must be positive' unless context_size.positive?
 
-require_relative '../lib/citron'
 begin
-  Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, draft: draft, **generation_options)
+  if listen
+    abort 'Stdin generation options cannot be used with --listen' if limit || !generation_options.empty?
+    abort 'draft file not found' if draft && !File.file?(draft)
+    require_relative '../lib/citron/server'
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, **server_options) do |server|
+      %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
+    end
+  else
+    abort 'Server options require --listen' unless server_options.empty?
+    require_relative '../lib/citron'
+    Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
+                           draft: draft, **generation_options)
+  end
 rescue Interrupt
   exit 130
-rescue ArgumentError => e
+rescue ArgumentError, SystemCallError => e
   abort e.message
 end

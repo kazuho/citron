@@ -20,7 +20,7 @@ At `89c3a39`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 
 | Ordinary | 19.378 s | 0.325 s | 65,023 |
 | Adaptive DFlash2 (Q8_0) | 19.572 s | 0.281 s | 65,023 |
 
-To reproduce, start `bin/citron-server --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
+To reproduce, start `bin/citron --listen --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
 
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 

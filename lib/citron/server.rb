@@ -39,6 +39,18 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
+    def self.listen(path, host: '127.0.0.1', port: 8080, **options)
+      ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
+      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
+      app = new(path, **options)
+      server = app.http(host, port, ui)
+      yield server if block_given?
+      warn "Citron chat UI at http://#{host}:#{port}/"
+      server.start
+    ensure
+      app&.close
+    end
+
     def initialize(path, context_size:, draft: nil, gpu_index: nil, cache_sessions: 4, cache_ram: 8192)
       @model = GGUF.new(path)
       @capacity = context_size
@@ -96,7 +108,7 @@ module Citron
     rescue ArgumentError => e
       error(res, 400, e.message)
     rescue StandardError => e
-      warn "citron-server: #{e.full_message}"
+      warn "citron: #{e.full_message}"
       error(res, 500, 'Inference failed')
     end
 
@@ -195,7 +207,7 @@ module Citron
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
       rescue StandardError => e
-        warn "citron-server: #{e.full_message}"
+        warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
         socket.write("data: [DONE]\n\n")
       end

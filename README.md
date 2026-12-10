@@ -72,7 +72,7 @@ Set `model` to the first GGUF shard as above. Install the Ruby `webrick` gem if 
 
 ```sh
 rake chat_ui
-bin/citron-server --model "$model"
+bin/citron --listen --model "$model"
 ```
 
 Open [the chat UI](http://127.0.0.1:8080/) in a browser. Citron serves the UI assets and runs inference on the selected GPU. Use `--host` and `--port` to change the listener. The default listener is loopback and the API accepts requests without authentication. The server also accepts `--gpu`, `--context-size` (default 256K), and `--draft` for DFlash2.
