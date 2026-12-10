@@ -826,8 +826,8 @@ The prose round averaged 4.91 ms drafting, 17.05 ms verifying and 1.31 ms commit
 These historical BF16 commands use the earlier llama.cpp-backed runner, available at `ce72d36`. Set `$model` to the first target shard and `$draft_gguf` to the BF16 draft file from the linked revision. The current Q8 runner accepts the raw drafter directly. [Native DFlash2 commands](#native-dflash2-on-the-rx-7900-xtx)
 
 ```sh
-export MESA_VK_DEVICE_SELECT='1002:744c!' CITRON_CONTEXT=262144
-export CITRON_TEMP=1 CITRON_TOP_K=20 CITRON_TOP_P=0.95 CITRON_SEED=42
+export MESA_VK_DEVICE_SELECT='1002:744c!'
+export CITRON_SEED=42
 unset CITRON_PREFILL_BATCH
 rake
 diagnostics/prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
@@ -885,9 +885,8 @@ mkdir -p build/qwen4
 curl -fsSL https://www.rfc-editor.org/rfc/rfc9113.txt -o build/qwen4/rfc9113.txt
 git -C ../h2o show 18a1f0f0d08eafc648af9373b088a364ed29e61b:include/h2o/http2_common.h > build/qwen4/http2_common.h
 export MESA_VK_DEVICE_SELECT='1002:744c!'
-export CITRON_CONTEXT=262144
 unset CITRON_PREFILL_BATCH
-export CITRON_TEMP=1 CITRON_TOP_K=20 CITRON_TOP_P=0.95 CITRON_SEED=42
+export CITRON_SEED=42
 model=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 llama=${LLAMA_BUILD:-build/llama-vulkan}/bin/llama-completion
 for task in prose code; do
@@ -895,7 +894,7 @@ for task in prose code; do
     examples/qwen4-reading-prompt build/qwen4/rfc9113.txt build/qwen4/http2_common.h "$task" > "$prompt"
     limit=512
     if [ "$task" = prose ]; then limit=2048; fi
-    bin/citron --model "$model" --max-output-tokens "$limit" < "$prompt"
+    bin/citron --temperature 1 --top-k 20 --top-p 0.95 --context-size 262144 --model "$model" --max-output-tokens "$limit" < "$prompt"
     "$llama" -m "$model" -bf "$prompt" --no-escape -no-cnv --no-display-prompt --simple-io --color off \
         -ngl 99 -ctk q8_0 -ctv q8_0 -c 262144 --temp 1 --top-k 20 --top-p 0.95 --min-p 0 \
         --repeat-penalty 1 --seed 42 -n "$limit" --no-warmup --perf

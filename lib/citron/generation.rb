@@ -10,7 +10,7 @@ module Citron
       start = clock
       model = GGUF.new(path)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
-      capacity = context_size || Integer(ENV.fetch('CITRON_CONTEXT', 262_144))
+      capacity = context_size || 262_144
       maximum = model.metadata.fetch('qwen4exp.context_length')
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
       vocab = Vocab.open(path)

@@ -34,7 +34,7 @@ printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off 
 | `low`, `high`, `xhigh` | 0.95 | 20 | 0 | 0 | 1 |
 | `off` | 0.80 | 20 | 0 | 1.5 | 1 |
 
-Each sampling flag overrides its preset. Temperature defaults to 0 for ordinary generation and 1 with `--draft`, independently of effort. The existing `CITRON_TEMP`, `CITRON_TOP_P`, and `CITRON_TOP_K` overrides take precedence over defaults, and command-line flags take precedence over those variables. Citron supports top-k from 1 to 64. Both decoders apply penalties once per distinct token in the last 64 prompt and generated tokens, before selecting candidates. [Unsloth’s recommended Qwen4 settings](https://unsloth.ai/docs/jp/moderu/qwen4)
+Each sampling flag overrides its preset. Temperature defaults to 0 for ordinary generation and 1 with `--draft`, independently of effort. Citron supports top-k from 1 to 64. Both decoders apply penalties once per distinct token in the last 64 prompt and generated tokens, before selecting candidates. [Unsloth’s recommended Qwen4 settings](https://unsloth.ai/docs/jp/moderu/qwen4)
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
@@ -45,7 +45,7 @@ With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB
 Citron accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh
-CITRON_TEMP=0 bin/citron --draft "$draft_gguf" --model "$qwen4" --max-output-tokens 256 < examples/summary-prompt.txt
+bin/citron --temperature 0 --draft "$draft_gguf" --model "$qwen4" --max-output-tokens 256 < examples/summary-prompt.txt
 ```
 
 Greedy DFlash2 uses adaptive verification by default. In `bin/citron-bench`, use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
@@ -70,13 +70,11 @@ diagnostics/check-tile-matvec "$qwen4"
 
 ## Environment variables
 
-Command-line options take precedence over their environment equivalents.
+Use `--context-size`, `--temperature`, `--top-k`, and `--top-p` on either `bin/citron` or `bin/citron-bench`.
 
 | Generation variable | Purpose and default |
 | --- | --- |
 | `MESA_VK_DEVICE_SELECT` | Mesa Vulkan device selector. Use `1002:744c!` for the RX 7900 XTX. |
-| `CITRON_CONTEXT` | Context capacity in tokens. Defaults to 262,144. Override with `--context-size`. |
-| `CITRON_TEMP`, `CITRON_TOP_K`, `CITRON_TOP_P` | Temperature, candidate count, and nucleus probability. See the sampling defaults above. |
 | `CITRON_SEED` | Random seed. Defaults to 1 for ordinary generation, 42 for DFlash2 and benchmarks. |
 | `CITRON_PREFILL_BATCH` | Prompt batch width. The runtime normally selects it from prompt length, model, and decoder. |
 | `CITRON_VERIFY_WIDTH` | DFlash2 block width including the anchor. Accepts 2, 4, or 8. Defaults to 8. |

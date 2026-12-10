@@ -2,14 +2,6 @@ require 'minitest/autorun'
 require_relative '../lib/citron/sampling'
 
 class SamplingTest < Minitest::Test
-  def setup
-    @env = %w[CITRON_TEMP CITRON_TOP_P CITRON_TOP_K].to_h { |key| [key, ENV.delete(key)] }
-  end
-
-  def teardown
-    @env.each { |key, value| ENV[key] = value }
-  end
-
   def test_presets_and_precedence
     %w[off low high xhigh].each do |effort|
       settings = Citron::Sampling.new(reasoning: effort)
@@ -18,8 +10,6 @@ class SamplingTest < Minitest::Test
       assert_equal [0,20,0,1], [settings.temperature,settings.top_k,settings.min_p,settings.repetition_penalty]
     end
     assert_equal 1, Citron::Sampling.new(reasoning: 'off', draft: true).temperature
-    ENV['CITRON_TOP_P'] = '0.6'
-    assert_equal 0.6, Citron::Sampling.new(reasoning: 'off').top_p
     settings = Citron::Sampling.new(reasoning: 'off', temperature: 0.7, top_p: 0.9, presence_penalty: 0)
     assert_equal [0.7,0.9,false], [settings.temperature, settings.top_p, settings.penalties?]
   end

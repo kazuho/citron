@@ -8,9 +8,9 @@ module Citron
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
       @reasoning = reasoning
-      @temperature = Float(temperature || ENV.fetch('CITRON_TEMP', draft ? 1 : 0))
-      @top_k = Integer(top_k || ENV.fetch('CITRON_TOP_K', 20))
-      @top_p = Float(top_p || ENV.fetch('CITRON_TOP_P', reasoning == 'off' ? 0.80 : 0.95))
+      @temperature = Float(temperature || (draft ? 1 : 0))
+      @top_k = Integer(top_k || 20)
+      @top_p = Float(top_p || (reasoning == 'off' ? 0.80 : 0.95))
       @min_p = min_p
       @presence_penalty = presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)
       @repetition_penalty = repetition_penalty

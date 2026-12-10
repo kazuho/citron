@@ -1,12 +1,23 @@
 #!/usr/bin/env ruby
 require_relative '../lib/citron/qwen4_verifier'
 require 'digest'
+require 'optparse'
 $stdout.sync = true
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 def median(xs) = xs.sort[xs.size/2]
 
-abort "usage: #{$0} MODEL.gguf PROMPT.txt" unless ARGV.size == 2
+capacity = 262_144
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--context-size N] MODEL.gguf PROMPT.txt"
+  opts.on('--context-size N', Integer, 'Context capacity in tokens') { |n| capacity = n }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{parser}"
+end
+abort parser.to_s unless ARGV.size == 2 && capacity.positive?
 path,prompt = ARGV
 model = Citron::GGUF.new(path)
 vocab = Citron::Vocab.open(path)
@@ -16,7 +27,6 @@ begin
 ensure
   Citron::Vocab.close(vocab)
 end
-capacity = Integer(ENV.fetch('CITRON_CONTEXT',262144))
 batch = Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }

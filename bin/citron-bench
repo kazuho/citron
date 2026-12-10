@@ -100,6 +100,10 @@ parser = OptionParser.new do |o|
   o.on('--gate-rows N', %w[4 32], 'Output rows per scalar expert gate workgroup (default 32)') { |v| options[:gate_rows] = v }
   o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
   o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
+  o.on('--context-size N', Integer, 'Context capacity in tokens') { |v| options[:context_size] = v }
+  o.on('--temperature N', Float, 'Sampling temperature') { |v| options[:temperature] = v }
+  o.on('--top-p P', Float, 'Nucleus probability (default 0.95)') { |v| options[:top_p] = v }
+  o.on('--top-k K', Integer, 'Candidate count (default 20)') { |v| options[:top_k] = v }
   o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
   o.on('--strata-bin FILE', 'Strata executable for the native GPU controls') { |v| options[:strata_bin] = File.expand_path(v) }
   o.on('--draft FILE', 'DFlash2 GGUF (Citron uses a raw or prepared Q8_0 drafter)') { |v| options[:draft] = File.expand_path(v) }
@@ -163,11 +167,12 @@ prompt = case name
 env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
 env['CITRON_DISPATCH_CONTROL'] = '1' if options[:dispatch_control]
 env['CITRON_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
-defaults = frozen ? [65536,0] : [262144,1]
-%w[CONTEXT TEMP SEED TOP_K TOP_P].zip([*defaults,42,20,0.95]).each do |key,value|
-  var = "CITRON_#{key}"
-  env[var] = ENV.fetch(var,value.to_s)
-end
+context_size = options.fetch(:context_size, frozen ? 65_536 : 262_144)
+temperature = options.fetch(:temperature, frozen ? 0 : 1)
+top_k = options.fetch(:top_k, 20)
+top_p = options.fetch(:top_p, 0.95)
+abort '--context-size must be positive' unless context_size.positive?
+env['CITRON_SEED'] = ENV.fetch('CITRON_SEED', '42')
 if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order] || options[:gate_streams] || options[:fused_rows] || options[:serial_grid]
   abort 'Expert grouping applies to Citron inference' unless %w[ordinary verify dflash].include?(mode)
   abort '--overlap-experts requires --serial-grid or --expert-group 1, 2 or 4' if options[:overlap] && !options[:serial_grid] && !%w[1 2 4].include?(options[:expert_group])
@@ -229,23 +234,23 @@ end
 args = case mode
        when 'ordinary', 'dflash'
          # The benchmark prompts already contain the complete generation prefix.
-         cmd = ['bin/citron', '--model', options[:model], '--context-size', env.fetch('CITRON_CONTEXT'),
+         cmd = ['bin/citron', '--model', options[:model], '--context-size', context_size.to_s,
                 '--max-output-tokens', limit.to_s,
-                '--temperature', env.fetch('CITRON_TEMP'),
-                '--top-p', env.fetch('CITRON_TOP_P'), '--top-k', env.fetch('CITRON_TOP_K'),
+                '--temperature', temperature.to_s,
+                '--top-p', top_p.to_s, '--top-k', top_k.to_s,
                 '--min-p', '0', '--presence-penalty', '0', '--repetition-penalty', '1']
          cmd.concat(['--draft', draft]) if mode == 'dflash'
          cmd
        when 'llama'
          cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
                 '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
-                '-ctk','q8_0','-ctv','q8_0','-c',env.fetch('CITRON_CONTEXT'),'--temp',env.fetch('CITRON_TEMP'),
-                '--top-k',env.fetch('CITRON_TOP_K'),'--top-p',env.fetch('CITRON_TOP_P'),'--min-p','0',
+                '-ctk','q8_0','-ctv','q8_0','-c',context_size.to_s,'--temp',temperature.to_s,
+                '--top-k',top_k.to_s,'--top-p',top_p.to_s,'--min-p','0',
                 '--repeat-penalty','1','--seed',env.fetch('CITRON_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
        when 'strata-target','strata-dflash'
-         abort 'The Strata control runs greedy decode (CITRON_TEMP=0)' unless env.fetch('CITRON_TEMP').to_f.zero?
+         abort 'The Strata control runs greedy decode (--temperature 0)' unless temperature.zero?
          dir = File.join(root,'build/iterate')
          binary = options.fetch(:strata_bin,File.join(dir,'upstream-rx7900-qwen4/strata'))
          abort "Missing Strata executable #{binary}. Select the installed RX 7900 engine with --strata-bin FILE." unless File.executable?(binary)
@@ -272,16 +277,16 @@ args = case mode
                 end
          [binary,'--pack',File.join(dir,pack),'--native',trunk,'--native-dense-gguf',trunk,'--ple-gguf',ple,
           '--expert-profile',File.join(dir,'profile.bin'),'--expert-cache','auto','--prefill',options.fetch(:batch,8192).to_s,
-          '--max-context',env.fetch('CITRON_CONTEXT'),'--kv','int8','--vram-reserve-mib','512',
+          '--max-context',context_size.to_s,'--kv','int8','--vram-reserve-mib','512',
           '--greedy',*spec,'--suffix-draft','0','--max-new',limit.to_s]
        when 'routes' then ['diagnostics/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
-       when 'verify' then ['diagnostics/bench-qwen4-verifier', options[:model], prompt]
+       when 'verify' then ['diagnostics/bench-qwen4-verifier', '--context-size', context_size.to_s, options[:model], prompt]
        when 'llama-dflash'
          cmd = [File.join(llama_bin,'llama-server'),'-m',options[:model],'-md',draft,
                 '--spec-type','draft-dflash2','--spec-draft-n-max','7','--spec-draft-n-min','0',
-                '--spec-draft-p-min','0.35','--spec-draft-sampling',env.fetch('CITRON_TEMP').to_f.zero? ? 'greedy' : 'probabilistic',
+                '--spec-draft-p-min','0.35','--spec-draft-sampling',temperature.zero? ? 'greedy' : 'probabilistic',
                 '-ngl','99','-ngld','99','-ctk','q8_0','-ctv','q8_0','-ctkd','f16','-ctvd','f16',
-                '-c',env.fetch('CITRON_CONTEXT'),'-np','1','--no-warmup','--offline']
+                '-c',context_size.to_s,'-np','1','--no-warmup','--offline']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
        end
@@ -313,8 +318,8 @@ end
 spawn_options = { chdir: root }
 spawn_options[:in] = prompt if %w[ordinary dflash].include?(mode)
 if mode == 'llama-dflash'
-  request = {prompt:File.read(prompt),n_predict:limit,temperature:env.fetch('CITRON_TEMP').to_f,
-             top_k:env.fetch('CITRON_TOP_K').to_i,top_p:env.fetch('CITRON_TOP_P').to_f,min_p:0,
+  request = {prompt:File.read(prompt),n_predict:limit,temperature:temperature,
+             top_k:top_k,top_p:top_p,min_p:0,
              repeat_penalty:1,seed:env.fetch('CITRON_SEED').to_i,cache_prompt:false}
   unless options[:label]
     llama_dflash(env,args,request,$stdout,$stderr)
