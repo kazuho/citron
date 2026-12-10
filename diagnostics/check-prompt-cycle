@@ -1,7 +1,15 @@
 #!/usr/bin/env ruby
 require_relative '../lib/citron/qwen4'
 
-abort "usage: #{$0} MODEL.gguf" unless ARGV.size == 1
+require 'optparse'
+
+width = 32
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--prefill-batch N] MODEL.gguf"
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default 32)') { |n| width = n }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1
 model = Citron::GGUF.new(ARGV.first)
 abort 'expected a qwen4exp checkpoint' unless model.metadata.fetch('general.architecture') == 'qwen4exp'
 reader = Citron::Qwen4Embedding.new(model)
@@ -12,7 +20,6 @@ ensure
   reader.close
 end
 probes = [64,130,2047,2053,4101]
-width = Integer(ENV.fetch('CITRON_PREFILL_BATCH',32))
 size = vectors.first.bytesize
 sample = ->(i) { i >= 73 ? 73+i%73 : i%73 }
 expected = {}

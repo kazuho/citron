@@ -5,8 +5,19 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, draft: nil, sampling: Sampling.new(draft: draft))
+    def run(path, prompt, limit=nil, context_size: nil, draft: nil, sampling: Sampling.new(draft: draft),
+            seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
+      if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
+        raise ArgumentError, 'DFlash2 options require --draft'
+      end
+      width = dflash2_width || 8
+      confidence = dflash2_confidence || 0.35
+      adaptive = dflash2_adaptive.nil? ? sampling.temperature.zero? : dflash2_adaptive
+      raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
+      raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
+      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.temperature.zero?
+      raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
       start = clock
       model = GGUF.new(path)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
@@ -20,10 +31,11 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
+      batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft)
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, width: width, confidence: confidence, adaptive: adaptive)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed)
       end
     ensure
       Vocab.close(vocab) if vocab
@@ -52,14 +64,13 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
       temp = sampling.temperature
       top_k = sampling.top_k
-      rng = Random.new(Integer(ENV.fetch('CITRON_SEED',1)))
+      rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k, sampling: sampling)
       with_groups(graphs) do |active|
         chain = active.map { |_,ctx,_| ctx }
@@ -84,7 +95,6 @@ module Citron
             Compute.check(Compute.run_chain(chain,active.size-1,mode))
             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
             pos += width
-            warn "prefill #{pos}/#{ids.size}" if ENV['CITRON_PROGRESS'] && pos % 2048 < width
           end
           if mode == 1 && ENV['CITRON_PROFILE_PROMPT'] && pos > 0
             report_gpu_times(collect_gpu_times(active[0...-1], :prompt_times), 'last batch')
@@ -150,19 +160,12 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, width:, confidence:, adaptive:)
       temp = sampling.temperature
-      width = Integer(ENV.fetch('CITRON_VERIFY_WIDTH',8))
-      raise ArgumentError, 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
-      confidence = Float(ENV.fetch('CITRON_DRAFT_CONFIDENCE',0.35))
-      raise ArgumentError, 'confidence must be between 0 and 1' unless confidence.between?(0,1)
-      adaptive = DFlash2::AdaptiveWindow.new if ENV.fetch('CITRON_ADAPTIVE_WINDOW',temp.zero? ? '1' : '0')=='1'
-      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !temp.zero?
-      seed = Integer(ENV.fetch('CITRON_SEED',42))
+      adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
-      batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
       candidates = temp.zero? ? 1 : sampling.top_k
       Qwen4Verifier.open(model,capacity,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|

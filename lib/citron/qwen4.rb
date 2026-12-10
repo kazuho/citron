@@ -23,7 +23,7 @@ module Citron
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
         default = 4096
       end
-      Integer(ENV.fetch('CITRON_PREFILL_BATCH', tokens < 4096 ? 32 : default))
+      tokens < 4096 ? 32 : default
     end
 
     def initialize(*args, candidates: 0, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)

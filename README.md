@@ -38,7 +38,7 @@ Each sampling flag overrides its preset. Temperature defaults to 0 for ordinary 
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
 
-For UD-Q4_K_M prompts of at least 32,768 tokens with up to 65,536 context slots, the ordinary and DFlash2 runners default to batches of 4,096. Set `CITRON_PREFILL_BATCH` to override the width. [Matched prefill timings on the RX 7900 XTX](examples/qwen4-benchmarks.md#matrix-core-prefill-on-the-7900-xtx)
+For UD-Q4_K_M prompts of at least 32,768 tokens with up to 65,536 context slots, the ordinary and DFlash2 runners default to batches of 4,096. Set `--prefill-batch N` to override the width. [Matched prefill timings on the RX 7900 XTX](examples/qwen4-benchmarks.md#matrix-core-prefill-on-the-7900-xtx)
 
 With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB of board VRAM. UD-Q4_K_M processed 98,239 input tokens at 23.760 GiB. [Context capacity and measured GPU memory](examples/qwen4-benchmarks.md#gpu-memory-and-the-256k-context)
 
@@ -48,7 +48,9 @@ Citron accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target fea
 bin/citron --temperature 0 --draft "$draft_gguf" --model "$qwen4" --max-output-tokens 256 < examples/summary-prompt.txt
 ```
 
-Greedy DFlash2 uses adaptive verification by default. In `bin/citron-bench`, use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
+Use `--seed N` for reproducible sampling. The default is 1 for ordinary generation and 42 for DFlash2 and benchmarks. Both decoders report prompt tokens, elapsed time, and input tokens/s on stderr after generation.
+
+With `--draft FILE`, use `--dflash2-width N` for the block width including the anchor (2, 4, or 8, default 8) and `--dflash2-confidence P` for the proposal confidence cutoff (0 through 1, default 0.35). Greedy DFlash2 uses adaptive verification by default. Select it explicitly with `--dflash2-adaptive` or use `--no-dflash2-adaptive` for cutoff verification. In `bin/citron-bench`, use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
 
 On the RX 7900 XTX, ordinary Qwen4 generation uses 16.486 GiB of target arenas at a 262,144-token Q8 K/V capacity, including 13.060 GiB of packed weights. On the 53,145-token RFC and H2O code prompt Citron reached 2,871 input and 143.16 emitted tokens/s. On the same card and checkpoint, llama.cpp Vulkan reached 1,881 and 81.79 at its defaults, and 2,472 and 81.45 with an 8,192-token batch. An earlier BF16 DFlash2 comparison measured 2,737 and 207.81 for Citron, and 1,784 and 64.58 for llama.cpp. On the 65k greedy English prompt, ordinary Citron reached 3,035 input tokens/s and the local Strata build reached 5,560 using the same IQ3 source checkpoint with compatibility conversions. [Matched workloads and verification checks](examples/qwen4-benchmarks.md#same-card-comparison-with-llamacpp-vulkan)
 
@@ -70,17 +72,7 @@ diagnostics/check-tile-matvec "$qwen4"
 
 ## Environment variables
 
-Use `--context-size`, `--temperature`, `--top-k`, and `--top-p` on either `bin/citron` or `bin/citron-bench`.
-
-| Generation variable | Purpose and default |
-| --- | --- |
-| `MESA_VK_DEVICE_SELECT` | Mesa Vulkan device selector. Use `1002:744c!` for the RX 7900 XTX. |
-| `CITRON_SEED` | Random seed. Defaults to 1 for ordinary generation, 42 for DFlash2 and benchmarks. |
-| `CITRON_PREFILL_BATCH` | Prompt batch width. The runtime normally selects it from prompt length, model, and decoder. |
-| `CITRON_VERIFY_WIDTH` | DFlash2 block width including the anchor. Accepts 2, 4, or 8. Defaults to 8. |
-| `CITRON_DRAFT_CONFIDENCE` | Draft proposal confidence cutoff. Defaults to 0.35. |
-| `CITRON_ADAPTIVE_WINDOW` | Use 1 for adaptive greedy verification or 0 for cutoff. Defaults to adaptive for greedy and cutoff for sampled generation. |
-| `CITRON_PROGRESS` | Set to print ordinary prefill progress. |
+Use `MESA_VK_DEVICE_SELECT='1002:744c!'` to select the RX 7900 XTX with Mesa.
 
 The remaining Citron variables control profiling, experiments, and diagnostics. `bin/citron-bench --help` lists the corresponding benchmark options.
 

@@ -101,6 +101,7 @@ parser = OptionParser.new do |o|
   o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
   o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
   o.on('--context-size N', Integer, 'Context capacity in tokens') { |v| options[:context_size] = v }
+  o.on('--seed N', Integer, 'Sampling seed (default 42)') { |v| options[:seed] = v }
   o.on('--temperature N', Float, 'Sampling temperature') { |v| options[:temperature] = v }
   o.on('--top-p P', Float, 'Nucleus probability (default 0.95)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default 20)') { |v| options[:top_k] = v }
@@ -113,10 +114,12 @@ parser = OptionParser.new do |o|
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
   o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: full prefill or draft GPU timings. Strata: full prefill timing. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
-  o.on('--draft-width N', %w[2 4 8], 'Citron DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
+  o.on('--dflash2-width N', '--draft-width N', %w[2 4 8], 'Citron DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
   o.on('--dflash2 POLICY', %w[off cutoff adaptive], 'Citron generation: off (ordinary), cutoff, or adaptive (greedy)') { |v| options[:dflash2] = v }
+  o.on('--dflash2-confidence P', Float, 'Citron draft confidence cutoff (default 0.35)') { |v| options[:confidence] = v }
+  o.on('--[no-]dflash2-adaptive', 'Use adaptive greedy verification in Citron dflash mode') { |v| options[:adaptive] = v }
   o.on('--adaptive-window', 'Alias for --dflash2 adaptive') { options[:dflash2] = 'adaptive' }
-  o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
+  o.on('--prefill-batch N', '--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -152,7 +155,13 @@ abort '--label must be a filename' if options[:label] && !options[:label].match?
 abort '--fixed-window requires dflash or strata-dflash with an eight-row draft' if options[:fixed_window] && (!%w[dflash strata-dflash].include?(mode) || ![nil,'8'].include?(options[:draft_width]))
 abort '--fixed-window 1 requires strata-dflash' if options[:fixed_window] == '1' && mode != 'strata-dflash'
 abort '--strata-bin requires strata-target or strata-dflash' if options[:strata_bin] && !%w[strata-target strata-dflash].include?(mode)
-abort '--draft-width requires dflash' if options[:draft_width] && mode != 'dflash'
+abort 'DFlash2 tuning options require dflash' if mode != 'dflash' && %i[draft_width confidence adaptive].any? { |key| options.key?(key) }
+if options.key?(:adaptive) && policy && options[:adaptive] != (policy == 'adaptive')
+  abort 'conflicting DFlash2 verification policies'
+end
+if options[:fixed_window] && (options[:adaptive] || options.fetch(:confidence,0) != 0)
+  abort '--fixed-window requires cutoff verification with zero confidence threshold'
+end
 abort '--dflash2 adaptive conflicts with --fixed-window' if policy == 'adaptive' && options[:fixed_window]
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
@@ -172,7 +181,7 @@ temperature = options.fetch(:temperature, frozen ? 0 : 1)
 top_k = options.fetch(:top_k, 20)
 top_p = options.fetch(:top_p, 0.95)
 abort '--context-size must be positive' unless context_size.positive?
-env['CITRON_SEED'] = ENV.fetch('CITRON_SEED', '42')
+seed = options.fetch(:seed, 42)
 if options[:expert_group] || options[:overlap] || options[:gate_rows] || options[:gate_order] || options[:gate_streams] || options[:fused_rows] || options[:serial_grid]
   abort 'Expert grouping applies to Citron inference' unless %w[ordinary verify dflash].include?(mode)
   abort '--overlap-experts requires --serial-grid or --expert-group 1, 2 or 4' if options[:overlap] && !options[:serial_grid] && !%w[1 2 4].include?(options[:expert_group])
@@ -215,15 +224,6 @@ if (profile = options[:profile])
     abort "Unsupported --profile #{profile} for #{mode}. See --help for the available modes."
   end
 end
-if mode == 'dflash' && options[:fixed_window]
-  env['CITRON_DRAFT_CONFIDENCE'] = '0'
-  env['CITRON_VERIFY_WIDTH'] = '8'
-  env['CITRON_ADAPTIVE_WINDOW'] = '0'
-elsif mode == 'dflash' && policy
-  env['CITRON_ADAPTIVE_WINDOW'] = policy == 'adaptive' ? '1' : '0'
-end
-env['CITRON_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
-env['CITRON_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)
 if %w[dflash llama-dflash].include?(mode)
@@ -235,18 +235,31 @@ args = case mode
        when 'ordinary', 'dflash'
          # The benchmark prompts already contain the complete generation prefix.
          cmd = ['bin/citron', '--model', options[:model], '--context-size', context_size.to_s,
-                '--max-output-tokens', limit.to_s,
+                '--max-output-tokens', limit.to_s, '--seed', seed.to_s,
                 '--temperature', temperature.to_s,
                 '--top-p', top_p.to_s, '--top-k', top_k.to_s,
                 '--min-p', '0', '--presence-penalty', '0', '--repetition-penalty', '1']
-         cmd.concat(['--draft', draft]) if mode == 'dflash'
+         cmd.concat(['--prefill-batch',options[:batch].to_s]) if options[:batch]
+         if mode == 'dflash'
+           cmd.concat(['--draft',draft])
+           if options[:fixed_window]
+             cmd.concat(%w[--dflash2-width 8 --dflash2-confidence 0 --no-dflash2-adaptive])
+           else
+             cmd.concat(['--dflash2-width',options[:draft_width]]) if options[:draft_width]
+             cmd.concat(['--dflash2-confidence',options[:confidence].to_s]) if options.key?(:confidence)
+             if policy || options.key?(:adaptive)
+               adaptive = options.fetch(:adaptive, policy == 'adaptive')
+               cmd << (adaptive ? '--dflash2-adaptive' : '--no-dflash2-adaptive')
+             end
+           end
+         end
          cmd
        when 'llama'
          cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
                 '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
                 '-ctk','q8_0','-ctv','q8_0','-c',context_size.to_s,'--temp',temperature.to_s,
                 '--top-k',top_k.to_s,'--top-p',top_p.to_s,'--min-p','0',
-                '--repeat-penalty','1','--seed',env.fetch('CITRON_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
+                '--repeat-penalty','1','--seed',seed.to_s,'-n',limit.to_s,'--no-warmup','--perf']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
        when 'strata-target','strata-dflash'
@@ -280,7 +293,10 @@ args = case mode
           '--max-context',context_size.to_s,'--kv','int8','--vram-reserve-mib','512',
           '--greedy',*spec,'--suffix-draft','0','--max-new',limit.to_s]
        when 'routes' then ['diagnostics/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
-       when 'verify' then ['diagnostics/bench-qwen4-verifier', '--context-size', context_size.to_s, options[:model], prompt]
+       when 'verify'
+         cmd = ['diagnostics/bench-qwen4-verifier', '--context-size', context_size.to_s]
+         cmd.concat(['--prefill-batch',options[:batch].to_s]) if options[:batch]
+         cmd + [options[:model], prompt]
        when 'llama-dflash'
          cmd = [File.join(llama_bin,'llama-server'),'-m',options[:model],'-md',draft,
                 '--spec-type','draft-dflash2','--spec-draft-n-max','7','--spec-draft-n-min','0',
@@ -320,7 +336,7 @@ spawn_options[:in] = prompt if %w[ordinary dflash].include?(mode)
 if mode == 'llama-dflash'
   request = {prompt:File.read(prompt),n_predict:limit,temperature:temperature,
              top_k:top_k,top_p:top_p,min_p:0,
-             repeat_penalty:1,seed:env.fetch('CITRON_SEED').to_i,cache_prompt:false}
+             repeat_penalty:1,seed:seed,cache_prompt:false}
   unless options[:label]
     llama_dflash(env,args,request,$stdout,$stderr)
     exit
