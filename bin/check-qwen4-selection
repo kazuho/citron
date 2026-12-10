@@ -247,3 +247,45 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   abort "sparse attention max error #{errors.max}" if errors.max>0.002
   puts "sparse matrix attention matched FP32 within %.6g across %d outputs at nine selection lengths" % [errors.max,errors.size]
 end
+
+# Score a partial matrix tile spanning the first selected pool. A short grid
+# forces each workgroup to advance to further keys, as it does at long context.
+tokens = 37
+positions = Array.new(tokens) { |i| 2042+i }
+stride = (positions.last+1)/4+3
+query = 0
+keys = query+tokens*512
+pos = keys+stride*64
+out = pos+tokens
+reference = out+tokens*stride
+vk.open((reference+tokens*stride)*4,shader.call('qwen4_scores_prompt')) do |ctx,arena|
+  code = File.binread(shader.call('qwen4_scores_matrix'))
+  vk.check(vk.hm_add_matrix_kernel(ctx,code,code.size,0))
+  arena[query*4,tokens*512*4] = Array.new(tokens*512) { rng.rand*2-1 }.pack('e*')
+  arena[keys*4,stride*64*4] = Array.new(stride*128) { rng.rand(0x2400..0x3c00) | (rng.rand(2)<<15) }.pack('v*')
+  arena[pos*4,tokens*4] = positions.pack('L*')
+  sentinel = -123.0
+  empty = [sentinel].pack('e')*(tokens*stride)
+  [reference,out].each_with_index do |dest,id|
+    arena[dest*4,empty.size] = empty
+    args = [query,keys,dest,pos,keep,stride,tokens].pack('L*').ljust(64,"\0")
+    tile = id.zero? ? 32 : 16
+    vk.hm_record_grid(ctx,id,args,3,(tokens+tile-1)/tile,1)
+  end
+  vk.check(vk.hm_finish(ctx))
+  vk.check(vk.hm_run(ctx))
+  actual,expected = [out,reference].map { |dest| arena[dest*4,empty.size].unpack('e*') }
+  worst = 0.0
+  actual.each_with_index do |value,i|
+    token,block = i.divmod(stride)
+    count = (positions[token]+1)/4
+    if count<=keep || block>=count
+      abort 'pooled indexer wrote outside the causal score range' unless value==sentinel && expected[i]==sentinel
+    else
+      err = (value-expected[i]).abs
+      abort "pooled indexer mismatch at #{token},#{block}: matrix #{value}, scalar #{expected[i]}" unless err<=0.0002 && value>=0 && expected[i]>=0
+      worst = [worst,err].max
+    end
+  end
+  puts "pooled indexer matrix scores matched FP32 within %.6g across the selection boundary" % worst
+end

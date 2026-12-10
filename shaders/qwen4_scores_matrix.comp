@@ -17,14 +17,21 @@ void main() {
     if(end<=p.keep || gl_WorkGroupID.x*64>=end) return;
     uint query=p.query+(min(first+col,last)*4+head)*128;
     for(uint base=gl_WorkGroupID.x*64;base<end;base+=gl_NumWorkGroups.x*64) {
-        MAT(float,gl_MatrixUseAccumulator) acc[4];
-        [[unroll]] for(uint j=0;j<4;j++) acc[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        MAT(float,gl_MatrixUseAccumulator) acc[4],correction[4];
+        [[unroll]] for(uint j=0;j<4;j++) {
+            acc[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+            correction[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        }
         for(uint k=0;k<128;k+=16) {
             MAT(float16_t,gl_MatrixUseA) hi,lo;
             [[unroll]] for(uint i=0;i<16;i++) {
                 float x=uintBitsToFloat(w[query+k+i]);
-                hi[i]=float16_t(x);
-                lo[i]=float16_t(x-float(hi[i]));
+                // Split at the binary16 significand boundary while both parts
+                // are still FP32. A half round trip can lose the correction.
+                float upper=uintBitsToFloat(floatBitsToUint(x)&0xffffe000u);
+                hi[i]=float16_t(upper);
+                // Keep the correction in the normal half range during WMMA.
+                lo[i]=float16_t((x-upper)*1024.0);
             }
             [[unroll]] for(uint j=0;j<4;j++) {
                 MAT(float16_t,gl_MatrixUseB) b;
@@ -34,11 +41,11 @@ void main() {
                     b[2*i]=pair.x; b[2*i+1]=pair.y;
                 }
                 acc[j]=coopMatMulAdd(hi,b,acc[j]);
-                acc[j]=coopMatMulAdd(lo,b,acc[j]);
+                correction[j]=coopMatMulAdd(lo,b,correction[j]);
             }
         }
         [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++)
-            sums[head][2*e+lane/16][j*16+col]=max(0,acc[j][e]);
+            sums[head][2*e+lane/16][j*16+col]=max(0,acc[j][e]+correction[j][e]*(1.0/1024.0));
         barrier();
         for(uint i=tid;i<16*64;i+=128) {
             uint t=first+i/64,pool=base+i%64;

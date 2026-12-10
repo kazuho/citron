@@ -47,6 +47,7 @@ begin
           handle.inject(pos+offset,count,source_row:offset-retained)
         end
       end
+      prefill_seconds = clock-start
       first_row = v.step(ids.last)
       handle.inject(ids.size-1,1,defer:true)
       anchor = d.draw(d.target(first_row,temp,top_p),rng)
@@ -91,6 +92,8 @@ begin
       if times
         times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
       end
+      warn "prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)" %
+        [ids.size-1,batch,prefill_seconds,(ids.size-1)/prefill_seconds] if ids.size>1
       warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
         [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
       if rounds>0
