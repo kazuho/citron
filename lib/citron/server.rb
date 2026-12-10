@@ -70,7 +70,7 @@ module Citron
     end
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
-    SAMPLE_FIELDS = %w[temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -158,7 +158,7 @@ module Citron
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
-         n_predict: @max_output_tokens || -1, temperature: @defaults.temperature,
+         n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
     end

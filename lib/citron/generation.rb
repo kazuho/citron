@@ -38,12 +38,13 @@ module Citron
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
         raise ArgumentError, 'DFlash2 options require --draft'
       end
+      sampling = sampling.for_generation(vocab, ids)
       width = dflash2_width || 8
       confidence = dflash2_confidence || 0.35
-      adaptive = dflash2_adaptive.nil? ? sampling.temperature.zero? : dflash2_adaptive
+      adaptive = dflash2_adaptive.nil? ? sampling.greedy_throughout? : dflash2_adaptive
       raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
-      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.temperature.zero?
+      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.greedy_throughout?
       raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
@@ -84,10 +85,10 @@ module Citron
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
-      temp = sampling.temperature
+      greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k, sampling: sampling)
+      graphs << Qwen4.new(model, [], capacity, logits: true, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -144,7 +145,7 @@ module Citron
             profiled_steps += 1
           end
           addr = graphs.last.output*4
-          if temp.zero?
+          if greedy
             id = active.last.last[addr,4].unpack1('L<')
           else
             row = active.last.last[addr,8*top_k]
@@ -152,6 +153,7 @@ module Citron
           end
           break if Vocab.eog?(vocab,id)
           yield id
+          sampling = sampling.after_token(id)
           last = clock
           first ||= last
           generated += 1
@@ -176,12 +178,11 @@ module Citron
     end
 
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index:, width:, confidence:, adaptive:)
-      temp = sampling.temperature
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
-      candidates = temp.zero? ? 1 : sampling.top_k
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"

@@ -57,7 +57,11 @@ Use that base URL in your client. Get the model ID from `GET /v1/models` and sen
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. You can also set sampling defaults with `--temperature`, `--top-p`, and `--top-k`. Clients can override these settings per request. Run `bin/citron --help` for the full list of options and defaults.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Citron uses the top-p and presence penalty [recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4) for reasoning on or off. Temperature defaults to 0 for ordinary decoding and 1 with DFlash2.
+
+Override sampling defaults with `--temperature`, `--top-p`, or `--top-k`, or set them per request. See `bin/citron --help` for all options.
+
+[@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
 
 ## Command-line mode
 

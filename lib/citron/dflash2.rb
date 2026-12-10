@@ -61,7 +61,6 @@ module Citron
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
-      temp = sampling.temperature
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
@@ -72,6 +71,7 @@ module Citron
       end
       live = emit.call(anchor)
       while live
+        sampling = sampling.after_token(anchor)
         pos = v.position
         if pos+width>capacity
           handle.flush_injection
@@ -82,12 +82,12 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
-        proposals = DFlash2.propose(handle,pos,anchor,width,temp,draft_rng,confidence,adaptive)
+        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
         rows = v.verify(block,minimum_keep:1)
-        good,next_id = DFlash2.accept(proposals,rows,sampling,rng)
+        good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
         elapsed[:verify] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         v.commit(1+good,defer:true)
@@ -104,7 +104,7 @@ module Citron
       [rounds,emitted,proposed,accepted,elapsed]
     end
 
-    def self.propose(handle,pos,anchor,width,temp,rng,min_confidence,adaptive=nil)
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
       raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
@@ -115,6 +115,7 @@ module Citron
         # Stop before drawing the next proposal, so all retained draws still
         # follow the q used by the rejection sampler. In greedy mode use the
         # untempered distribution for the confidence test.
+        temp = sampling.temperature
         q = Sampling.distribution(ids,logits,temp)
         if adaptive || min_confidence.positive?
           confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
@@ -124,21 +125,27 @@ module Citron
         id = Sampling.draw(q,rng)
         predecessor = ids.index(id)
         proposals << [id,q]
+        sampling = sampling.after_token(id)
       end
       adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from
     # the target. On rejection only the positive residual p-q carries mass.
+    # Advance the phase only along the accepted prefix. The next round consumes
+    # the correction or bonus as its anchor, including when it closes thinking.
     def self.accept(proposals,rows,sampling,rng)
       proposals.each_with_index do |(id,q),i|
         p = sampling.target(rows[i])
-        next if rng.rand*q.fetch(id)<p.fetch(id,0.0)
+        if rng.rand*q.fetch(id)<p.fetch(id,0.0)
+          sampling = sampling.after_token(id)
+          next
+        end
         residual = {}
         p.each { |token,v| residual[token] = [0.0,v-q.fetch(token,0.0)].max }
-        return [i,Sampling.draw(residual,rng)]
+        return [i,Sampling.draw(residual,rng),sampling]
       end
-      [proposals.size,sampling.sample(rows.last,rng)]
+      [proposals.size,sampling.sample(rows.last,rng),sampling]
     end
   end
 end

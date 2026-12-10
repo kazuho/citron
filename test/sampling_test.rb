@@ -55,7 +55,8 @@ class SamplingTest < Minitest::Test
   end
 
   def test_invalid_arguments
-    [{reasoning: 'medium'}, {temperature: -1}, {top_k: 65}, {top_p: 0},
+    [{reasoning: 'medium'}, {temperature: -1}, {reasoning_temperature: -0.1},
+     {reasoning_temperature: Float::NAN}, {top_k: 65}, {top_p: 0},
      {min_p: 1.1}, {presence_penalty: Float::NAN}, {repetition_penalty: 0}].each do |args|
       assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
     end

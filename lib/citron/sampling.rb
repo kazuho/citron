@@ -3,7 +3,7 @@ module Citron
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
-    attr_reader :temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
+    attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
       raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
@@ -11,23 +11,44 @@ module Citron
       new(reasoning: reasoning, **options)
     end
 
-    def initialize(reasoning: nil, draft: nil, temperature: nil, top_p: nil, top_k: nil,
+    def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
       @reasoning = reasoning
       @temperature = Float(temperature || (draft ? 1 : 0))
+      @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
       @top_k = Integer(top_k || 20)
       @top_p = Float(top_p || (reasoning == 'off' ? 0.80 : 0.95))
       @min_p = min_p
       @presence_penalty = presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)
       @repetition_penalty = repetition_penalty
       raise ArgumentError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
+      if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
+        raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
+      end
       raise ArgumentError, 'top-k must be between 1 and 64' unless @top_k.between?(1,64)
       raise ArgumentError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
       raise ArgumentError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
       raise ArgumentError, 'presence penalty must be finite' unless @presence_penalty.finite?
       raise ArgumentError, 'repetition penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
     end
+
+    # Formatted chat begins generation just after <think> or </think>. For raw
+    # input only an explicit opening token at the end enables the override.
+    def for_generation(vocab, ids)
+      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature
+      return self unless ids.last == Vocab.tokens(vocab, '<think>').fetch(0)
+      dup.start_thinking(self, Vocab.tokens(vocab, '</think>').fetch(0))
+    end
+
+    protected def start_thinking(answer, end_token)
+      @answer, @end_token = answer, end_token
+      @temperature = @reasoning_temperature
+      self
+    end
+
+    def after_token(id) = id == @end_token ? @answer : self
+    def greedy_throughout? = @temperature.zero? && (!@answer || @answer.temperature.zero?)
 
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
 

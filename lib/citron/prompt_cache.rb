@@ -28,6 +28,7 @@ module Citron
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+      sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
@@ -71,13 +72,14 @@ module Citron
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.temperature.zero?
+        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
           yield token
+          sampling = sampling.after_token(token)
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
@@ -92,7 +94,7 @@ module Citron
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft)
-      candidates = sampling.temperature.zero? ? 1 : sampling.top_k
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
