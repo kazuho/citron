@@ -48,8 +48,8 @@ def llama_dflash(env, cmd, request, out, log)
   end
 end
 
-# Replay the native Strata verifier at width one without a drafter or suffix lookup.
-def strata_target(env, args, model, prompt, out, log)
+# Give the native Strata runner the same token IDs as Hamaguri.
+def strata_generate(env, args, model, prompt, out, log)
   require_relative '../lib/hamaguri/vocab'
   vocab = Vocab.hm_vocab_open(model)
   raise 'cannot open target vocabulary' if vocab.null?
@@ -80,7 +80,7 @@ root = File.expand_path('..', __dir__)
 options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'),
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
-  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|strata-target|verify|routes [options], or bin/bench-qwen4 memory [--cu-split | --wave32 --defer-neighbors]'
+  o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|strata-target|strata-dflash|verify|routes [options], or bin/bench-qwen4 memory [--cu-split | --wave32 --defer-neighbors]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
   o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
   o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
@@ -103,6 +103,7 @@ parser = OptionParser.new do |o|
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
   o.on('--profile MODE', %w[full last decode weights gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
@@ -114,7 +115,7 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 mode = ARGV.shift
-abort parser.to_s unless %w[ordinary llama dflash llama-dflash strata-target verify routes].include?(mode) && ARGV.empty?
+abort parser.to_s unless %w[ordinary llama dflash llama-dflash strata-target strata-dflash verify routes].include?(mode) && ARGV.empty?
 abort '--fetch requires routes' if options[:fetch] && mode != 'routes'
 abort '--fetch-threads requires --fetch' if options[:fetch_threads] && !options[:fetch]
 abort '--fused-order requires --fused-expert-rows' if options[:fused_order] && !options[:fused_rows]
@@ -130,6 +131,7 @@ abort '--trial requires an English or Python trial from 0 through 2' unless opti
 abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
 abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || %w[verify routes].include?(mode))
 abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
+abort '--draft-width requires dflash' if options[:draft_width] && mode != 'dflash'
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
 prompt = case name
@@ -176,7 +178,7 @@ if (profile = options[:profile])
       env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
     end
     env['HAMAGURI_PROFILE'] = 'decode'
-  elsif mode == 'strata-target' && profile == 'decode'
+  elsif %w[strata-target strata-dflash].include?(mode) && profile == 'decode'
     env['STRATA_VERIFY_PROFILE'] = '1'
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
@@ -184,6 +186,7 @@ if (profile = options[:profile])
     abort 'Choose full, last, decode, weights or gate-replay for ordinary, or a window width for verify'
   end
 end
+env['HAMAGURI_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)
@@ -198,8 +201,8 @@ args = case mode
                 '--repeat-penalty','1','--seed',env.fetch('HAMAGURI_SEED'),'-n',limit.to_s,'--no-warmup','--perf']
          cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
          cmd
-       when 'strata-target'
-         abort 'strata-target runs greedy decode (HAMAGURI_TEMP=0)' unless env.fetch('HAMAGURI_TEMP').to_f.zero?
+       when 'strata-target','strata-dflash'
+         abort 'The Strata control runs greedy decode (HAMAGURI_TEMP=0)' unless env.fetch('HAMAGURI_TEMP').to_f.zero?
          dir = File.join(root,'build/iterate')
          binary = File.join(dir,'strata-bin/strata')
          checkpoint = File.basename(options[:model])
@@ -215,10 +218,17 @@ args = case mode
          trunk = File.join(dir,trunk)
          env.merge!('HIP_VISIBLE_DEVICES'=>'0','STRATA_OWN_DISPATCH'=>'0','STRATA_PREFILL_WARM'=>'0',
                     'STRATA_NO_ARENA_THP'=>'1','STRATA_SPEC_T_CYCLE'=>'1')
+         spec = if mode == 'strata-dflash'
+                  ['--spec','8','--draft','dflash2','--draft-model',File.join(dir,'dflash2-q8.pack'),
+                   '--draft-tap','block-input','--draft-fallback','none','--draft-conf','0.35',
+                   '--mtp-draft-vocab',File.join(dir,'full-vocab.bin')]
+                else
+                  ['--spec','2']
+                end
          [binary,'--pack',File.join(dir,pack),'--native',trunk,'--native-dense-gguf',trunk,'--ple-gguf',ple,
           '--expert-profile',File.join(dir,'profile.bin'),'--expert-cache','auto','--prefill',options.fetch(:batch,8192).to_s,
           '--max-context',env.fetch('HAMAGURI_CONTEXT'),'--kv','int8','--vram-reserve-mib','512',
-          '--greedy','--spec','2','--suffix-draft','0','--max-new',limit.to_s]
+          '--greedy',*spec,'--suffix-draft','0','--max-new',limit.to_s]
        when 'routes' then ['bin/bench-qwen4-expert-prefill',options[:model],prompt,options[:fetch] ? '--fetch' : '--read-sweep']
        when 'verify' then ['bin/bench-qwen4-verifier', options[:model], prompt]
        when 'llama-dflash'
@@ -243,8 +253,8 @@ if mode == 'llama-dflash'
     llama_dflash(env,args,request,$stdout,$stderr)
     exit
   end
-elsif mode == 'strata-target' && !options[:label]
-  strata_target(env,args,options[:model],prompt,$stdout,$stderr)
+elsif %w[strata-target strata-dflash].include?(mode) && !options[:label]
+  strata_generate(env,args,options[:model],prompt,$stdout,$stderr)
   exit
 elsif !options[:label]
   exec(env,*args,chdir:root)
@@ -260,9 +270,9 @@ if mode == 'llama-dflash'
   File.open(base+'.txt','w') do |out|
     File.open(base+'.log','w') { |log| llama_dflash(env,args,request,out,log) }
   end
-elsif mode == 'strata-target'
+elsif %w[strata-target strata-dflash].include?(mode)
   File.open(base+'.txt','wb') do |out|
-    File.open(base+'.log','w') { |log| strata_target(env,args,options[:model],prompt,out,log) }
+    File.open(base+'.log','w') { |log| strata_generate(env,args,options[:model],prompt,out,log) }
   end
 else
   abort "Benchmark failed. See #{base}.log" unless system(env,*args,chdir:root,out:base+'.txt',err:base+'.log')

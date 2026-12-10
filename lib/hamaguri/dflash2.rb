@@ -8,7 +8,7 @@ module Hamaguri
     extern 'void hm_draft_close(void *)'
     extern 'void *hm_draft_taps(void *)'
     extern 'int hm_draft_inject(void *,int,int,void *)'
-    extern 'int hm_draft_lattice(void *,int,int,void *)'
+    extern 'int hm_draft_lattice(void *,int,int,int,void *)'
 
     def self.distribution(ids, logits, temp, top_p=1.0)
       peak = logits.max
@@ -37,8 +37,8 @@ module Hamaguri
     end
 
     def self.propose(handle,pos,anchor,width,temp,rng,min_confidence)
-      raw = "\0"*(7*272*4)
-      raise 'draft block failed' unless hm_draft_lattice(handle,pos,anchor,raw).zero?
+      raw = "\0"*((width-1)*272*4)
+      raise 'draft block failed' unless hm_draft_lattice(handle,pos,anchor,width,raw).zero?
       predecessor = 0
       proposals = []
       (width-1).times do |i|

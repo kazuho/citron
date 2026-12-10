@@ -60,9 +60,10 @@ extern "C" int hm_draft_inject(Draft *d, int pos, int n, const float *features) 
     return llama_process(d->ctx,LLAMA_PROCESS_TYPE_DECODE,d->batch);
 }
 
-extern "C" int hm_draft_lattice(Draft *d, int pos, int anchor, float *out) {
+extern "C" int hm_draft_lattice(Draft *d, int pos, int anchor, int width, float *out) {
+    if (width < 2 || width > 8) return -1;
     llama_batch_ext_clear(d->batch);
-    for (int i=0;i<8;i++) {
+    for (int i=0;i<width;i++) {
         const llama_pos p[] = {pos+i,pos+i,pos+i,0};
         int idx = llama_batch_ext_add_token(d->batch,0,i ? 248077 : anchor);
         if (idx!=i || !llama_batch_ext_set_pos(d->batch,i,p) || !llama_batch_ext_set_output_logits(d->batch,i,false)) return -1;
@@ -71,6 +72,6 @@ extern "C" int hm_draft_lattice(Draft *d, int pos, int anchor, float *out) {
     if (rc) return rc;
     const float *lattice = llama_get_embeddings_nextn(d->ctx);
     if (!lattice) return -1;
-    for (int i=1;i<8;i++) std::memcpy(out+(i-1)*272,lattice+i*2048,272*sizeof(float));
+    for (int i=1;i<width;i++) std::memcpy(out+(i-1)*272,lattice+i*2048,272*sizeof(float));
     return llama_memory_seq_rm(llama_get_memory(d->ctx),0,pos,-1) ? 0 : -1;
 }
