@@ -1,0 +1,56 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+const uint TILES=4;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams; } p;
+shared float values[2048];
+shared float partial[64];
+shared float inv;
+
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    uint stream=gl_WorkGroupID.x/TILES, tile=gl_WorkGroupID.x%TILES;
+    uint base=stream*2048;
+    // Issue the stream reads cooperatively, then reproduce the scalar RMS
+    // reduction in LDS. Explicit FMA preserves the original rounding order.
+    [[unroll]] for(uint j=0;j<2048/gl_WorkGroupSize.x;j++) {
+        uint i=j*gl_WorkGroupSize.x+tid;
+        values[i]=uintBitsToFloat(w[p.x+base+i]);
+    }
+    barrier();
+    if(tid<64) {
+        float s=0;
+        [[unroll]] for(uint j=0;j<32;j++) {
+            float x=values[64*j+tid];
+            s=fma(x,x,s);
+        }
+        partial[tid]=s;
+    }
+    barrier();
+    if(tid<32) {
+        float s=partial[tid]+partial[tid+32];
+        s+=subgroupShuffleXor(s,16);
+        s+=subgroupShuffleXor(s,8);
+        s+=subgroupShuffleXor(s,4);
+        s+=subgroupShuffleXor(s,2);
+        s+=subgroupShuffleXor(s,1);
+        if(tid==0) inv=inversesqrt(s*(1.0/2048.0)+uintBitsToFloat(p.eps));
+    }
+    barrier();
+    for(uint k=tid;k<2048/TILES;k+=gl_WorkGroupSize.x) {
+        uint i=tile*(2048/TILES)+k;
+        float x=values[i]*inv*uintBitsToFloat(w[p.weight+base+i]);
+        w[p.normalized+base+i]=floatBitsToUint(x);
+        float scale=subgroupClusteredMax(abs(x),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(x/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint q=p.qx+(base+i)/32*10;
+        uint bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(tid%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+        if(tid%4==0) w[q+1+tid%32/4]=packed;
+    }
+}

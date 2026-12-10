@@ -636,18 +636,18 @@ module Citron
     def short_operations(scalar: false)
       ops = streamed_ffn_operations(scalar)
       return ops unless @emb == 2048
-      # The scalar and short verification schedules share this kernel. Sixteen
-      # groups per stream keep more waves busy when only a few tokens are live.
+      # Batch-one normalization stages the stream in workgroup memory. The
+      # short multi-row schedule uses the existing sixteen tiles per stream.
       ops.each_with_object([]) do |op,result|
         kernel,_,args = op
         previous = result.last
         if kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
            previous[2][1]==args[0] && previous[2][2]==args[7]
           _,streams,norm = result.pop
-          shader = prompt_kernel('qwen4_norm_decode')
+          shader = prompt_kernel(scalar ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
           @short_kernels[shader] = true
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
-          result << [shader,streams*16,params.fill(0,params.size...16)]
+          result << [shader,streams*(scalar ? 4 : 16),params.fill(0,params.size...16)]
         elsif scalar && (weight = @q8_mix_weights[op])
           # Replace SiLU, Q8 packing, the up projection and stream mixing.
           activation = result.pop(3).first
