@@ -10,6 +10,42 @@ bin/bench-qwen4 dflash --prompt python --trial 1 --label python-r1
 bin/bench-qwen4 verify --prompt rfc-code --label rollback
 ```
 
+## Q4 and IQ3 on the same RX 7900 XTX, December 10
+
+Each cell gives **PP / TG** in tokens per second. PP measures fresh prompt processing. TG measures emitted output, including accepted proposals when DFlash2 is on. Each engine read the same frozen 65,024-token trial-zero prompt at a 65,536-token context, with greedy generation, Q8 target K/V and a 256-token output limit. Q4 is UD-Q4_K_M. IQ3 is GSQ-RCO-IQ3_XXS.
+
+| Target | Prompt | DFlash2 | Hamaguri | llama.cpp Vulkan | Upstream Strata |
+|---|---|---|---:|---:|---:|
+| Q4 | Python | Off | 4,349 / 107.95 | 2,063 / 77.46 | 4,669 / 61.80 |
+| Q4 | Python | On | 4,350 / 193.49 | 1,255 / 48.90 | 4,480 / 119.69 |
+| Q4 | English | Off | 4,384 / 103.61 | 2,055 / 77.15 | 4,702 / 62.11 |
+| Q4 | English | On | 4,350 / 141.89 | 1,294 / 37.21 | 4,383 / 103.38 |
+| IQ3 | Python | Off | 3,460 / 110.55 | 1,905 / 81.43 | 3,370 / 73.50 |
+| IQ3 | Python | On | 3,443 / 231.02 | 1,801 / 72.21 | 3,411 / 143.77 |
+| IQ3 | English | Off | 3,657 / 102.81 | 1,913 / 81.25 | 3,333 / 73.59 |
+| IQ3 | English | On | 3,447–3,448 / 86.43–107.47 | 1,801 / 51.38 | 3,341 / 104.83 |
+
+Hamaguri ran at revision `9fb09a1` or its identical inference build, with prompt batch 4,096 on Q4 and 768 ordinary or 512 speculative on IQ3. Ordinary Hamaguri PP divides input length by time from readiness to first output. The other PP cells use the engine's prompt timer. The Python DFlash2 cells for Hamaguri and the Q4 Python DFlash2 cell for Strata are medians of three runs of the same prompt. Hamaguri IQ3 Python ranged from 172.15 to 231.33 TG across three identical answers. The IQ3 English DFlash2 range covers two identical Hamaguri answers. Other cells report individual runs.
+
+Upstream Strata used its official RX 7900 engine 0.1.76, release 0.2.28, with prompt chunks of 8,192. The target-only control used one-token verification with zero proposals. llama.cpp used revision `7258196bf` with its default 2,048 logical and 512 physical batch slots. Prior ordinary IQ3 runs with 8,192 slots reached 2,488 PP on Python and 2,483 on English. [llama.cpp batch sweep](#same-card-comparison-with-llamacpp-vulkan)
+
+All three engines returned all three requested codes on Q4 and on IQ3 Python, with drafting both on and off. On IQ3 English, all three declined to return the codes. Its TG measures generation of those responses.
+
+### Did speculative generation regress after the prefill changes?
+
+The following Python runs used the same card, prompt, greedy sampler, Q8 drafter, prompt batch of 512 and maximum verification width of eight. The older version was rebuilt from `e39e321`. Each older run reproduced its archived 256-token answer byte for byte. The current build produced a different continuation for both checkpoints.
+
+| Target | Hamaguri revision | Time to first token | TG | Verification rounds | Emitted tokens/round | Draft ms/round | Target verify ms/round |
+|---|---|---:|---:|---:|---:|---:|---:|
+| IQ3 | Earlier | 22.199 s | 246.85 | 61 | 4.180 | 2.444 | 14.426 |
+| IQ3 | Current | 18.932 s | 231.02 | 70 | 3.643 | 2.358 | 13.354 |
+| Q4 | Earlier | 24.071 s | 165.41 | 59 | 4.322 | 2.499 | 23.555 |
+| Q4 | Current | 20.392 s | 117.90 | 64 | 3.984 | 2.659 | 31.055 |
+
+Both current runs reached the first token sooner and needed more target rounds to emit the same number of tokens. The measurements also vary at fixed revision and acceptance. Earlier native runs reached 261.87 on IQ3 and 250.91 on Q4 with the same respective answers and round counts as the rebuilt earlier version. In the current IQ3 comparison, the target verified each round faster on average, while the lower yield reduced TG. On Q4, both round cost and yield worsened in the batch-512 comparison. These per-round means include the mix of verification widths and routed experts for each generated answer.
+
+`--batch` sets the maximum number of known prompt tokens per prefill pass. During TG the target verifies the anchor plus the proposals actually made in that round. With four proposals, the verifier selects its five-position schedule even if prefill used 512 or 4,096 positions. Restoring the earlier Q4 prompt batch on the current build gave 117.90 TG at 512 versus a median of 193.49 at 4,096. At 512 it used fewer verification rounds (64 versus 70), but verification took 31.06 ms/round versus 16.39 in the median-throughput run at 4,096. [Prompt batch selection](../lib/hamaguri/qwen4.rb) · [Verification width selection](../lib/hamaguri/qwen4_verifier.rb)
+
 ## Native DFlash2 on the RX 7900 XTX
 
 Hamaguri uses a Q8_0 drafter with BF16 selector tables. It records the five-layer drafter, the 2,048-position F16 sliding K/V cache, and the learned top-16 selector in Vulkan. It queues accepted-feature injection and the next forecast together. The verifier and drafter share the five tapped feature buffers and the target’s packed vocabulary head. The GPU reads the two sparse selector embedding tables from 242.50 MiB of host-visible memory. The mask embeddings stay on device, and Ruby gathers one anchor embedding per forecast.
