@@ -1,6 +1,6 @@
 # Citron
 
-Citron runs Qwen4-35B-A3B on a single Radeon RX 7900 XTX. Ruby records Vulkan command buffers for prompt processing, ordinary generation and DFlash2 speculative decoding.
+Citron is a Ruby inference engine for Qwen4-35B-A3B on a single Radeon RX 7900 XTX. Ruby schedules the GPU work for prompt processing and generation, including optional DFlash2 speculative decoding. A native C extension records and submits the Vulkan commands.
 
 ## Build
 
