@@ -109,6 +109,7 @@ parser = OptionParser.new do |o|
   o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: full prefill or draft GPU timings. Strata: full prefill timing. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
   o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
+  o.on('--adaptive-window', 'Choose the greedy verification length using confidence, acceptance and measured round cost') { options[:adaptive] = true }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
@@ -141,6 +142,7 @@ abort '--fixed-window requires dflash or strata-dflash with an eight-row draft' 
 abort '--fixed-window 1 requires strata-dflash' if options[:fixed_window] == '1' && mode != 'strata-dflash'
 abort '--strata-bin requires strata-target or strata-dflash' if options[:strata_bin] && !%w[strata-target strata-dflash].include?(mode)
 abort '--draft-width requires dflash' if options[:draft_width] && mode != 'dflash'
+abort '--adaptive-window requires dflash without --fixed-window' if options[:adaptive] && (mode != 'dflash' || options[:fixed_window])
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
 prompt = case name
@@ -206,6 +208,7 @@ if mode == 'dflash' && options[:fixed_window]
   env['HAMAGURI_VERIFY_WIDTH'] = '8'
 end
 env['HAMAGURI_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
+env['HAMAGURI_ADAPTIVE_WINDOW'] = '1' if options[:adaptive]
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)

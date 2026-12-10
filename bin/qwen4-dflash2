@@ -23,6 +23,8 @@ begin
   abort 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
   confidence = Float(ENV.fetch('HAMAGURI_DRAFT_CONFIDENCE',0.35))
   abort 'confidence must be between 0 and 1' unless confidence.between?(0,1)
+  adaptive = d::AdaptiveWindow.new if ENV['HAMAGURI_ADAPTIVE_WINDOW']=='1'
+  abort 'adaptive window experiment requires greedy generation' if adaptive && !temp.zero?
   seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
   graph = Hamaguri::DraftGraph.new(draft,width,target:model)
@@ -73,7 +75,8 @@ begin
           next
         end
         t = clock
-        proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence)
+        round_start = t if adaptive
+        proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence,adaptive)
         elapsed[:inject_and_draft] += clock-t
         t = clock
         block = [anchor]+proposals.map(&:first)
@@ -84,6 +87,7 @@ begin
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += clock-t
+        adaptive.observe(good,clock-round_start) if adaptive
         rounds += 1
         accepted += good
         proposed += proposals.size
@@ -100,6 +104,7 @@ begin
       warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
         [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
       if rounds>0
+        warn "adaptive window: #{adaptive.shortened} shorter, #{adaptive.lengthened} longer than confidence cutoff" if adaptive
         warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
         elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
       end
