@@ -111,6 +111,7 @@ parser = OptionParser.new do |o|
   o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
+  o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
   o.on('-h', '--help') { puts o; exit }
 end
@@ -269,6 +270,28 @@ args = case mode
 files = [options[:model],prompt,options[:expect]]
 files << draft if draft
 files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
+if options[:vram]
+  card = Dir.glob('/sys/class/drm/card*/device/device').find do |path|
+    path.match?(%r{/card[0-9]+/device/device$}) && File.read(path).strip == '0x744c'
+  end
+  abort 'RX 7900 XTX VRAM counter unavailable' unless card
+  counter = File.join(File.dirname(card),'mem_info_vram_used')
+  total = Integer(File.read(File.join(File.dirname(card),'mem_info_vram_total')))
+  baseline = peak = Integer(File.read(counter))
+  sampler = Thread.new do
+    loop do
+      peak = [peak,Integer(File.read(counter))].max
+      sleep 0.05
+    end
+  end
+  at_exit do
+    sampler.kill.join
+    gib = 1024.0**3
+    warn 'RX 7900 XTX board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
+      [baseline/gib,peak/gib,(peak-baseline)/gib,total/gib]
+  end
+end
+
 if mode == 'llama-dflash'
   request = {prompt:File.read(prompt),n_predict:limit,temperature:env.fetch('HAMAGURI_TEMP').to_f,
              top_k:env.fetch('HAMAGURI_TOP_K').to_i,top_p:env.fetch('HAMAGURI_TOP_P').to_f,min_p:0,
@@ -281,6 +304,7 @@ elsif %w[strata-target strata-dflash].include?(mode) && !options[:label]
   strata_generate(env,args,options[:model],prompt,$stdout,$stderr)
   exit
 elsif !options[:label]
+  exit(system(env,*args,chdir:root) ? 0 : 1) if options[:vram]
   exec(env,*args,chdir:root)
 end
 dir = File.join(root,'build/iterate')
