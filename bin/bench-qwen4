@@ -58,15 +58,18 @@ def strata_generate(env, args, model, prompt, out, log)
     path = File.join(dir,'prompt.ids')
     File.write(path,ids.join(' '))
     produced = nil
+    neural_draft = false
     Open3.popen2e(env,*args,'--tokens-file',path) do |stdin,lines,process|
       stdin.close
       lines.each_line do |line|
         log.write(line)
+        neural_draft ||= line.start_with?('strata generate: DFlash2 drafter on')
         produced = line.split(':',2).last.split.map { |token| Integer(token) } if line.start_with?('output  :')
       end
       raise "Strata exited with status #{process.value.exitstatus}" unless process.value.success?
     end
     raise 'Strata produced no token IDs' if !produced || produced.empty?
+    raise 'Strata did not activate its DFlash2 drafter' if args.include?('--draft-model') && !neural_draft
     produced.each do |id|
       break if Vocab.hm_eog(vocab,id)!=0
       out.write(Vocab.piece(vocab,id))
@@ -97,12 +100,14 @@ parser = OptionParser.new do |o|
   o.on('--expert-group N', %w[1 2 4 8], 'Routed experts per scalar decode stage (default 8)') { |v| options[:expert_group] = v }
   o.on('--overlap-experts', 'Overlap the next gate group with the current down projection') { options[:overlap] = true }
   o.on('--model FILE', 'Target GGUF first shard') { |v| options[:model] = File.expand_path(v) }
+  o.on('--strata-bin FILE', 'Strata executable for the native GPU controls') { |v| options[:strata_bin] = File.expand_path(v) }
   o.on('--draft FILE', 'Prepared DFlash2 GGUF') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
-  o.on('--profile MODE', %w[full last decode weights gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: draft GPU timings. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
   o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
@@ -131,6 +136,9 @@ abort '--trial requires an English or Python trial from 0 through 2' unless opti
 abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
 abort '--expect requires --label and a generation command' if options[:expect] && (!options[:label] || %w[verify routes].include?(mode))
 abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
+abort '--fixed-window requires dflash or strata-dflash with an eight-row draft' if options[:fixed_window] && (!%w[dflash strata-dflash].include?(mode) || ![nil,'8'].include?(options[:draft_width]))
+abort '--fixed-window 1 requires strata-dflash' if options[:fixed_window] == '1' && mode != 'strata-dflash'
+abort '--strata-bin requires strata-target or strata-dflash' if options[:strata_bin] && !%w[strata-target strata-dflash].include?(mode)
 abort '--draft-width requires dflash' if options[:draft_width] && mode != 'dflash'
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
@@ -178,13 +186,23 @@ if (profile = options[:profile])
       env['HAMAGURI_PROFILE_GATE_REPLAY'] = '1'
     end
     env['HAMAGURI_PROFILE'] = 'decode'
+  elsif mode == 'dflash' && profile == 'draft'
+    env['GGML_VK_PERF_LOGGER'] = '1'
+    env['GGML_VK_PERF_LOGGER_CONCURRENT'] = '1'
+    env['GGML_VK_PERF_LOGGER_FREQUENCY'] = '1'
+  elsif mode == 'strata-dflash' && profile == 'draft'
+    env['STRATA_DF2_PROFILE'] = '1'
   elsif %w[strata-target strata-dflash].include?(mode) && profile == 'decode'
     env['STRATA_VERIFY_PROFILE'] = '1'
   elsif mode == 'verify' && ('2'..'8').cover?(profile)
     env['HAMAGURI_PROFILE_VERIFY_WIDTH'] = profile
   else
-    abort 'Choose full, last, decode, weights or gate-replay for ordinary, or a window width for verify'
+    abort "Unsupported --profile #{profile} for #{mode}. See --help for the available modes."
   end
+end
+if mode == 'dflash' && options[:fixed_window]
+  env['HAMAGURI_DRAFT_CONFIDENCE'] = '0'
+  env['HAMAGURI_VERIFY_WIDTH'] = '8'
 end
 env['HAMAGURI_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
@@ -204,7 +222,8 @@ args = case mode
        when 'strata-target','strata-dflash'
          abort 'The Strata control runs greedy decode (HAMAGURI_TEMP=0)' unless env.fetch('HAMAGURI_TEMP').to_f.zero?
          dir = File.join(root,'build/iterate')
-         binary = File.join(dir,'strata-bin/strata')
+         binary = options.fetch(:strata_bin,File.join(dir,'upstream-rx7900-qwen4/strata'))
+         abort "Missing Strata executable #{binary}. Select the installed RX 7900 engine with --strata-bin FILE." unless File.executable?(binary)
          checkpoint = File.basename(options[:model])
          case checkpoint
          when 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
@@ -217,7 +236,8 @@ args = case mode
          end
          trunk = File.join(dir,trunk)
          env.merge!('HIP_VISIBLE_DEVICES'=>'0','STRATA_OWN_DISPATCH'=>'0','STRATA_PREFILL_WARM'=>'0',
-                    'STRATA_NO_ARENA_THP'=>'1','STRATA_SPEC_T_CYCLE'=>'1')
+                    'STRATA_NO_ARENA_THP'=>'1')
+         env['STRATA_SPEC_T_CYCLE'] = mode == 'strata-target' ? '1' : options[:fixed_window]
          spec = if mode == 'strata-dflash'
                   ['--spec','8','--draft','dflash2','--draft-model',File.join(dir,'dflash2-q8.pack'),
                    '--draft-tap','block-input','--draft-fallback','none','--draft-conf','0.35',
@@ -282,4 +302,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }

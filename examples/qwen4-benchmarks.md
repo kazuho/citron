@@ -38,7 +38,7 @@ Reducing the prompt scratch alone recovered most of the verification throughput.
 
 On the production GSQ-RCO-IQ3_XXS checkpoint with more memory headroom, English trial zero reached 128.31 emitted tok/s with full snapshots and 110.56 with compact updates, with identical output and proposal counts. Verification rose from 10.62 to 13.13 ms/round. The IQ3 regression led to removing the compact path. On the project brief and the 53,145-token RFC code prompt, the compact path passed all 29 rejection and acceptance cases, matching the sequential candidate rows and every next-token logit.
 
-The central driver can run the locally built HIP verifier at width one with suffix lookup disabled. On English trial zero both the Q4 and IQ3 controls produced 256 rounds, zero proposals and incoherent continuations that diverged from Hamaguri on the first token. The Q4 timing was 103.27 emitted tok/s and the IQ3 timing was 115.69. Numerical parity is unresolved for this local build and pack, so the published runs remain the reference for valid Strata output.
+An earlier control ran the locally built Strata-rdna3 HIP verifier at width one with suffix lookup disabled. On English trial zero both the Q4 and IQ3 controls produced 256 rounds, zero proposals and incoherent continuations that diverged from Hamaguri on the first token. The Q4 timing was 103.27 emitted tok/s and the IQ3 timing was 115.69. Numerical parity remains unresolved for this local build.
 
 On a repeat with both UD-Q4_K_M shards checked against their published SHA-256 hashes, ordinary decode on the same RX 7900 XTX gave the following rates. Each engine received the frozen trial-zero token IDs with a 256-token generation limit. The Strata-rdna3 build at `5a2a4d3` used the width-one HIP graph with zero proposals in all 256 rounds.
 
@@ -47,7 +47,26 @@ On a repeat with both UD-Q4_K_M shards checked against their published SHA-256 h
 | English | 126.67 | 102.38 |
 | Python | 100.28 | 103.17 |
 
-Both local Strata continuations were incoherent. These timings provide no evidence of a large ordinary-decode deficit for Hamaguri. They also leave the ranking on correct output open. The published 227.5 and 269.8 tok/s measure DFlash2.
+Both local Strata-rdna3 continuations were incoherent. Exclude these runs from speed comparisons on correct output. The fork's published 227.5 and 269.8 tok/s measure DFlash2.
+
+### Original Strata on the same RX 7900 XTX
+
+The official upstream Linux RX 7900 engine 0.1.76 from release 0.2.28 ran with its bundled HIP runtime. The package SHA-256 was `ea4cbcc9255c7a905fc7287236ae31ed2946bfc5081fe0283944bc31c72f9c8d`. Both engines received the same 65,024 input token IDs for each trial-zero prompt, the same UD-Q4_K_M checkpoint, int8 target K/V, a 65,536-token capacity and a greedy 256-token output limit. DFlash2 used the Q8 drafter with a 248,320-token head, maximum block width eight and the engines' respective 0.35 confidence cutoffs. Each number below comes from one fresh process. [Upstream RX 7900 package](https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz)
+
+| Prompt | Hamaguri ordinary | Strata ordinary | Hamaguri DFlash2 | Strata DFlash2 |
+|---|---:|---:|---:|---:|
+| English, emitted tok/s | 126.67 | 62.11 | 131.32 | 57.86 |
+| Python, emitted tok/s | 100.28 | 62.25 | 203.38 | 120.08 |
+
+On Python both engines returned all three hidden codes and began the requested module. On English, Strata returned all three codes and began the guide. Hamaguri declined the request in both modes. Its English throughput therefore measures a different task outcome. Hamaguri's speculative answers matched its own ordinary answers byte for byte on both prompts. Strata's speculative text first diverged from its ordinary text at byte 694 on English and byte 10 on Python. On Python the first difference was the capitalization of “Codes”. Even with the drafter resident in both runs, forcing verification to width one still gave a different continuation from the normal speculative run.
+
+On Python, Hamaguri averaged 4.32 emitted tokens per round versus Strata's reported 3.57. Hamaguri spent 4.84 ms drafting, 15.10 ms verifying and 1.25 ms committing and injecting features. Strata spent 2.28 ms updating and running its drafter. Its verifier reported 20.52 ms per round waiting for the rings. Strata filled 9,168 GPU expert slots out of 10,240 and reported 1.30 CPU-routed experts per layer. Hamaguri kept its experts on the GPU. The counters give a location for the wait and do not isolate its cause.
+
+Forcing both engines to verify eight rows each round gave 166.47 emitted tok/s for Hamaguri and 88.49 for Strata on Python. The respective draft times were 4.75 and 2.24 ms. In separate instrumented runs, Hamaguri's Vulkan timestamp group containing the vocabulary projection averaged 0.730 ms and Strata's corresponding native projection took 0.733 ms. Those timings give little basis for attributing the draft-time gap to the vocabulary weight read. Profiling changes graph execution in both engines.
+
+A separate drafter-only control filled the 2,048-position window with synthetic features, injected four more positions, synchronized, then forecast the same eight rows twice at the same position. Both candidate lattices matched byte for byte. Across 76 warm pairs, llama.cpp's graph-reuse counter stayed flat on every forecast following injection and advanced on every immediate replay. Median times were 3.67 and 2.75 ms. With graph reuse disabled, the two medians were 3.66 and 3.50 ms. This isolates about 0.75 ms on a warm replay. Normal decoding alternates feature injection and prediction, which require different graphs.
+
+Prefill favored upstream. On Python, elapsed time to first token after model readiness was 33.39 s in Hamaguri at batch 128 and 15.14 s in Strata at batch 8,192. The upstream Windows report used a different checkpoint and speculative method. With UD-Q4_K_XL and three-position MTP it reported medians of 3,766 prefill and 112.2 decode tok/s on a 60,944-token document. The 32 GB host held all the experts needed by the prompt scratch area in RAM after tuning. That report measured throughput without a correctness check. [Upstream Windows benchmark](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md)
 
 ```sh
 q4=build/iterate/official/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
@@ -57,7 +76,11 @@ bin/bench-qwen4 ordinary --model "$q4" --prompt english --label q4-control
 bin/bench-qwen4 dflash --model "$q4" --draft "$draft" --batch 128 \
     --prompt english --label q4-snapshots --expect build/iterate/q4-control.txt
 bin/bench-qwen4 strata-target --model "$q4" --prompt english --label q4-width-one
+bin/bench-qwen4 strata-dflash --model "$q4" --prompt python --label q4-strata-python
+bin/bench-qwen4 dflash --model "$q4" --draft "$draft" --batch 128 --prompt python --label q4-hamaguri-python
 ```
+
+The Strata modes default to the upstream executable at `build/iterate/upstream-rx7900-qwen4/strata`. Use `--strata-bin FILE` to select another installation, `--fixed-window 8` to measure full verification windows or `--profile draft` to collect drafter GPU timestamps.
 
 ## Same-card comparison with llama.cpp Vulkan
 
