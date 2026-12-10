@@ -46,7 +46,7 @@ Use that base URL in your client. Get the model ID from `GET /v1/models` and sen
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to set the server default. Clients can override it per request. Run `bin/citron --help` for all options and defaults.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. You can also set sampling defaults with `--temperature`, `--top-p`, and `--top-k`. Clients can override these settings per request. Run `bin/citron --help` for the full list of options and defaults.
 
 ## Command-line mode
 
