@@ -25,80 +25,71 @@ begin
   abort 'confidence must be between 0 and 1' unless confidence.between?(0,1)
   seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
-  meta = Hamaguri::GGUF.new(draft).metadata
-  unless meta['dflash.block_size']==8 && meta['dflash.target_feature']=='hc_mixed' &&
-         meta['dflash.attention.sliding_window_pattern']==[1]*5 && meta['dflash.attention.sliding_window']==2048
-    abort 'expected an eight-position DFlash2 draft with five sliding-window layers and hc_mixed features'
-  end
-  handle = d.hm_draft_open(draft,capacity)
-  raise 'cannot open prepared DFlash2 model on Vulkan' if handle.null?
-  taps = d.hm_draft_taps(handle)[0,20].unpack('l<5')
-  batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
-  candidates = temp.zero? ? 1 : k
-  Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch) do |v|
-    warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
-    start = clock
-    inject = lambda do |pos,n,features|
-      raise 'draft feature injection failed' unless d.hm_draft_inject(handle,pos,n,features).zero?
-    end
-    v.prefill(ids[0...-1]) do |pos,n|
-      next if pos+n<=ids.size-2048
-      features = v.features(n)
-      (0...n).step(32) do |offset|
-        count = [32,n-offset].min
-        inject.call(pos+offset,count,features.byteslice(offset*40960,count*40960))
+  Hamaguri::DraftGraph.new(draft,width).run do |handle|
+    taps = handle.taps
+    batch = Hamaguri::Qwen4.prefill_batch(ids.size,verifier:true)
+    candidates = temp.zero? ? 1 : k
+    Hamaguri::Qwen4Verifier.open(model,capacity,candidates:candidates,taps:taps,batch:batch) do |v|
+      warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
+      start = clock
+      v.prefill(ids[0...-1]) do |pos,n|
+        next if pos+n<=ids.size-2048
+        features = v.features(n)
+        (0...n).step(32) do |offset|
+          count = [32,n-offset].min
+          handle.inject(pos+offset,count,features.byteslice(offset*40960,count*40960))
+        end
       end
-    end
-    first_row = v.step(ids.last)
-    inject.call(ids.size-1,1,v.features(1))
-    anchor = d.draw(d.target(first_row,temp,top_p),rng)
-    first = clock
-    rounds = emitted = proposed = accepted = 0
-    elapsed = Hash.new(0.0)
-    emit = lambda do |id|
-      break false if Vocab.hm_eog(vocab,id)!=0
-      STDOUT.write(Vocab.piece(vocab,id))
-      STDOUT.flush
-      emitted += 1
-      emitted<limit
-    end
-    live = emit.call(anchor)
-    while live
-      pos = v.position
-      if pos+width>capacity
-        anchor = d.draw(d.target(v.step(anchor),temp,top_p),rng)
-        live = emit.call(anchor)
-        next
+      first_row = v.step(ids.last)
+      handle.inject(ids.size-1,1,v.features(1))
+      anchor = d.draw(d.target(first_row,temp,top_p),rng)
+      first = clock
+      rounds = emitted = proposed = accepted = 0
+      elapsed = Hash.new(0.0)
+      emit = lambda do |id|
+        break false if Vocab.hm_eog(vocab,id)!=0
+        STDOUT.write(Vocab.piece(vocab,id))
+        STDOUT.flush
+        emitted += 1
+        emitted<limit
       end
-      t = clock
-      proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence)
-      elapsed[:draft] += clock-t
-      t = clock
-      block = [anchor]+proposals.map(&:first)
-      rows = v.verify(block,minimum_keep:1)
-      good,next_id = d.accept(proposals,rows,temp,top_p,rng)
-      elapsed[:verify] += clock-t
-      t = clock
-      features = v.features(1+good)
-      v.commit(1+good,defer:true)
-      inject.call(pos,1+good,features)
-      elapsed[:commit_and_inject] += clock-t
-      rounds += 1
-      accepted += good
-      proposed += proposals.size
-      proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
-      anchor = next_id
-      live=emit.call(anchor) if live
-    end
-    secs = clock-first
-    warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
-      [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
-    if rounds>0
-      warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
-      elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
+      live = emit.call(anchor)
+      while live
+        pos = v.position
+        if pos+width>capacity
+          anchor = d.draw(d.target(v.step(anchor),temp,top_p),rng)
+          live = emit.call(anchor)
+          next
+        end
+        t = clock
+        proposals = d.propose(handle,pos,anchor,width,temp,draft_rng,confidence)
+        elapsed[:draft] += clock-t
+        t = clock
+        block = [anchor]+proposals.map(&:first)
+        rows = v.verify(block,minimum_keep:1)
+        good,next_id = d.accept(proposals,rows,temp,top_p,rng)
+        elapsed[:verify] += clock-t
+        t = clock
+        features = v.features(1+good)
+        v.commit(1+good,defer:true)
+        handle.inject(pos,1+good,features)
+        elapsed[:commit_and_inject] += clock-t
+        rounds += 1
+        accepted += good
+        proposed += proposals.size
+        proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
+        anchor = next_id
+        live=emit.call(anchor) if live
+      end
+      secs = clock-first
+      warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
+        [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
+      if rounds>0
+        warn "%d rounds, %d/%d accepted, %.3f emitted tokens/round" % [rounds,accepted,proposed,(emitted-1).to_f/rounds]
+        elapsed.each { |name,time| warn "%.3f ms/round %s" % [time*1000/rounds,name] }
+      end
     end
   end
 ensure
-  d.hm_draft_close(handle) if handle && !handle.null?
   Vocab.hm_vocab_close(vocab)
 end

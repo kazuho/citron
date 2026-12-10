@@ -1,15 +1,8 @@
 require_relative 'qwen4_verifier'
+require_relative 'draft_graph'
 
 module Hamaguri
   module DFlash2
-    extend Fiddle::Importer
-    dlload File.expand_path('../../build/libdflash2.so',__dir__)
-    extern 'void *hm_draft_open(const char *,int)'
-    extern 'void hm_draft_close(void *)'
-    extern 'void *hm_draft_taps(void *)'
-    extern 'int hm_draft_inject(void *,int,int,void *)'
-    extern 'int hm_draft_lattice(void *,int,int,int,void *)'
-
     def self.distribution(ids, logits, temp, top_p=1.0)
       peak = logits.max
       return {ids[logits.index(peak)]=>1.0} if temp.zero?
@@ -37,8 +30,7 @@ module Hamaguri
     end
 
     def self.propose(handle,pos,anchor,width,temp,rng,min_confidence)
-      raw = "\0"*((width-1)*272*4)
-      raise 'draft block failed' unless hm_draft_lattice(handle,pos,anchor,width,raw).zero?
+      raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
       (width-1).times do |i|

@@ -1,0 +1,152 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=1,std430) readonly buffer SelectorTables { uint table[]; };
+layout(push_constant) uniform Params {
+    uint op,x,outv,a,b,c,d,e,f,g,h;
+} p;
+
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+void put(uint i,float v) { w[i]=floatBitsToUint(v); }
+uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
+shared float partial[128], scores[64];
+shared uint ids[256];
+shared float values[256];
+float reduce_sum(float x) {
+    float v=subgroupAdd(x);
+    if(subgroupElect()) partial[gl_SubgroupID]=v;
+    barrier();
+    float total=0;
+    for(uint i=0;i<gl_NumSubgroups;i++) total+=partial[i];
+    return total;
+}
+void norm() {
+    // a = channels per head, b = weight, c = heads, d = position,
+    // e = write rotated keys to a ring (1) or temporary rows (2).
+    uint n=p.a, start=(row*p.c+group)*n;
+    float ss=0;
+    for(uint i=lane;i<n;i+=128) {float x=readf(p.x+start+i); ss+=x*x;}
+    float inv=inversesqrt(reduce_sum(ss)/float(n)+1e-6);
+    if(n==128u && p.d!=0u) {
+        if(lane>=64) return;
+        float a=readf(p.x+start+lane)*inv*readf(p.b+lane);
+        float b=readf(p.x+start+lane+64)*inv*readf(p.b+lane+64);
+        uint pos=w[p.d]+row;
+        float angle=float(pos)*pow(1e7,-float(lane)/64.0);
+        float lo=a*cos(angle)-b*sin(angle), hi=a*sin(angle)+b*cos(angle);
+        if(p.e==0) {
+            put(p.outv+start+lane,lo); put(p.outv+start+lane+64,hi);
+        } else if(row<w[p.d+1]) {
+            uint slot=p.e==1 ? pos%2048 : 2048+row;
+            w[p.outv+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
+            w[p.f+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
+        }
+    } else {
+        for(uint i=lane;i<n;i+=128) put(p.outv+start+i,readf(p.x+start+i)*inv*readf(p.b+i));
+    }
+}
+void conv() {
+    uint i=group*128+lane, j=row*2048+i;
+    uint side=p.c, dyn=p.a+row*512+side*256+i/16, base=p.b+side*4096+i;
+    float v=readf(p.x+j)*(readf(dyn)+readf(base));
+    if(row>0) v+=readf(p.x+j-2048)*(readf(dyn+128)+readf(base+2048));
+    if(p.d!=0) v+=readf(p.d+j);
+    put(p.outv+j,v);
+}
+// Score 32 keys per tile. Each subgroup divides one 128-channel head
+// across its lanes, then the workgroup accumulates the tile's weighted V.
+void attention() {
+    uint head=gl_WorkGroupID.z,pos=w[p.c],end=pos+row+1;
+    uint start=max(w[p.c+2],end-min(end,2048u));
+    uint first=start+group*32;
+    uint q=p.x+(row*16+head)*128;
+    for(uint i=gl_SubgroupID;i<32;i+=gl_NumSubgroups) {
+        uint t=first+i, slot=t<pos ? t%2048 : 2048+t-pos;
+        float dotq=0;
+        if(t<end) for(uint j=gl_SubgroupInvocationID;j<64;j+=gl_SubgroupSize) {
+            vec2 key=unpackHalf2x16(w[p.a+(slot*2+head/8)*64+j]);
+            dotq+=dot(key,vec2(readf(q+j),readf(q+j+64)));
+        }
+        float v=subgroupAdd(dotq)*inversesqrt(128.0);
+        if(subgroupElect()) scores[i]=t<end ? v : -1e30;
+    }
+    barrier();
+    uint outp=p.outv+((row*16+head)*64+group)*130;
+    if(first>=end) { if(lane==0){put(outp,-1e30);put(outp+1,0);} return; }
+    if(lane==0) {
+        float peak=scores[0],sum=0;
+        for(uint i=1;i<32;i++) peak=max(peak,scores[i]);
+        for(uint i=0;i<32;i++) { scores[i]=exp(scores[i]-peak); sum+=scores[i]; }
+        put(outp,peak); put(outp+1,sum);
+    }
+    barrier();
+    float weighted=0;
+    for(uint i=0;i<min(32u,end-first);i++) {
+        uint t=first+i,slot=t<pos?t%2048:2048+t-pos;
+        vec2 v=unpackHalf2x16(w[p.b+(slot*2+head/8)*64+lane%64]);
+        weighted+=scores[i]*v[lane/64];
+    }
+    put(outp+2+lane,weighted);
+}
+void merge_attention() {
+    uint base=p.x+(row*16+group)*64*130;
+    if(lane==0) {
+        float peak=-1e30,total=0;
+        for(uint i=0;i<64;i++) peak=max(peak,readf(base+i*130));
+        for(uint i=0;i<64;i++) { scores[i]=exp(readf(base+i*130)-peak); total+=scores[i]*readf(base+i*130+1); }
+        partial[0]=1/total;
+    }
+    barrier();
+    float v=0;
+    for(uint i=0;i<64;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
+    put(p.outv+(row*16+group)*128+lane,v*partial[0]);
+}
+void select16() {
+    for(uint k=lane;k<256;k+=128) {
+        uint i=group*256+k, addr=p.x+row*p.a*(1+p.b)+i*(1+p.b);
+        ids[k]=i>=p.a ? 0xffffffffu : (p.b==0 ? i : w[addr]);
+        values[k]=i>=p.a ? -1e30 : readf(addr+p.b);
+    }
+    barrier();
+    for(uint span=2;span<=256;span*=2) for(uint gap=span/2;gap>0;gap/=2) {
+        uint i=(lane/gap)*gap*2+lane%gap,j=i+gap;
+        bool greater=values[i]>values[j] || (values[i]==values[j] && ids[i]<ids[j]);
+        if(greater!=((i&span)==0)) {
+            float v=values[i];values[i]=values[j];values[j]=v;
+            uint id=ids[i];ids[i]=ids[j];ids[j]=id;
+        }
+        barrier();
+    }
+    if(lane<16) {
+        uint at=p.outv+((row*gl_NumWorkGroups.x+group)*16+lane)*2;
+        // Keep the final lattice in token-ID order for seeded sampling.
+        uint rank=lane;
+        if(gl_NumWorkGroups.x==1) {
+            rank=0;
+            for(uint i=0;i<16;i++) if(ids[i]<ids[lane]) rank++;
+            at=p.outv+(row*16+rank)*2;
+        }
+        w[at]=ids[lane]; put(at+1,values[lane]);
+    }
+}
+vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }
+void selector() {
+    uint pred=group/16,succ=group%16, pos=row+1;
+    uint id=w[p.x+32*pos+2*succ],prev=pos==1?w[p.d+3]:w[p.x+32*row+2*pred];
+    uint i=lane*2;
+    vec2 gate=vec2(readf(p.c+pos*256+i),readf(p.c+pos*256+i+1));
+    float v=reduce_sum(dot(bf(table[p.a+prev*128+lane])*gate,bf(table[p.b+id*128+lane])));
+    if(lane==0) {
+        put(p.outv+row*272+16+group,v+readf(p.x+32*pos+2*succ+1));
+        if(pred==0) put(p.outv+row*272+succ,float(id));
+    }
+}
+void main() {
+    if(p.op==0) norm();
+    else if(p.op==1) conv();
+    else if(p.op==2) attention();
+    else if(p.op==3) merge_attention();
+    else if(p.op==4) select16();
+    else if(p.op==5) selector();
+}

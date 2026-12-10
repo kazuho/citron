@@ -4,7 +4,7 @@ module Hamaguri
   module Compute
     extend Fiddle::Importer
     dlload File.expand_path('../../build/libhamaguri.so', __dir__)
-    extern 'int hm_create(void *, unsigned int, void *, size_t, void *)'
+    extern 'int hm_create(void *, unsigned int, void *, size_t, void *, int, unsigned int)'
     extern 'void hm_free(void *)'
     extern 'void *hm_mapped(void *)'
     extern 'char *hm_device_name(void *)'
@@ -18,6 +18,7 @@ module Hamaguri
     extern 'void hm_record_grid_unjoined(void *, unsigned int, void *, unsigned int, unsigned int, unsigned int)'
     extern 'int hm_upload(void *)'
     extern 'int hm_compact_staging(void *,void *,unsigned int)'
+    extern 'unsigned int hm_host_table_offset(void *)'
     extern 'void *hm_transfer_address(void *,unsigned int,unsigned int)'
     extern 'void hm_input(void *, unsigned int, unsigned int)'
     extern 'void hm_output(void *, unsigned int, unsigned int)'
@@ -68,11 +69,11 @@ module Hamaguri
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
-    def self.open(bytes, shader, parent: nil)
+    def self.open(bytes, shader, parent: nil, profile_decode: false, host_table_bytes: 0)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
       slot = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
       code = File.binread(shader)
-      check(hm_create(slot, bytes, code, code.bytesize, parent))
+      check(hm_create(slot, bytes, code, code.bytesize, parent, profile_decode ? 1 : 0, host_table_bytes))
       handle = slot.ptr
       begin
         yield handle, hm_mapped(handle)

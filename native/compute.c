@@ -23,7 +23,7 @@ typedef struct {
     VkDeviceMemory memory;
     void *mapped;
     TransferSpan *spans;
-    uint32_t span_count;
+    uint32_t span_count, host_table_bytes, host_table_offset;
     int invalid_transfer;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
@@ -133,7 +133,7 @@ fail:
     return rc;
 }
 
-int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent) {
+int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes) {
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult rc;
@@ -142,6 +142,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     int timestamps = 0;
     VkPhysicalDeviceProperties props;
     c->bytes = bytes;
+    c->host_table_bytes = host_table_bytes;
     if (parent) {
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
@@ -216,17 +217,20 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
     CHECK(create_mapped_buffer(c,bytes,0));
-    VkDescriptorSetLayoutBinding binding = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    uint32_t bindings = host_table_bytes ? 2 : 1;
+    VkDescriptorSetLayoutBinding binding[2];
+    for (uint32_t i=0; i<bindings; ++i)
+        binding[i] = (VkDescriptorSetLayoutBinding){.binding=i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
     VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1, .pBindings = &binding};
+        .bindingCount = bindings, .pBindings = binding};
     CHECK(vkCreateDescriptorSetLayout(c->device, &sl, NULL, &c->set_layout));
     VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 64};
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &c->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(vkCreatePipelineLayout(c->device, &pl, NULL, &c->layout));
     CHECK(hm_add_kernel(c, code, length));
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     CHECK(vkCreateDescriptorPool(c->device, &dp, NULL, &c->descriptors));
@@ -252,7 +256,7 @@ int hm_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length
         if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
         c->profile_mode = modes[width[0] - '2'];
     }
-    if (timestamps && (getenv("HAMAGURI_PROFILE") || c->profile_mode)) {
+    if (timestamps && (profile_decode || getenv("HAMAGURI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
         CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->timers));
@@ -373,22 +377,32 @@ int hm_compact_staging(Compute *c,const uint32_t *ranges,uint32_t count) {
         spans[i]=(TransferSpan){start,length,bytes};
         bytes+=length;
     }
+    if (c->host_table_bytes > UINT32_MAX-bytes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    c->host_table_offset=bytes;
     VkBuffer upload=c->buffer;
     VkDeviceMemory allocation=c->memory;
     void *mapped=c->mapped;
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes,1);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
     vkUnmapMemory(c->device,allocation);
     vkDestroyBuffer(c->device,upload,NULL);
     vkFreeMemory(c->device,allocation,NULL);
+    if (rc==VK_SUCCESS && c->host_table_bytes) {
+        VkDescriptorBufferInfo db={c->buffer,0,bytes+c->host_table_bytes};
+        VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=c->set,.dstBinding=1,
+            .descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&db};
+        vkUpdateDescriptorSets(c->device,1,&write,0,NULL);
+    }
     c->span_count=count;
     return rc;
 }
+
+uint32_t hm_host_table_offset(Compute *c) { return c->host_table_offset; }
 
 static uint32_t transfer_offset(Compute *c,uint32_t offset,uint32_t bytes) {
     if (!c->spans) return offset;

@@ -187,9 +187,7 @@ if (profile = options[:profile])
     end
     env['HAMAGURI_PROFILE'] = 'decode'
   elsif mode == 'dflash' && profile == 'draft'
-    env['GGML_VK_PERF_LOGGER'] = '1'
-    env['GGML_VK_PERF_LOGGER_CONCURRENT'] = '1'
-    env['GGML_VK_PERF_LOGGER_FREQUENCY'] = '1'
+    env['HAMAGURI_PROFILE_DRAFT'] = '1'
   elsif mode == 'strata-dflash' && profile == 'draft'
     env['STRATA_DF2_PROFILE'] = '1'
   elsif %w[strata-target strata-dflash].include?(mode) && profile == 'decode'
@@ -302,4 +300,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }

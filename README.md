@@ -4,7 +4,7 @@ Hamaguri runs Qwen3.8-27B and Qwen4-35B-A3B on a single RX 7900 XTX. Ruby builds
 
 ## Build and check a projection
 
-Use Ruby with Fiddle, C and C++ compilers, Vulkan headers and loader, and `glslc`. The Qwen4 DFlash2 binding uses internal graph headers from the same llama.cpp source revision as the linked Vulkan library (tested with `7258196bf`). The numerical check also loads that build’s GGML library. Run from the project directory.
+Use Ruby with Fiddle, C and C++ compilers, Vulkan headers and loader, and `glslc`. Hamaguri uses libllama for tokenization and libggml for weight helpers (tested with `7258196bf`). The target and the DFlash2 drafter execute Hamaguri’s Vulkan command buffers. Run from the project directory.
 
 ```sh
 make

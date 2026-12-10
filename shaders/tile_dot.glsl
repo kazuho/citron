@@ -1,5 +1,5 @@
 const uint IQ1_Q3=9, Q2=10, Q5=11;
-const uint F16_PLANES=15;
+const uint F16_PLANES=15, BF16_RAW=16;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
 
 uint negate_bytes(uint v,uint signs) {
@@ -51,6 +51,16 @@ float grid_dot(uint weight,uint format,uint tile,uint lane,uint q,float scale) {
 uint xbase;
 float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,uint q,float scale) {
     if(format>=32) return compact_dot(weight,format-32,tile*32+lane,q,scale);
+    if(format==BF16_RAW) {
+        float sum=0;
+        uint start=weight+(row*p.cols+col)/2;
+        for(uint j=0;j<16;j++) {
+            uint word=w[start+j];
+            sum+=dot(uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)),
+                     uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+        }
+        return sum;
+    }
     if(format==F16 || format==F16_PLANES) {
         uint block=row*(p.cols/32)+col/32;
         uint base=weight+(format==F16 ? block*16 : block/32*512+block%32);
