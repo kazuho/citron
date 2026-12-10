@@ -123,6 +123,27 @@ bin/bench-qwen4 dflash --model "$q4" --draft "$draft" --batch 128 --prompt pytho
 
 The Strata modes default to the upstream executable at `build/iterate/upstream-rx7900-qwen4/strata`. Use `--strata-bin FILE` to select another installation, `--fixed-window 8` to measure full verification windows or `--profile draft` to collect drafter GPU timestamps.
 
+### Why the upstream engine prefills the Q4 Python prompt faster
+
+These runs used the 65,024-token Python trial zero on the same RX 7900 XTX, UD-Q4_K_M target, 65,536-token context and Q8 DFlash2 drafter. Effective input throughput divides the full prompt length by time to first token after model readiness. The timing table uses one uninstrumented run per configuration.
+
+| Engine | Tokens per prefill batch | Time to first token | Effective input tok/s |
+|---|---:|---:|---:|
+| Hamaguri | 512 | 21.80 s | 2,982 |
+| Hamaguri | 768 | 21.12 s | 3,079 |
+| Upstream Strata | 512 | 30.32 s | 2,144 |
+| Upstream Strata | 8,192 | 15.14 s | 4,295 |
+
+Strata borrows expert-cache slots for prompt workspace. Increasing its batch from 512 to 8,192 increased the loan from 0.33 to 2.21 GiB, cut the number of chunks from 127 to eight, and switched all 40 layers from staged expert kernels to fused int8 kernels. With eight routed experts per token and 256 experts per layer, a full chunk supplies an average of 16 routed rows per expert at 512 and 256 at 8,192. Larger groups amortize fetching and preparing each expert's weights over more tokens.
+
+A GPU-only Strata control at 512 recorded 96,677 expert transfers over the prompt and 11.82 s in the GPU timeline's copy-wait category. At 8,192 the default path also ran every expert on the GPU. It recorded 18,216 transfers and 0.01 s in that category. The default 512 run gave 34,950 expert instances to the CPU and streamed 61,457. Those transfer waits explain part of Strata's own sensitivity to batch width. Hamaguri keeps the routed weights resident across chunks. Increasing its batch to 768 gained 3.2% in effective throughput and reproduced the same eight-token output prefix. At width 1,024, its target arenas for this context total an estimated 23.79 GiB, plus 0.29 GiB for the Q8 drafter, exceeding the card’s 24 GiB before driver allocations.
+
+At fixed width 8,192, two instrumented Strata runs measured the effect of its RDNA3 matrix-kernel defaults. With the defaults enabled, the GPU timeline took 13.76 s, including 1.41 s in prompt attention. With `STRATA_GFX11_WMMA_DEFAULTS=0`, it took 53.77 s, including 25.07 s in attention. Both ran eight chunks and used fused int8 expert kernels throughout. The switch changes 11 settings together, the workspace loan rose to 2.97 GiB, and the eight-token output prefixes differed. This measures the effect of the configuration as a whole.
+
+For Hamaguri at 512, GPU timestamps cover 64,512 tokens in complete batches and sum to 20.72 s. The three dense panel projection shaders took 5.50 s, routed gate/up and down projections took 4.89 s, and the sparse attention QK and value shaders took 3.08 s together. The two projection groups account for half the measured GPU time. Both use packed dot products and subgroup reductions. The upstream engine enables RDNA3 matrix-core prompt kernels. Its timing categories group operations differently, so the traces give no direct per-kernel decomposition of the gap between engines.
+
+Use `bin/bench-qwen4 dflash --model "$q4" --batch 512 --prompt python --profile full` for the Hamaguri shader timings and the corresponding `strata-dflash` command with `--batch 8192` for upstream timings. Set `STRATA_PREFILL_CPU_SHARE=0` to repeat the 512-token GPU-only Strata control.
+
 ## Same-card comparison with llama.cpp Vulkan
 
 Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. Hamaguri used its default prefill widths of 768 for ordinary generation and 512 for verification. The first table uses llama.cpp’s defaults of 2,048 logical and 512 physical batch slots. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.

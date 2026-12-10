@@ -238,6 +238,12 @@ module Hamaguri
       end
     end
 
+    def accumulate_prefill_times(sums)
+      @active[0...-1].each do |graph,ctx,_|
+        graph.prompt_times(ctx).each { |name,ms| sums[name] += ms }
+      end
+    end
+
     def verification_times(width)
       sums = Hash.new(0.0)
       @active.each do |graph,ctx,_|

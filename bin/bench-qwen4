@@ -106,7 +106,7 @@ parser = OptionParser.new do |o|
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
-  o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: draft GPU timings. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
+  o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: full prefill or draft GPU timings. Strata: full prefill timing. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
   o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
@@ -177,7 +177,7 @@ if options[:expert_group] || options[:overlap] || options[:gate_rows] || options
   env['HAMAGURI_EXPERT_OVERLAP'] = options[:overlap] ? '1' : '0'
 end
 if (profile = options[:profile])
-  if mode == 'ordinary' && %w[full last].include?(profile)
+  if (mode == 'ordinary' && %w[full last].include?(profile)) || (mode == 'dflash' && profile == 'full')
     env['HAMAGURI_PROFILE_PROMPT'] = profile
   elsif mode == 'ordinary' && %w[decode weights gate-replay].include?(profile)
     env['HAMAGURI_PROFILE_WEIGHTS'] = '1' if profile == 'weights'
@@ -188,6 +188,8 @@ if (profile = options[:profile])
     env['HAMAGURI_PROFILE'] = 'decode'
   elsif mode == 'dflash' && profile == 'draft'
     env['HAMAGURI_PROFILE_DRAFT'] = '1'
+  elsif %w[strata-target strata-dflash].include?(mode) && profile == 'full'
+    env['STRATA_PREFILL_TIMING'] = '1'
   elsif mode == 'strata-dflash' && profile == 'draft'
     env['STRATA_DF2_PROFILE'] = '1'
   elsif %w[strata-target strata-dflash].include?(mode) && profile == 'decode'
@@ -304,4 +306,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill \d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }

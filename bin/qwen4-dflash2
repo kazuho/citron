@@ -33,7 +33,13 @@ begin
     graph.run(buffers:v.draft_buffers) do |handle|
       warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
       start = clock
+      times = Hash.new(0.0) if ENV['HAMAGURI_PROFILE_PROMPT']=='full'
+      timed_tokens = 0
       v.prefill(ids[0...-1]) do |pos,n|
+        if times && n==batch
+          v.accumulate_prefill_times(times)
+          timed_tokens += n
+        end
         next if pos+n<=ids.size-2048
         (0...n).step(32) do |offset|
           count = [32,n-offset].min
@@ -81,6 +87,9 @@ begin
         live=emit.call(anchor) if live
       end
       secs = clock-first
+      if times
+        times.sort_by { |_,ms| -ms }.each { |name,ms| warn "prefill GPU %d tokens %-28s %.3f ms" % [timed_tokens,name,ms] }
+      end
       warn "prompt %d, first token %.3f s (%.1f input tokens/s), %d emitted, %.2f emitted tokens/s" %
         [ids.size,first-start,ids.size/(first-start),emitted,[emitted-1,0].max/secs]
       if rounds>0
