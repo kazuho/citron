@@ -11,6 +11,17 @@ On revision `5caf6c4`, Citron processed the full 65,024-token English and Python
 
 The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four outputs matched their earlier 65,536-window controls byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
 
+## Returning to a cached conversation
+
+At `89c3a39`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 input tokens in a 262,144-token window. The client requested up to 20 tokens with greedy decoding. Each time is one end-to-end HTTP measurement, including the complete response. The full-prefill control kept weights resident. Within each mode, the restored and full-prefill responses matched byte for byte.
+
+| Decoder | Full prefill and decode | Restore session and decode | Input tokens reused |
+| --- | ---: | ---: | ---: |
+| Ordinary | 19.378 s | 0.325 s | 65,023 |
+| Adaptive DFlash2 (Q8_0) | 19.572 s | 0.281 s | 65,023 |
+
+To reproduce, start `bin/citron-server --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
+
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
 On revision `5035124`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.
