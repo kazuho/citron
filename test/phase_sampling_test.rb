@@ -18,6 +18,23 @@ class PhaseSamplingTest < Minitest::Test
     ids.zip(logits).flatten.pack('L<e' * ids.size)
   end
 
+  def test_langfix_skips_reasoning_until_the_close_is_consumed
+    tags = {'<think>' => [OPEN], '</think>' => [CLOSE], '<|im_start|>' => [92], '<|im_end|>' => [93]}
+    Citron::Vocab.stub(:tokens, ->(_, text) { tags.fetch(text) }) do
+      phase = Citron::LangFixPhase.new(nil, [92, OPEN, 1])
+      proposed = phase.dup
+      assert_equal [true, false, false], [1, CLOSE, 2].map { |id| proposed.consume(id) }
+      assert phase.consume(1), 'a rejected speculative close must leave the request in reasoning'
+      refute phase.consume(CLOSE)
+      refute phase.consume(2)
+      refute Citron::LangFixPhase.new(nil, [OPEN, CLOSE]).consume(1)
+      refute Citron::LangFixPhase.new(nil, [OPEN, 93, 92, 2]).consume(1)
+      plain = Citron::LangFixPhase.new(nil, [1])
+      refute plain.consume(2)
+      assert plain.consume(OPEN)
+    end
+  end
+
   def test_drafter_switches_after_proposing_close
     ids = [CLOSE, *(1..15)]
     logits = [20.0] + [0.0] * 15

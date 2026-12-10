@@ -1,5 +1,6 @@
 require_relative 'graph'
 require_relative 'sampling'
+require_relative 'langfix'
 
 module Citron
   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
@@ -72,6 +73,11 @@ module Citron
       history
     end
 
+    def write_langfix_phase(arena, phase, ids)
+      rows = ids.map { |id| phase.consume(id) ? 1 : 0 }.pack('L<*')
+      arena[@reasoning_input*4,rows.bytesize] = rows
+    end
+
     private
 
     def select_output(greedy)
@@ -121,11 +127,13 @@ module Citron
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
       inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs << [@reasoning_input,1] if @reasoning_input
       inputs
     end
     def relocate_extra_inputs(resolve)
       @ple_input = resolve.call(@ple_input) if @ple_input
       @penalty_input = resolve.call(@penalty_input) if @penalty_input
+      @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
       @ffns.each do |ffn|
         %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
       end
@@ -172,7 +180,7 @@ module Citron
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
       29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3], 44=>[1,3]
+      43=>[1,3,4], 44=>[1,3,4]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -370,14 +378,17 @@ module Citron
       raise 'invalid LangFix table size' unless @langfix.bytesize == 4*ids_offset + @output_size
       @langfix_base = reserve(@langfix.bytesize/4)
       scores, bias = alloc(30), alloc(18)
-      record(0, 30, 43, x, @langfix_base, scores)
-      record(0, 1, 44, scores, @langfix_base + penalties_offset, bias)
+      @reasoning_input = alloc(1)
+      record(0, 30, 43, x, @langfix_base, scores, @reasoning_input)
+      record(0, 1, 44, scores, @langfix_base + penalties_offset, bias, @reasoning_input)
       fused_projection(x, weight('output.weight'), extra: [@langfix_base + ids_offset, bias])
     end
 
     def upload_extra_parameters(arena)
       super
-      arena[@langfix_base*4, @langfix.bytesize] = @langfix if @langfix
+      return unless @langfix
+      arena[@langfix_base*4, @langfix.bytesize] = @langfix
+      arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
     end
 
     def schedule_projection(kernel, groups, args)

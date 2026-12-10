@@ -62,7 +62,7 @@ Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it.
 
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
 
-Use `--langfix` to enable the optional correction for unintended language switching. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
+Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
 
 See `bin/citron --help` for all options.
 

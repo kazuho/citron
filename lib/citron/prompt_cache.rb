@@ -68,6 +68,7 @@ module Citron
       end
 
       rng = Random.new(seed)
+      @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
       timings&.finish_prompt

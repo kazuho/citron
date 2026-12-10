@@ -38,7 +38,7 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
-  opts.on('--langfix', 'Apply LangFix v4 language correction (default off)') { langfix = true }
+  opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'

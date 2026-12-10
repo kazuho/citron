@@ -235,6 +235,7 @@ module Citron
     end
 
     attr_reader :tokens
+    attr_writer :langfix_phase
 
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
@@ -345,6 +346,7 @@ module Citron
         count.times { |i| @embedding.advance_history(ids[i]) }
       end
       @penalty_history = (@penalty_history + ids.first(count)).last(Sampling::HISTORY) if @penalty_history
+      count.times { |i| @langfix_phase.consume(ids[i]) } if @langfix_phase
       @tokens&.concat(ids.first(count))
       @pending = nil
     end
@@ -384,6 +386,12 @@ module Citron
         else
           @penalty_history = (@penalty_history + ids.last(Sampling::HISTORY)).last(Sampling::HISTORY)
         end
+      end
+      if head && @langfix_phase
+        graph,_,arena = @active.last
+        # Verification may cross </think> in a suffix that is later rejected.
+        phase = @pending ? @langfix_phase.dup : @langfix_phase
+        graph.write_langfix_phase(arena,phase,ids)
       end
       run(mode,head,checkpoint:checkpoint)
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH

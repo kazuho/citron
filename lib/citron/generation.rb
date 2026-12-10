@@ -89,6 +89,7 @@ module Citron
       top_k = sampling.top_k
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
@@ -131,6 +132,7 @@ module Citron
             arena[g.position*4,4] = position
           end
           pos += 1
+          graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
           if history && pos >= ids.size
             history = graphs.last.write_penalty_history(active.last.last, history, [id])
           end
@@ -205,6 +207,7 @@ module Citron
             injection_seconds += clock-injection_start
           end
           prefill_seconds = clock-start
+          v.langfix_phase = LangFixPhase.new(vocab,ids) if langfix
           first_row = v.step(ids.last)
           prompt_eval_seconds = clock-start
           handle.inject(ids.size-1,1,defer:true)
