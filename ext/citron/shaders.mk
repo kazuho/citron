@@ -11,7 +11,7 @@ build/q8_matvec.spv: shaders/matvec.comp | build
 build/iq4_xs_matvec.spv: shaders/matvec.comp | build
 	glslc -O -DIQ4_XS $< -o $@
 
-LLAMA_SRC = vendor/llama.cpp
+LLAMA_SRC = deps/llama.cpp
 all: build/f16_matvec.spv build/decode.spv
 
 build/f16_matvec.spv: shaders/matvec.comp | build

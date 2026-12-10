@@ -3,7 +3,7 @@ require 'rbconfig'
 
 JOBS = ENV.fetch('JOBS', [Etc.nprocessors, 8].min).to_s
 NATIVE_BUILD = 'build/citron-native'
-LLAMA_SRC = 'vendor/llama.cpp'
+LLAMA_SRC = 'deps/llama.cpp'
 LLAMA_BUILD = File.expand_path(ENV.fetch('LLAMA_BUILD', 'build/llama-vulkan'))
 
 task :submodule do
