@@ -5,18 +5,25 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit, draft: nil, sampling: Sampling.new(draft: draft))
-      raise ArgumentError, 'expected a positive output limit' unless limit.positive?
+    def run(path, prompt, limit=nil, context_size: nil, draft: nil, sampling: Sampling.new(draft: draft))
+      raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       start = clock
       model = GGUF.new(path)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
+      capacity = context_size || Integer(ENV.fetch('CITRON_CONTEXT', 262_144))
+      maximum = model.metadata.fetch('qwen4exp.context_length')
+      raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
       vocab = Vocab.open(path)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
+      available = capacity - ids.size
+      raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
+      return if available.zero?
+      limit = [limit || capacity, available].min
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity)
       else
-        ordinary(model, vocab, ids, limit, start, sampling)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity)
       end
     ensure
       Vocab.close(vocab) if vocab
@@ -45,9 +52,7 @@ module Citron
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling)
-      capacity = Integer(ENV.fetch('CITRON_CONTEXT', ids.size + limit))
-      raise ArgumentError, 'invalid context allocation' unless capacity.between?(ids.size+limit, model.metadata.fetch('qwen4exp.context_length'))
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       batch = Qwen4.prefill_batch(ids.size,model:model,capacity:capacity)
@@ -145,10 +150,7 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling)
-      # Leave room for an entire speculative window at the final position.
-      capacity = Integer(ENV.fetch('CITRON_CONTEXT',ids.size+limit+8))
-      raise 'context too small for prompt and generation' if capacity<ids.size+limit
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity)
       temp = sampling.temperature
       width = Integer(ENV.fetch('CITRON_VERIFY_WIDTH',8))
       raise ArgumentError, 'width must be 2, 4 or 8' unless [2,4,8].include?(width)

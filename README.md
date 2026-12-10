@@ -15,18 +15,18 @@ Use `ruby -Ilib -rcitron` to load the runtime from Ruby. If the Ruby development
 
 ## Generate with Qwen4
 
-Keep both GGUF shards together and pass the first shard and an output token limit. Citron reads the prompt from standard input. The following command uses greedy decoding on a short document.
+Keep both GGUF shards together and pass the first shard with `--model`. Citron reads the prompt from standard input. The context defaults to 262,144 tokens. Use `--context-size N` to change it. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context. The following command uses greedy decoding on a short document.
 
 ```sh
 export MESA_VK_DEVICE_SELECT='1002:744c!'
 qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-bin/citron "$qwen4" 256 < examples/summary-prompt.txt
+bin/citron --model "$qwen4" < examples/summary-prompt.txt
 ```
 
 Use `--reasoning off|low|high|xhigh` to select the Qwen4 reasoning effort. Pass a plain user message or a formatted conversation ending at the assistant generation prefix or a completed turn. Citron adds the model’s effort instruction and opens or closes the thinking prefix accordingly. Omit `--reasoning` to pass stdin verbatim, as `citron-bench` does for its frozen prompts.
 
 ```sh
-printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 "$qwen4" 256
+printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 --model "$qwen4" --max-output-tokens 256
 ```
 
 | Reasoning | `--top-p` | `--top-k` | `--min-p` | `--presence-penalty` | `--repetition-penalty` |
@@ -45,7 +45,7 @@ With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB
 Citron accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh
-CITRON_TEMP=0 bin/citron --draft "$draft_gguf" "$qwen4" 256 < examples/summary-prompt.txt
+CITRON_TEMP=0 bin/citron --draft "$draft_gguf" --model "$qwen4" --max-output-tokens 256 < examples/summary-prompt.txt
 ```
 
 Greedy DFlash2 uses adaptive verification by default. In `bin/citron-bench`, use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
@@ -67,3 +67,31 @@ rake diagnostics
 diagnostics/check-qwen4-selection
 diagnostics/check-tile-matvec "$qwen4"
 ```
+
+## Environment variables
+
+Command-line options take precedence over their environment equivalents.
+
+| Generation variable | Purpose and default |
+| --- | --- |
+| `MESA_VK_DEVICE_SELECT` | Mesa Vulkan device selector. Use `1002:744c!` for the RX 7900 XTX. |
+| `CITRON_CONTEXT` | Context capacity in tokens. Defaults to 262,144. Override with `--context-size`. |
+| `CITRON_TEMP`, `CITRON_TOP_K`, `CITRON_TOP_P` | Temperature, candidate count, and nucleus probability. See the sampling defaults above. |
+| `CITRON_SEED` | Random seed. Defaults to 1 for ordinary generation, 42 for DFlash2 and benchmarks. |
+| `CITRON_PREFILL_BATCH` | Prompt batch width. The runtime normally selects it from prompt length, model, and decoder. |
+| `CITRON_VERIFY_WIDTH` | DFlash2 block width including the anchor. Accepts 2, 4, or 8. Defaults to 8. |
+| `CITRON_DRAFT_CONFIDENCE` | Draft proposal confidence cutoff. Defaults to 0.35. |
+| `CITRON_ADAPTIVE_WINDOW` | Use 1 for adaptive greedy verification or 0 for cutoff. Defaults to adaptive for greedy and cutoff for sampled generation. |
+| `CITRON_PROGRESS` | Set to print ordinary prefill progress. |
+
+The remaining Citron variables control profiling, experiments, and diagnostics. `bin/citron-bench --help` lists the corresponding benchmark options.
+
+| Area | Variables |
+| --- | --- |
+| GPU timing | `CITRON_PROFILE`, `CITRON_PROFILE_PROMPT`, `CITRON_PROFILE_WEIGHTS`, `CITRON_PROFILE_GATE_REPLAY`, `CITRON_PROFILE_DRAFT`, `CITRON_PROFILE_VERIFY_WIDTH` |
+| Expert grouping and gate layout | `CITRON_EXPERT_GROUP`, `CITRON_EXPERT_OVERLAP`, `CITRON_GATE_ROWS`, `CITRON_GATE_ORDER`, `CITRON_GATE_STREAMS` |
+| Fused and serial expert schedules | `CITRON_FUSED_EXPERT_ROWS`, `CITRON_FUSED_EXPERT_ORDER`, `CITRON_SERIAL_EXPERT_GRID`, `CITRON_SERIAL_PACK_HIDDEN`, `CITRON_STAGGER_EXPERTS`, `CITRON_ALL_UPS_FIRST` |
+| Dispatch and feed-forward experiments | `CITRON_DISPATCH_CONTROL`, `CITRON_SPLIT_FFN` |
+| Diagnostic tools | `CITRON_FETCH_THREADS`, `CITRON_REFERENCE_VULKAN` |
+
+Build overrides include `JOBS`, `RUBY_HEADER_DIR`, `RUBY_ARCH_HEADER_DIR`, `CC`, `CFLAGS`, `CXX`, `HIPCC`, and `LLAMA_BUILD`. For external comparison tools, the benchmark also sets `HIP_VISIBLE_DEVICES`, `STRATA_OWN_DISPATCH`, `STRATA_PREFILL_WARM`, `STRATA_NO_ARENA_THP`, `STRATA_SPEC_T_CYCLE`, `STRATA_PREFILL_TIMING`, `STRATA_DF2_PROFILE`, or `STRATA_VERIFY_PROFILE` as applicable.

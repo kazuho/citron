@@ -3,10 +3,16 @@ require 'optparse'
 
 require_relative '../lib/citron/sampling'
 
+model = nil
+limit = nil
+context_size = nil
 draft = nil
 options = {}
 parser = OptionParser.new do |opts|
-  opts.banner = 'Usage: citron [options] MODEL.gguf MAX_OUTPUT_TOKENS < PROMPT.txt'
+  opts.banner = 'Usage: citron --model PATH [options] < PROMPT.txt'
+  opts.on('--model PATH', 'Target GGUF (first shard)') { |path| model = path }
+  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
+  opts.on('--max-output-tokens N', Integer, 'Output token cap (defaults to context size)') { |n| limit = n }
   opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, 'Qwen4 effort: off, low, high, xhigh') { |v| options[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (0 for greedy)') { |v| options[:temperature] = v }
@@ -22,9 +28,10 @@ begin
 rescue OptionParser::ParseError, ArgumentError => e
   abort "#{e.message}\n#{parser}"
 end
-abort parser.to_s unless ARGV.size == 2
-limit = Integer(ARGV[1], exception: false)
-abort 'expected a positive output limit' unless limit&.positive?
+abort "missing required option: --model PATH\n#{parser}" unless model
+abort parser.to_s unless ARGV.empty?
+abort '--max-output-tokens must be positive' if limit && !limit.positive?
+abort '--context-size must be positive' if context_size && !context_size.positive?
 
 require_relative '../lib/citron'
-Citron::Generation.run(ARGV[0], $stdin.binmode, limit, draft: draft, sampling: sampling)
+Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, draft: draft, sampling: sampling)

@@ -229,11 +229,13 @@ end
 args = case mode
        when 'ordinary', 'dflash'
          # The benchmark prompts already contain the complete generation prefix.
-         cmd = ['bin/citron', '--temperature', env.fetch('CITRON_TEMP'),
+         cmd = ['bin/citron', '--model', options[:model], '--context-size', env.fetch('CITRON_CONTEXT'),
+                '--max-output-tokens', limit.to_s,
+                '--temperature', env.fetch('CITRON_TEMP'),
                 '--top-p', env.fetch('CITRON_TOP_P'), '--top-k', env.fetch('CITRON_TOP_K'),
                 '--min-p', '0', '--presence-penalty', '0', '--repetition-penalty', '1']
          cmd.concat(['--draft', draft]) if mode == 'dflash'
-         cmd + [options[:model], limit.to_s]
+         cmd
        when 'llama'
          cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
                 '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
