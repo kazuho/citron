@@ -79,6 +79,8 @@ For long prompts, the model pools index keys in groups of four. Each sparse atte
 
 For UD-Q4_K_M prompts of at least 32,768 tokens with up to 65,536 context slots, the ordinary and DFlash2 runners default to batches of 4,096. Set `HAMAGURI_PREFILL_BATCH` to override the width. [Matched prefill timings on the RX 7900 XTX](examples/qwen4-benchmarks.md#matrix-core-prefill-on-the-7900-xtx)
 
+With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB of board VRAM. UD-Q4_K_M processed 98,239 input tokens at 23.760 GiB. [Context capacity and measured GPU memory](examples/qwen4-benchmarks.md#gpu-memory-and-the-256k-context)
+
 Hamaguri accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh
