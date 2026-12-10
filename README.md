@@ -59,9 +59,9 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off.
 
-Override sampling defaults with `--temperature`, `--top-p`, or `--top-k`, or set them per request. See `bin/citron --help` for all options.
-
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
+
+See `bin/citron --help` for all options.
 
 ## Command-line mode
 
