@@ -42,28 +42,7 @@ void main() {
             vec2 err=(values[u]-sum64(pred))*beta;
             s0=fma(err*key.x,vec2(ks),d0);
             s1=fma(err*key.y,vec2(ks),d1);
-#ifdef SAVE_UPDATES
-            uint t=group+u;
-            if(t==0) {
-                uint at=p.saved+row*128+lane;
-                w[at]=floatBitsToUint(s0.x); w[at+128]=floatBitsToUint(s0.y);
-                w[at+64]=floatBitsToUint(s1.x); w[at+192]=floatBitsToUint(s1.y);
-            } else if(t+1<valid) {
-                uint at=p.saved+p.vh*128*128+(t-1)*(128*(p.kh+p.vh)+2*p.vh);
-                if(row%128==0 && head<p.kh) {
-                    w[at+head*128+lane]=floatBitsToUint(key.x);
-                    w[at+head*128+lane+64]=floatBitsToUint(key.y);
-                }
-                if(lane==0) {
-                    at+=128*p.kh;
-                    w[at+row]=floatBitsToUint(err.x); w[at+row+1]=floatBitsToUint(err.y);
-                    if(row%128==0) {
-                        at+=128*p.vh;
-                        w[at+2*head]=floatBitsToUint(ks); w[at+2*head+1]=floatBitsToUint(decay);
-                    }
-                }
-            }
-#elif defined(SAVE_PREFIX)
+#ifdef SAVE_PREFIX
             if(group+u+1<p.batch) {
                 uint at=p.saved+((group+u)*p.vh*128+row)*128+lane;
                 w[at]=floatBitsToUint(s0.x); w[at+128]=floatBitsToUint(s0.y);

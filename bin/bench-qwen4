@@ -101,7 +101,6 @@ parser = OptionParser.new do |o|
   o.on('--prompt NAME_OR_FILE', 'rfc-code (default), rfc-prose, english, python or a prompt file') { |v| options[:prompt] = v }
   o.on('--trial N', Integer, 'Frozen English/Python trial, 0 through 2') { |v| options[:trial] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens') { |v| options[:limit] = v }
-  o.on('--delta-replay', 'With dflash or verify, restore recurrent prefixes from saved rank-one updates') { options[:delta_replay] = true }
   o.on('--dispatch-control', 'Add 16 lightweight GPU dispatches per layer to ordinary production decode') { options[:dispatch_control] = true }
   o.on('--profile MODE', %w[full last decode weights gate-replay] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
@@ -125,7 +124,6 @@ abort '--pack-hidden requires --serial-grid' if options[:pack_hidden] && !option
 if options[:dispatch_control] && (mode!='ordinary' || %i[gate_rows gate_order gate_streams expert_group fused_rows serial_grid overlap].any? { |k| options[k] })
   abort '--dispatch-control requires ordinary production decode'
 end
-abort '--delta-replay requires dflash or verify' if options[:delta_replay] && !%w[dflash verify].include?(mode)
 name = options[:prompt]
 frozen = %w[english python].include?(name)
 abort '--trial requires an English or Python trial from 0 through 2' unless options[:trial].between?(0,2) && (frozen || options[:trial].zero?)
@@ -143,7 +141,6 @@ prompt = case name
          else File.expand_path(name)
          end
 env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
-env['HAMAGURI_DELTA_REPLAY'] = '1' if options[:delta_replay]
 env['HAMAGURI_DISPATCH_CONTROL'] = '1' if options[:dispatch_control]
 env['HAMAGURI_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 defaults = frozen ? [65536,0] : [262144,1]

@@ -150,9 +150,7 @@ module Hamaguri
       nil
     end
 
-    def recurrent_state(width,kh,vh) = state(width*width*vh)
     def delta_snapshot_address(_state) = nil
-    def delta_snapshot_kernel(_state) = 'qwen4_verify_delta'
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
@@ -165,7 +163,7 @@ module Hamaguri
       saved = delta_snapshot_address(args[6])
       if @batch >= 32 || saved
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
-        shader = saved ? delta_snapshot_kernel(args[6]) : 'qwen4_delta_prompt'
+        shader = saved ? 'qwen4_verify_delta' : 'qwen4_delta_prompt'
         @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
         return
       end
@@ -642,7 +640,7 @@ module Hamaguri
              state(channels*3), conv, channels)
       core = alloc(width*vh)
       record(0, width*vh, 2, conv, view(beta_alpha,vh), beta_alpha, weight('ssm_dt.bias').first,
-             weight('ssm_a').first, recurrent_state(width,kh,vh), core, 0, 0, width, kh, @eps)
+             weight('ssm_a').first, state(width*width*vh), core, 0, 0, width, kh, @eps)
       matrix('ssm_out', elementwise(24, view(qkvz,channels), norm(core, 'ssm_norm', width, vh), width*vh))
     end
 
