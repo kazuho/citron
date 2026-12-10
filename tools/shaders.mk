@@ -7,6 +7,9 @@ DIAGNOSTIC_SHADERS = decode f32_matvec iq4_xs_matvec moe \
     qwen4_expert_serial qwen4_expert_tile8 qwen4_ffn_down_grouped qwen4_ffn_gate_expert_major \
     qwen4_ffn_gate_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_stream qwen4_routed_prompt \
     read_bandwidth
+# These experimental scalar kernels may be recorded into a wide prefill graph.
+EXPERIMENTAL_GRAPH_SHADERS = $(filter qwen4_control_% qwen4_expert_% qwen4_ffn_%,$(filter-out qwen4_expert_tile8,$(DIAGNOSTIC_SHADERS)))
+diagnostics: $(addprefix build/workspace/,$(addsuffix .spv,$(EXPERIMENTAL_GRAPH_SHADERS)))
 diagnostics: all $(addprefix build/,$(addsuffix .spv,$(DIAGNOSTIC_SHADERS)))
 
 build/q8_matvec.spv: tools/shaders/matvec.comp | build

@@ -1,46 +1,12 @@
 #version 450
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint words[]; };
-layout(push_constant) uniform Params { uint weight; uint input_vec; uint output_vec; uint cols; uint tables; uint format; uint block_bytes; } p;
+layout(push_constant) uniform Params { uint weight; uint input_vec; uint output_vec; uint cols; } p;
 shared float partial[64];
 
-#if defined(IQ_GRID)
-uint byte_at(uint b) { return (words[b/4] >> (8*(b%4))) & 255; }
-uint half_at(uint b) { return (words[b/4] >> (8*(b%4))) & 65535; }
-uint word_at(uint b) { return half_at(b) | (half_at(b+2)<<16); }
-float weight(uint row, uint col) {
-    uint t=col%256, g=t/32, octet=t/8%4;
-    uint b=p.weight*4+(row*(p.cols/256)+col/256)*p.block_bytes;
-    float scale=unpackHalf2x16(half_at(b)).x;
-    uint signs, entry;
-    if(p.format==16 || p.format==18) { // IQ2_XXS or IQ3_XXS
-        uint aux=word_at(b+2+(p.format==16 ? g*8+4 : 64+g*4));
-        signs=(aux>>(7*octet))&127;
-        signs |= uint(bitCount(signs)&1)<<7;
-        scale *= (0.5+float(aux>>28))*(p.format==16 ? 0.25 : 0.5);
-        if(p.format==16) entry=8*byte_at(b+2+g*8+octet)+t%8;
-        else entry=4096+4*byte_at(b+2+t/4)+t%4;
-    } else if(p.format==21) { // IQ3_S
-        uint code=byte_at(b+2+t/4) | (((byte_at(b+66+g)>>(t/4%8))&1)<<8);
-        entry=2048+4*code+t%4;
-        signs=byte_at(b+74+t/8);
-        scale*=float(1+2*((byte_at(b+106+g/2)>>(4*(g%2)))&15));
-    } else { // IQ2_S
-        uint code=byte_at(b+2+t/8) | (((byte_at(b+66+g)>>(2*octet))&3)<<8);
-        entry=5120+8*code+t%8;
-        signs=byte_at(b+34+t/8);
-        scale*=(0.5+float((byte_at(b+74+g)>>(4*(octet/2)))&15))*0.25;
-    }
-    return scale*float(byte_at(p.tables*4+entry))*(((signs>>(t%8))&1)==0 ? 1.0 : -1.0);
-}
-#elif defined(F32_WEIGHT)
+#if defined(F32_WEIGHT)
 float weight(uint row, uint col) {
     return uintBitsToFloat(words[p.weight + row*p.cols + col]);
-}
-#elif defined(F16_WEIGHT)
-float weight(uint row, uint col) {
-    uint i = row * p.cols + col;
-    return unpackHalf2x16(words[p.weight + i / 2])[i % 2];
 }
 #elif defined(IQ4_XS)
 const int levels[16] = int[]( -127, -104, -83, -65, -49, -35, -22, -10,
