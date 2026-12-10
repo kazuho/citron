@@ -16,16 +16,16 @@ Each cell gives **PP / TG** in tokens per second. PP measures fresh prompt proce
 
 | Target | Prompt | DFlash2 | Hamaguri | llama.cpp Vulkan | Upstream Strata |
 |---|---|---|---:|---:|---:|
-| Q4 | Python | Off | 4,349 / 107.95 | 2,063 / 77.46 | 4,669 / 61.80 |
-| Q4 | Python | On | 4,350 / 193.49 | 1,255 / 48.90 | 4,480 / 119.69 |
-| Q4 | English | Off | 4,384 / 103.61 | 2,055 / 77.15 | 4,702 / 62.11 |
-| Q4 | English | On | 4,350 / 141.89 | 1,294 / 37.21 | 4,383 / 103.38 |
-| IQ3 | Python | Off | 3,460 / 110.55 | 1,905 / 81.43 | 3,370 / 73.50 |
-| IQ3 | Python | On | 3,443 / 231.02 | 1,801 / 72.21 | 3,411 / 143.77 |
-| IQ3 | English | Off | 3,657 / 102.81 | 1,913 / 81.25 | 3,333 / 73.59 |
-| IQ3 | English | On | 3,447–3,448 / 86.43–107.47 | 1,801 / 51.38 | 3,341 / 104.83 |
+| Q4 | Python | Off | 4,393 / 108.99 | 2,063 / 77.46 | 4,669 / 61.80 |
+| Q4 | Python | On | 4,397 / 194.19 | 1,255 / 48.90 | 4,480 / 119.69 |
+| Q4 | English | Off | 4,386 / 105.85 | 2,055 / 77.15 | 4,702 / 62.11 |
+| Q4 | English | On | 4,387 / 141.26 | 1,294 / 37.21 | 4,383 / 103.38 |
+| IQ3 | Python | Off | 3,661 / 145.78 | 1,905 / 81.43 | 3,370 / 73.50 |
+| IQ3 | Python | On | 3,441 / 228.62 | 1,801 / 72.21 | 3,411 / 143.77 |
+| IQ3 | English | Off | 3,658 / 142.40 | 1,913 / 81.25 | 3,333 / 73.59 |
+| IQ3 | English | On | 3,441 / 155.74 | 1,801 / 51.38 | 3,341 / 104.83 |
 
-Hamaguri ran at revision `9fb09a1` or its identical inference build, with prompt batch 4,096 on Q4 and 768 ordinary or 512 speculative on IQ3. Ordinary Hamaguri PP divides input length by time from readiness to first output. The other PP cells use the engine's prompt timer. The Python DFlash2 cells for Hamaguri and the Q4 Python DFlash2 cell for Strata are medians of three runs of the same prompt. Hamaguri IQ3 Python ranged from 172.15 to 231.33 TG across three identical answers. The IQ3 English DFlash2 range covers two identical Hamaguri answers. Other cells report individual runs.
+Hamaguri used prompt batch 4,096 on Q4 and 768 ordinary or 512 speculative on IQ3. Ordinary Hamaguri PP divides input length by time from readiness to first output. The other PP cells use the engine's prompt timer. Each Hamaguri DFlash2 process ran with the short-window scoring and host read-ahead changes, timed input gathering inside verification, and recorded zero storage bytes read during those gathers. The OS file cache was warm for those rows. The llama.cpp and Strata runs did not record host gather page faults. The Q4 Python DFlash2 cell for Strata is the median of three runs of the same prompt. Other cells report individual runs.
 
 Upstream Strata used its official RX 7900 engine 0.1.76, release 0.2.28, with prompt chunks of 8,192. The target-only control used one-token verification with zero proposals. llama.cpp used revision `7258196bf` with its default 2,048 logical and 512 physical batch slots. Prior ordinary IQ3 runs with 8,192 slots reached 2,488 PP on Python and 2,483 on English. [llama.cpp batch sweep](#same-card-comparison-with-llamacpp-vulkan)
 
@@ -62,6 +62,8 @@ The input gather now issues Linux read-ahead advice for the exact rows in a shor
 | Cold PLE pages, demand reads | 23,724,032 bytes | 5,487 | 691 ms | 120.35 |
 | Cold PLE pages, block read-ahead | 23,724,032 bytes | 0 | 74 ms | 186.92 |
 | Original model files, warm gather, block read-ahead | 0 bytes | 0 | 28 ms | 194.19 |
+
+With both fixes and warm embedding rows, Q4 Python at batch 512 reached its first token in 20.399 s and generated at 223.98 TG. At batch 4,096 it took 14.799 s and generated at 194.19 TG. Time from readiness through the 256th token was 21.54 s at 512 and 16.11 s at 4,096. The two batches continued to produce different texts in 64 and 70 rounds respectively.
 
 An independent host-only replay gathered the PLE rows from the earlier 59-round trace in alternating order with read-ahead off, on, on and off. Dropping only the private test file's cached pages before each pair yielded 473–480 ms for cold demand reads and 41 ms for cold block read-ahead. Warm gathers took 12–17 ms, and all eight output digests matched.
 
