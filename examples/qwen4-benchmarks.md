@@ -831,8 +831,8 @@ export CITRON_TEMP=1 CITRON_TOP_K=20 CITRON_TOP_P=0.95 CITRON_SEED=42
 unset CITRON_PREFILL_BATCH
 rake
 diagnostics/prepare-dflash2 "$draft_gguf" "$model" build/dflash2-shared.gguf
-bin/citron --draft build/dflash2-shared.gguf "$model" build/qwen4/prose.prompt 2048
-bin/citron --draft build/dflash2-shared.gguf "$model" build/qwen4/code.prompt 1024
+bin/citron --draft build/dflash2-shared.gguf "$model" 2048 < build/qwen4/prose.prompt
+bin/citron --draft build/dflash2-shared.gguf "$model" 1024 < build/qwen4/code.prompt
 diagnostics/bench-qwen4-verifier "$model" build/qwen4/code.prompt
 rake diagnostics
 diagnostics/bench-read-bandwidth
@@ -895,7 +895,7 @@ for task in prose code; do
     examples/qwen4-reading-prompt build/qwen4/rfc9113.txt build/qwen4/http2_common.h "$task" > "$prompt"
     limit=512
     if [ "$task" = prose ]; then limit=2048; fi
-    bin/citron "$model" "$prompt" "$limit"
+    bin/citron "$model" "$limit" < "$prompt"
     "$llama" -m "$model" -bf "$prompt" --no-escape -no-cnv --no-display-prompt --simple-io --color off \
         -ngl 99 -ctk q8_0 -ctv q8_0 -c 262144 --temp 1 --top-k 20 --top-p 0.95 --min-p 0 \
         --repeat-penalty 1 --seed 42 -n "$limit" --no-warmup --perf

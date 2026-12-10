@@ -11,7 +11,8 @@ module Citron
       model = GGUF.new(path)
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
       vocab = Vocab.open(path)
-      ids = Vocab.tokens(vocab, File.binread(prompt))
+      text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
+      ids = Vocab.tokens(vocab, text)
       if draft
         speculative(model, vocab, ids, limit, draft)
       else

@@ -15,12 +15,12 @@ Use `ruby -Ilib -rcitron` to load the runtime from Ruby. If the Ruby development
 
 ## Generate with Qwen4
 
-Keep both GGUF shards together and pass the first shard, a prompt file and an output token limit. The following command uses greedy decoding on a short document.
+Keep both GGUF shards together and pass the first shard and an output token limit. Citron reads the prompt from standard input. The following command uses greedy decoding on a short document.
 
 ```sh
 export MESA_VK_DEVICE_SELECT='1002:744c!'
 qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-bin/citron "$qwen4" examples/summary-prompt.txt 256
+bin/citron "$qwen4" 256 < examples/summary-prompt.txt
 ```
 
 For long prompts, the model pools index keys in groups of four. Each sparse attention layer selects up to 512 complete groups and also attends to the incomplete group at the causal boundary. The GPU runs all 40 backbone layers, including the eight routed experts and the shared expert in each layer. The host reads the token and n-gram embeddings. With sampling enabled, the GPU returns the top candidates and Ruby performs the nucleus draw.
@@ -32,7 +32,7 @@ With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB
 Citron accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh
-CITRON_TEMP=0 bin/citron --draft "$draft_gguf" "$qwen4" examples/summary-prompt.txt 256
+CITRON_TEMP=0 bin/citron --draft "$draft_gguf" "$qwen4" 256 < examples/summary-prompt.txt
 ```
 
 Greedy DFlash2 uses adaptive verification by default. In `bin/citron-bench`, use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
