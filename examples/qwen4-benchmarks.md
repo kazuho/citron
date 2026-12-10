@@ -68,6 +68,19 @@ Forcing both engines to verify eight rows each round gave 166.47 emitted tok/s f
 
 A separate drafter-only control filled the 2,048-position window with synthetic features, injected four more positions, synchronized, then forecast the same eight rows twice at the same position. Both candidate lattices matched byte for byte. Across 76 warm pairs, llama.cpp's graph-reuse counter stayed flat on every forecast following injection and advanced on every immediate replay. Median times were 3.67 and 2.75 ms. With graph reuse disabled, the two medians were 3.66 and 3.50 ms. This isolates about 0.75 ms on a warm replay. Normal decoding alternates feature injection and prediction, which require different graphs.
 
+Hamaguri now keeps the eight-row forecast graph allocated while a second workspace writes the accepted features directly into its existing K/V cache. The two paths use the same model tensors and Vulkan backend. Forecast workspace on the Q4 run fell from 30.91 MiB to 7.95 MiB. The injector used another 1.50 MiB on the GPU when tested with feature batches up to 32 rows. Hamaguri reuses the GGML computation graph. The llama.cpp Vulkan backend still walks its nodes and records GPU commands during execution. Upstream Strata captures the drafter’s GPU commands and replays them. The timing difference attributable to command recording remains unmeasured.
+
+| 65,024-token Python trial zero | Draft ms/round before | Draft ms/round after | Emitted tok/s before | Emitted tok/s after |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_M | 4.84 | 3.66 / 3.71 | 203.38 | 217.15 / 216.33 |
+| GSQ-RCO-IQ3_XXS, consecutive old/new runs | 4.46 | 3.51 | 211.14 | 224.30 |
+
+On Q4 the two new runs reproduced all 256 tokens, the 59 rounds and the 199 accepted proposals. One spent 3.66 ms forecasting and 1.33 ms committing and injecting per round. Upstream's 2.28 ms covers its feature update and forecast together. On IQ3 the old and new runs reproduced all 256 tokens and accepted 195 proposals in 62 rounds. In an earlier IQ3 Python run the new build measured 100.47 emitted tok/s with 35.54 ms/round in target verification. Consecutive old/new runs had 13.86 and 13.59 ms of verification. The cause of the unusually slow target measurement is undetermined.
+
+An isolated Q8 test injected 2,048 positions, then alternated one through eight accepted features across 80 rounds. Each implementation forecast seven successors after every injection. All 609,280 bytes of candidate IDs and scores matched the previous implementation. After four warm-up rounds the primary graph was reused on 76 of 76 first forecasts, compared with zero of 76 before. Median forecast time in this test fell from 3.65 to 2.79 ms. Alternating forecast widths two, four and eight also preserved every candidate ID and score.
+
+On the sampled 53,145-token RFC code prompt, consecutive old/new runs with the BF16 draft measured 207.31 and 219.95 emitted tok/s. Forecast time fell from 4.82 to 3.77 ms per round. An earlier new-build run measured 195.89 tok/s and spent 14.33 ms verifying versus 12.25 ms in the repeat. All runs generated the same 368 tokens, and the generated C function passed all nine flow-control cases.
+
 Prefill favored upstream. On Python, elapsed time to first token after model readiness was 33.39 s in Hamaguri at batch 128 and 15.14 s in Strata at batch 8,192. The upstream Windows report used a different checkpoint and speculative method. With UD-Q4_K_XL and three-position MTP it reported medians of 3,766 prefill and 112.2 decode tok/s on a 60,944-token document. The 32 GB host held all the experts needed by the prompt scratch area in RAM after tuning. That report measured throughput without a correctness check. [Upstream Windows benchmark](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md)
 
 ```sh

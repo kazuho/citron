@@ -148,8 +148,10 @@ build/read_bandwidth.spv: shaders/read_bandwidth.comp | build
 
 all: build/libdflash2.so
 
-build/libdflash2.so: native/dflash2.cpp | build
-	$(CXX) $(CFLAGS) -shared -fPIC -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama -lggml
+build/libdflash2.so: native/dflash2.cpp $(LLAMA_BUILD)/bin/libllama.so | build
+	$(CXX) $(CFLAGS) -MMD -MP -MF build/dflash2.d -MT $@ -shared -fPIC -I$(LLAMA_SRC)/src -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include $< -o $@ -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -lllama -lggml -lggml-base
+
+-include build/dflash2.d
 
 all: build/qwen4_expert_tile4.spv build/qwen4_expert_tile8.spv build/qwen4_expert_tile16.spv
 
