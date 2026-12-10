@@ -86,7 +86,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: 'off', seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)

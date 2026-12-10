@@ -41,7 +41,7 @@ Citron automatically selects the first Radeon RX 7900 XTX visible to Vulkan. To 
 
 Use `--context-size N` to change the context size. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context.
 
-Citron treats plain text on stdin as a user message and defaults to reasoning off. Use `--reasoning off|low|high|xhigh` to select an effort explicitly. If stdin already starts with `<|im_start|>`, Citron preserves it unless you specify an effort. Use `--raw-prompt` for verbatim text completion.
+Citron treats plain text on stdin as a user message and uses the Qwen4 chat template’s default reasoning effort of `high`. Use `--reasoning off|low|high|xhigh` to select an effort explicitly. If stdin already starts with `<|im_start|>`, Citron preserves it unless you specify an effort. Use `--raw-prompt` for verbatim text completion.
 
 ```sh
 echo 'What is the purpose of HTTP caching?' | bin/citron --temperature 0.7 --model "$model" --max-output-tokens 256
@@ -83,7 +83,7 @@ Use `--reasoning`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence
 bin/citron --listen 8080 --model "$model" --draft "$draft_gguf" --reasoning low --temperature 0.7 --top-p 0.9
 ```
 
-Each request can override individual settings. For chat, an explicit `reasoning_effort` takes precedence over `chat_template_kwargs.enable_thinking`, followed by the server default (initially `off`). Citron uses the selected effort’s sampling preset for values left unspecified by both the request and the command line.
+Each request can override individual settings. For chat, an explicit `reasoning_effort` takes precedence over `chat_template_kwargs.enable_thinking`, followed by the server default (initially `high`). Citron uses the selected effort’s sampling preset for values left unspecified by both the request and the command line.
 
 Point an OpenAI-compatible client at `http://127.0.0.1:8080/v1` and use the model ID returned by `GET /v1/models`. The OpenAI Python client can discover the model and stream a response.
 

@@ -42,7 +42,7 @@ parser = OptionParser.new do |opts|
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (defaults to context size)') { |n| limit = n }
   opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| request_defaults[:seed] = v }
-  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, 'Qwen4 effort: off, low, high, xhigh') { |v| request_defaults[:reasoning] = v }
+  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
   opts.on('--temperature N', Float, 'Sampling temperature (0 for greedy)') { |v| request_defaults[:temperature] = v }
   opts.on('--top-p P', Float, 'Nucleus probability') { |v| request_defaults[:top_p] = v }
   opts.on('--top-k K', Integer, 'Candidate count (1 to 64)') { |v| request_defaults[:top_k] = v }

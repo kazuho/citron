@@ -1,5 +1,6 @@
 require 'json'
 require 'securerandom'
+require_relative 'sampling'
 
 module Citron
   # Text turns and function calls in the Qwen4 GGUF chat template.
@@ -22,7 +23,7 @@ module Citron
     end
 
     def prompt(sampling)
-      header = '<|im_start|>system' + "\nReasoning effort is set to off."
+      header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"

@@ -31,10 +31,12 @@ class SamplingTest < Minitest::Test
   def test_plain_input_is_a_chat_turn_by_default
     text = "hello\n"
     sampling = Citron::Sampling.for_prompt(text)
-    expected = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" \
-               "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    expected = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" \
+               "<|im_start|>user\nhello\n<|im_end|>\n<|im_start|>assistant\n<think>"
     assert_equal expected, sampling.format_prompt(text)
-    assert_equal [0.80, 1.5], [sampling.top_p, sampling.presence_penalty]
+    assert_equal [0.95, 0.0], [sampling.top_p, sampling.presence_penalty]
+    off = Citron::Sampling.for_prompt(text, reasoning: 'off')
+    assert_equal expected.sub('high.', 'off.') + '</think>', off.format_prompt(text)
     assert_same expected, Citron::Sampling.for_prompt(expected).format_prompt(expected)
     assert_same text, Citron::Sampling.for_prompt(text, raw_prompt: true).format_prompt(text)
     assert_raises(ArgumentError) { Citron::Sampling.for_prompt(text, reasoning: 'high', raw_prompt: true) }
