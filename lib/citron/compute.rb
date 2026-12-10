@@ -37,9 +37,9 @@ module Citron
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
-    def self.open(bytes, shader, parent: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0)
+    def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
-      handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes)
+      handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index)
       begin
         yield handle, mapped(handle)
       ensure

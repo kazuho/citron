@@ -76,7 +76,6 @@ module Citron
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
                    parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0) do |ctx,upload|
         @ctx = ctx
-        raise 'expected RX 7900 XTX' unless Compute.device_name(ctx).to_s.include?('7900 XTX')
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
           @weights.each do |name,offset|

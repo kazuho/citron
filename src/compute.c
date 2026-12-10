@@ -1,5 +1,6 @@
 #include "compute.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -65,7 +66,7 @@ void citron_free(Compute *c) {
         vkFreeMemory(c->device, c->memory, NULL);
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
-    if (c->owns_device) vkDestroyInstance(c->instance, NULL);
+    if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
     free(c);
 }
@@ -155,7 +156,47 @@ fail:
     return rc;
 }
 
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+/* Match the board rather than just the Navi 31 PCI ID shared by several models. */
+static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
+                           VkPhysicalDeviceProperties *props, char *error) {
+    VkResult rc;
+    do {
+        uint32_t count = 0;
+        rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
+        if (rc != VK_SUCCESS) return rc;
+        if (!count) break;
+        VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
+        if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        rc = vkEnumeratePhysicalDevices(instance, &count, devices);
+        if (rc == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (index >= 0 && i != (uint32_t)index) continue;
+                vkGetPhysicalDeviceProperties(devices[i], props);
+                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                    *gpu = devices[i];
+                    free(devices);
+                    return VK_SUCCESS;
+                }
+                if (index >= 0) {
+                    snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
+                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
+                }
+            }
+        }
+        free(devices);
+    } while (rc == VK_INCOMPLETE);
+    if (rc != VK_SUCCESS) return rc;
+    if (!error[0]) {
+        if (index >= 0)
+            snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
+        else
+            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+    }
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+    device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult rc;
@@ -180,17 +221,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
         VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
         CHECK(vkCreateInstance(&instance, NULL, &c->instance));
-        uint32_t n = 0;
-        CHECK(vkEnumeratePhysicalDevices(c->instance, &n, NULL));
-        if (!n) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-        VkPhysicalDevice *devices = calloc(n, sizeof(*devices));
-        if (!devices) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
-        rc = vkEnumeratePhysicalDevices(c->instance, &n, devices);
-        gpu = devices[0];
-        free(devices);
-        if (rc != VK_SUCCESS) goto fail;
+        CHECK(select_gpu(c->instance, gpu_index, &gpu, &props, device_error));
         c->gpu = gpu;
-        vkGetPhysicalDeviceProperties(gpu, &props);
+        uint32_t n = 0;
         memcpy(c->name, props.deviceName, sizeof(c->name));
         if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);

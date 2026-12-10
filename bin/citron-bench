@@ -11,7 +11,7 @@ if ARGV == %w[memory --cu-split]
   exec({'HIP_VISIBLE_DEVICES'=>'0'},exe)
 end
 if ARGV.first == 'memory'
-  exec({'MESA_VK_DEVICE_SELECT'=>'1002:744c!'},File.expand_path('../diagnostics/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
+  exec(File.expand_path('../diagnostics/bench-read-bandwidth', __dir__),'--sweep',*ARGV.drop(1))
 end
 
 # Run one cold completion through llama.cpp's DFlash2 server implementation.
@@ -173,7 +173,9 @@ prompt = case name
            File.join(root,"build/qwen4/#{name.delete_prefix('rfc-')}.prompt")
          else File.expand_path(name)
          end
-env = { 'MESA_VK_DEVICE_SELECT' => '1002:744c!' }
+env = {}
+# llama.cpp comparison processes use their own Vulkan device selection.
+env['MESA_VK_DEVICE_SELECT'] = '1002:744c!' if %w[llama llama-dflash].include?(mode)
 env['CITRON_DISPATCH_CONTROL'] = '1' if options[:dispatch_control]
 env['CITRON_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 context_size = options.fetch(:context_size, frozen ? 65_536 : 262_144)

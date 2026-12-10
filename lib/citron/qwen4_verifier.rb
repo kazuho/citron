@@ -194,7 +194,7 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), &work)
+    def self.open(model, capacity, gpu_index: nil, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -207,7 +207,7 @@ module Citron
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
-          g.run(resident:true,previous:prev,readback:g==groups.last) do |ctx,arena,name|
+          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
         end

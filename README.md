@@ -15,10 +15,11 @@ Use `ruby -Ilib -rcitron` to load the runtime from Ruby. If the Ruby development
 
 ## Generate with Qwen4
 
+Citron automatically selects the first Radeon RX 7900 XTX visible to Vulkan. To choose between cards, use `--gpu INDEX` with the zero-based GPU number from `vulkaninfo --summary`.
+
 Keep both GGUF shards together and pass the first shard with `--model`. Citron reads the prompt from standard input. The context defaults to 262,144 tokens. Use `--context-size N` to change it. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context. The following command uses greedy decoding on a short document.
 
 ```sh
-export MESA_VK_DEVICE_SELECT='1002:744c!'
 qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 bin/citron --model "$qwen4" < examples/summary-prompt.txt
 ```
@@ -71,8 +72,6 @@ diagnostics/check-tile-matvec "$qwen4"
 ```
 
 ## Environment variables
-
-Use `MESA_VK_DEVICE_SELECT='1002:744c!'` to select the RX 7900 XTX with Mesa.
 
 The remaining Citron variables control profiling, experiments, and diagnostics. `bin/citron-bench --help` lists the corresponding benchmark options.
 

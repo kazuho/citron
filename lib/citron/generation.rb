@@ -5,7 +5,7 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, draft: nil, sampling: Sampling.new(draft: draft),
+    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, sampling: Sampling.new(draft: draft),
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
       if !draft && [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |value| !value.nil? }
@@ -33,9 +33,9 @@ module Citron
       limit = [limit || capacity, available].min
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft)
       if draft
-        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, width: width, confidence: confidence, adaptive: adaptive)
+        speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index: gpu_index, width: width, confidence: confidence, adaptive: adaptive)
       else
-        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed)
+        ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index: gpu_index)
       end
     ensure
       Vocab.close(vocab) if vocab
@@ -54,17 +54,17 @@ module Citron
       sums.sort_by { |_,ms| -ms }.each { |name,ms| warn "%s %-24s %8.3f ms" % [label,name,ms] }
     end
 
-    def with_groups(groups, active = [], &work)
+    def with_groups(groups, gpu_index, active = [], &work)
       return yield(active) if active.size == groups.size
       graph = groups.fetch(active.size)
       previous = [active.last[1], active.last[0].output] unless active.empty?
-      graph.run(resident: true, previous: previous, readback: active.size+1 == groups.size) do |ctx, arena, device|
+      graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: active.size+1 == groups.size) do |ctx, arena, device|
         warn device if active.empty?
-        with_groups(groups, active + [[graph,ctx,arena]], &work)
+        with_groups(groups, gpu_index, active + [[graph,ctx,arena]], &work)
       end
     end
 
-    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed)
+    def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, gpu_index:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
       graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,prompt_tokens:ids.size-1,prompt_cache_layer:layers-1)
@@ -72,7 +72,7 @@ module Citron
       top_k = sampling.top_k
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, greedy: temp.zero?, candidates: temp.zero? ? 0 : top_k, sampling: sampling)
-      with_groups(graphs) do |active|
+      with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
         gib = 1024.0**3
         warn 'target device arenas %.3f GiB including %.3f GiB of weights, host transfers %.2f MiB' %
@@ -160,14 +160,14 @@ module Citron
       embedding&.close
     end
 
-    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, width:, confidence:, adaptive:)
+    def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, gpu_index:, width:, confidence:, adaptive:)
       temp = sampling.temperature
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps
       candidates = temp.zero? ? 1 : sampling.top_k
-      Qwen4Verifier.open(model,capacity,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
+      Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,candidates:candidates,sampling:sampling,taps:taps,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|
         graph.run(buffers:v.draft_buffers) do |handle|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target input layers #{taps.join(',')}"
           start = clock

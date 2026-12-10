@@ -14,6 +14,10 @@ parser = OptionParser.new do |opts|
   opts.on('--model PATH', 'Target GGUF (first shard)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
   opts.on('--max-output-tokens N', Integer, 'Output token cap (defaults to context size)') { |n| limit = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
+    raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
+    generation_options[:gpu_index] = index
+  end
   opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
   opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft)') { |v| generation_options[:seed] = v }
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }

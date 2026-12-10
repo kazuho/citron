@@ -58,11 +58,10 @@ module Citron
       File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
     end
 
-    def run(resident: false, previous: nil, readback: true, last_prompt_lane: nil)
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, workspace_bytes: workspace_bytes || 0) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0) do |ctx, arena|
         name = Compute.device_name(ctx).to_s
-        raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
         paths.each_with_index do |path,i|

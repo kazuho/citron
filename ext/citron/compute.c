@@ -43,17 +43,22 @@ static Context *context(VALUE value) {
 
 static Compute *gpu(VALUE value) { return context(value)->gpu; }
 
-static VALUE create(VALUE self, VALUE bytes, VALUE shader, VALUE parent, VALUE profile,
-                    VALUE table, VALUE shared, VALUE workspace) {
+static VALUE create(int argc, VALUE *argv, VALUE self) {
+    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index;
+    rb_scan_args(argc, argv, "71", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index);
+    int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
+    if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
     Context *ancestor = NIL_P(parent) ? NULL : context(parent);
     Check_Type(shader, T_STRING);
     Context **slot;
     VALUE result = TypedData_Make_Struct(context_class, Context *, &context_type, slot);
     Context *ctx = *slot = ZALLOC(Context);
     ctx->references = 1;
+    char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citron_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
-                           RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, NUM2INT(profile),
+                           RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
                            NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
+    if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
     ctx->parent = ancestor;
     if (ancestor) ++ancestor->references;
@@ -256,7 +261,7 @@ void citron_init_compute(VALUE citron) {
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
-    rb_define_singleton_method(mod, "create", create, 7);
+    rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
