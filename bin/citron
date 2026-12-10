@@ -12,8 +12,24 @@ server_options = {}
 draft = nil
 generation_options = {}
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen --model PATH [options]"
-  opts.on('--listen', 'Serve the chat UI and OpenAI-compatible HTTP API') { listen = true }
+  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
+  opts.on('--listen [ENDPOINT]', 'Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)') do |endpoint|
+    listen = true
+    if endpoint
+      case endpoint
+      when /\A([0-9]+)\z/
+        host, port = '127.0.0.1', Regexp.last_match[1].to_i
+      when /\A([\w.-]+|\[[^\[\]\s]+\]):([0-9]+)\z/
+        host = Regexp.last_match[1].delete_prefix('[').delete_suffix(']')
+        port = Regexp.last_match[2].to_i
+      else
+        raise OptionParser::InvalidArgument, 'expected PORT or HOST:PORT (use [IPv6]:PORT for IPv6)'
+      end
+      raise OptionParser::InvalidArgument, 'port must be between 1 and 65535' unless port.between?(1, 65535)
+      server_options[:host] = host
+      server_options[:port] = port
+    end
+  end
   opts.on('--model PATH', 'Target GGUF (first shard)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
   opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
@@ -23,11 +39,6 @@ parser = OptionParser.new do |opts|
   opts.on('--draft FILE', 'Generate with a Q8 DFlash2 drafter') { |file| draft = file }
   opts.separator ''
   opts.separator 'Server options (--listen)'
-  opts.on('--host ADDRESS', 'Listen address (default 127.0.0.1)') { |v| server_options[:host] = v }
-  opts.on('--port N', Integer, 'Listen port (default 8080)') do |v|
-    raise OptionParser::InvalidArgument, 'port must be between 1 and 65535' unless v.between?(1, 65535)
-    server_options[:port] = v
-  end
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v

@@ -45,7 +45,8 @@ module Citron
       app = new(path, **options)
       server = app.http(host, port, ui)
       yield server if block_given?
-      warn "Citron chat UI at http://#{host}:#{port}/"
+      url_host = host.include?(':') ? "[#{host}]" : host
+      warn "Citron chat UI at http://#{url_host}:#{port}/"
       server.start
     ensure
       app&.close

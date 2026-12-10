@@ -72,10 +72,10 @@ Set `model` to the first GGUF shard as above. Install the Ruby `webrick` gem if 
 
 ```sh
 rake chat_ui
-bin/citron --listen --model "$model"
+bin/citron --listen 8080 --model "$model"
 ```
 
-Open [the chat UI](http://127.0.0.1:8080/) in a browser. Citron serves the UI assets and runs inference on the selected GPU. Use `--host` and `--port` to change the listener. The default listener is loopback and the API accepts requests without authentication. The server also accepts `--gpu`, `--context-size` (default 256K), and `--draft` for DFlash2.
+Open [the chat UI](http://127.0.0.1:8080/) in a browser. Citron serves the UI assets and runs inference on the selected GPU. A port alone binds to IPv4 loopback. To choose the address, use `--listen HOST:PORT` or `--listen '[::1]:8080'` for IPv6 loopback. Bare `--listen` defaults to `127.0.0.1:8080`. The API accepts requests without authentication. The server also accepts `--gpu`, `--context-size` (default 256K), and `--draft` for DFlash2.
 
 Point an OpenAI-compatible client at `http://127.0.0.1:8080/v1` and use the model ID returned by `GET /v1/models`. The OpenAI Python client can discover the model and stream a response.
 
