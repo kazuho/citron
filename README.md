@@ -15,19 +15,27 @@ Use `ruby -Ilib -rcitron` to load the runtime from Ruby. If the Ruby development
 
 ## Generate with Qwen4
 
-Citron automatically selects the first Radeon RX 7900 XTX visible to Vulkan. To choose between cards, use `--gpu INDEX` with the zero-based GPU number from `vulkaninfo --summary`.
+Download two files from the [ISTA-DASLab Qwen4 GGUF repository on Hugging Face](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and save them in the same directory with the filenames shown below.
 
-Keep both GGUF shards together and pass the first shard with `--model`. Citron reads the prompt from standard input. The context defaults to 262,144 tokens. Use `--context-size N` to change it. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context. The following command uses greedy decoding on a short document.
+| Download | Save as |
+| --- | --- |
+| [IQ3_XXS model (15.5 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` |
+| [Shared Q8_0 n-gram table (21.8 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` |
+
+Set `model` to the path of the first shard. Citron finds the second shard by its matching filename and reads the prompt from stdin. Run this example from the Citron checkout.
 
 ```sh
-qwen4=~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-bin/citron --model "$qwen4" < examples/summary-prompt.txt
+bin/citron --model "$model" < examples/summary-prompt.txt
 ```
+
+Citron automatically selects the first Radeon RX 7900 XTX visible to Vulkan. To choose between cards, use `--gpu INDEX` with the zero-based GPU number from `vulkaninfo --summary`.
+
+The context defaults to 262,144 tokens. Use `--context-size N` to change it. The optional `--max-output-tokens N` defaults to the context size. Generation stops at the end token, the output limit, or when the prompt and generated tokens fill the context.
 
 Use `--reasoning off|low|high|xhigh` to select the Qwen4 reasoning effort. Pass a plain user message or a formatted conversation ending at the assistant generation prefix or a completed turn. Citron adds the model’s effort instruction and opens or closes the thinking prefix accordingly. Omit `--reasoning` to pass stdin verbatim, as `citron-bench` does for its frozen prompts.
 
 ```sh
-printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 --model "$qwen4" --max-output-tokens 256
+printf '%s' 'What is the purpose of HTTP caching?' | bin/citron --reasoning off --temperature 0.7 --model "$model" --max-output-tokens 256
 ```
 
 | Reasoning | `--top-p` | `--top-k` | `--min-p` | `--presence-penalty` | `--repetition-penalty` |
@@ -46,7 +54,7 @@ With Q8 DFlash2, IQ3_XXS processed a 262,072-token input at a peak of 17.357 GiB
 Citron accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target feature buffers and the packed Q8_0 or Q6_K vocabulary projection on the same Vulkan device. It gathers anchor embeddings from the target file. Prepared Q8 drafts also work. Set `draft_gguf` to the Q8_0 drafter with BF16 selector tables.
 
 ```sh
-bin/citron --temperature 0 --draft "$draft_gguf" --model "$qwen4" --max-output-tokens 256 < examples/summary-prompt.txt
+bin/citron --temperature 0 --draft "$draft_gguf" --model "$model" --max-output-tokens 256 < examples/summary-prompt.txt
 ```
 
 Use `--seed N` for reproducible sampling. The default is 1 for ordinary generation and 42 for DFlash2 and benchmarks. Both decoders report prompt tokens, elapsed time, and input tokens/s on stderr after generation.
@@ -60,7 +68,7 @@ On the RX 7900 XTX, ordinary Qwen4 generation uses 16.486 GiB of target arenas a
 `bin/citron-bench` runs matched workloads through Citron, llama.cpp or Strata. For example, benchmark ordinary Citron generation with a prompt from the checkout.
 
 ```sh
-bin/citron-bench ordinary --model "$qwen4" --prompt examples/summary-prompt.txt --limit 96
+bin/citron-bench ordinary --model "$model" --prompt examples/summary-prompt.txt --limit 96
 ```
 
 Run `rake test` for the Ruby extension checks. `rake diagnostics` builds the extra Vulkan shaders for GPU checks, memory benchmarks and experimental expert schedules under `diagnostics/`. `rake reference` builds the optional llama.cpp Vulkan comparison tools. Set `LLAMA_BUILD` to reuse an existing comparison build. Only the optional compute-unit benchmark, built with `rake hip`, requires HIP.
@@ -68,7 +76,7 @@ Run `rake test` for the Ruby extension checks. `rake diagnostics` builds the ext
 ```sh
 rake diagnostics
 diagnostics/check-qwen4-selection
-diagnostics/check-tile-matvec "$qwen4"
+diagnostics/check-tile-matvec "$model"
 ```
 
 ## Environment variables
