@@ -87,6 +87,8 @@ Hamaguri accepts the Q8_0 DFlash2 GGUF directly. The drafter reads five target f
 bin/bench-qwen4 dflash --model "$qwen4" --draft "$draft_gguf" --prompt python
 ```
 
+Greedy DFlash2 uses adaptive verification by default. Use `--dflash2 cutoff` for confidence-cutoff drafting or `--dflash2 off` for ordinary generation. Sampled DFlash2 uses the cutoff policy. [Verification policies and benchmarks](examples/qwen4-benchmarks.md#adaptive-dflash2-verification-length)
+
 On the RX 7900 XTX, ordinary Qwen4 generation uses 16.486 GiB of target arenas at a 262,144-token Q8 K/V capacity, including 13.060 GiB of packed weights. On the 53,145-token RFC and H2O code prompt Hamaguri reached 2,871 input and 143.16 emitted tokens/s. On the same card and checkpoint, llama.cpp Vulkan reached 1,881 and 81.79 at its defaults, and 2,472 and 81.45 with an 8,192-token batch. An earlier BF16 DFlash2 comparison measured 2,737 and 207.81 for Hamaguri, and 1,784 and 64.58 for llama.cpp. On the 65k greedy English prompt, ordinary Hamaguri reached 3,035 input tokens/s and the local Strata build reached 5,560 using the same IQ3 source checkpoint with compatibility conversions. [Matched workloads and verification checks](examples/qwen4-benchmarks.md#same-card-comparison-with-llamacpp-vulkan)
 
 ```sh

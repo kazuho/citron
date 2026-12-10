@@ -23,8 +23,8 @@ begin
   abort 'width must be 2, 4 or 8' unless [2,4,8].include?(width)
   confidence = Float(ENV.fetch('HAMAGURI_DRAFT_CONFIDENCE',0.35))
   abort 'confidence must be between 0 and 1' unless confidence.between?(0,1)
-  adaptive = d::AdaptiveWindow.new if ENV['HAMAGURI_ADAPTIVE_WINDOW']=='1'
-  abort 'adaptive window experiment requires greedy generation' if adaptive && !temp.zero?
+  adaptive = d::AdaptiveWindow.new if ENV.fetch('HAMAGURI_ADAPTIVE_WINDOW',temp.zero? ? '1' : '0')=='1'
+  abort 'adaptive verification requires greedy generation' if adaptive && !temp.zero?
   seed = Integer(ENV.fetch('HAMAGURI_SEED',42))
   rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
   graph = Hamaguri::DraftGraph.new(draft,width,target:model)

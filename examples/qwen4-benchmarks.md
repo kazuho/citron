@@ -88,7 +88,9 @@ The matrix kernel narrows its multiply operands to FP16 and accumulates in FP32.
 
 ### Adaptive DFlash2 verification length
 
-`bin/bench-qwen4 dflash --adaptive-window --prompt python --trial 1` enables the greedy experiment. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
+To reproduce earlier greedy DFlash2 measurements in this document, select `--dflash2 cutoff`.
+
+`bin/bench-qwen4 dflash --prompt python --trial 1` uses adaptive verification by default for greedy generation. For an explicit selection use `--dflash2 adaptive`, `--dflash2 cutoff` or `--dflash2 off` in place of the positional mode. The direct `bin/qwen4-dflash2` runner accepts `HAMAGURI_ADAPTIVE_WINDOW=0` to select the cutoff policy. Sampled DFlash2 defaults to cutoff. The drafter computes its usual eight-position block once. Each candidate prefix earns one token for the anchor plus one for each consecutive correct proposal. The controller estimates that yield by multiplying conditional acceptance probabilities along the proposed path, then divides by the measured cost of a complete round at that width. It verifies the prefix with the highest estimated tokens per second.
 
 The first 12 rounds use the baseline confidence cutoff of 0.35. The controller calibrates forecast confidence in eight bins, with six prior observations weighted by forecast confidence and a 0.97 decay per round. It updates acceptance only through the first rejected proposal. Timing estimates start from the earlier Q4 width replay and update from the current request. The policy can extend a prefix past the first low-confidence token or shorten one that passed the cutoff. It allocates no additional GPU buffers.
 
@@ -107,7 +109,7 @@ The held-out comparison used frozen trials one and two for both English and Pyth
 
 Each adaptive answer matched its baseline byte for byte. Across the eight pairs, time for the 2,040 tokens after first emission fell from 11.558 to 11.120 seconds, a 3.94% increase in aggregate TG. The target checked 2,845 proposals in 719 rounds with adaptation and 3,207 in 718 rounds at the default cutoff. Most of the 65k-input request time was prefill; total time from readiness through final emission was 146.75 seconds across the eight baseline runs and 146.28 seconds across the adaptive runs.
 
-Repeating trial one in the opposite order gave +3.3% on Q4 English, +3.2% on Q4 Python, −1.1% on IQ3 English, and +2.5% on IQ3 Python. Aggregate TG across those four pairs improved 2.0%, and every answer again matched its initial baseline. The controller remains opt-in. These timings cover greedy single-sequence decode at 64k context on this card.
+Repeating trial one in the opposite order gave +3.3% on Q4 English, +3.2% on Q4 Python, −1.1% on IQ3 English, and +2.5% on IQ3 Python. Aggregate TG across those four pairs improved 2.0%, and every answer again matched its initial baseline. These timings cover greedy single-sequence decode at 64k context on this card.
 
 ## Native DFlash2 on the RX 7900 XTX
 

@@ -84,6 +84,7 @@ options = { model: File.expand_path('~/tmp/models/Qwen4-GSQ-RCO/Qwen4-35B-A3B-GS
             prompt: 'rfc-code', trial: 0 }
 parser = OptionParser.new do |o|
   o.banner = 'Usage: bin/bench-qwen4 ordinary|llama|dflash|llama-dflash|strata-target|strata-dflash|verify|routes [options], or bin/bench-qwen4 memory [--cu-split | --wave32 --defer-neighbors]'
+  o.separator '       bin/bench-qwen4 --dflash2 off|cutoff|adaptive [options]'
   o.separator '  ordinary and dflash generate a response. verify checks accepted prefixes against scalar logits.'
   o.separator '  routes captures real router assignments and replays one layer across workgroup and subgroup sizes.'
   o.on('--fetch', 'With routes, time compact expert reads in a single dispatch per router row') { options[:fetch] = true }
@@ -109,7 +110,8 @@ parser = OptionParser.new do |o|
   o.on('--profile MODE', %w[full last decode weights gate-replay draft] + ('2'..'8').to_a, 'Ordinary: full or last prefill batch, decode, per-weight timings, or immediate gate-replay. DFlash2: full prefill or draft GPU timings. Strata: full prefill timing. Verifier: 2 through 8 rows') { |v| options[:profile] = v }
   o.on('--fixed-window N', %w[1 8], 'Time eight-row DFlash2 rounds, or one row with the Strata drafter resident') { |v| options[:fixed_window] = v }
   o.on('--draft-width N', %w[2 4 8], 'Hamaguri DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
-  o.on('--adaptive-window', 'Choose the greedy verification length using confidence, acceptance and measured round cost') { options[:adaptive] = true }
+  o.on('--dflash2 POLICY', %w[off cutoff adaptive], 'Hamaguri generation: off (ordinary), cutoff, or adaptive (greedy)') { |v| options[:dflash2] = v }
+  o.on('--adaptive-window', 'Alias for --dflash2 adaptive') { options[:dflash2] = 'adaptive' }
   o.on('--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
@@ -122,6 +124,11 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
 mode = ARGV.shift
+if (policy = options[:dflash2])
+  generator = policy == 'off' ? 'ordinary' : 'dflash'
+  abort "--dflash2 #{policy} selects #{generator}, incompatible with #{mode}" if mode && mode != generator
+  mode = generator
+end
 abort parser.to_s unless %w[ordinary llama dflash llama-dflash strata-target strata-dflash verify routes].include?(mode) && ARGV.empty?
 abort '--fetch requires routes' if options[:fetch] && mode != 'routes'
 abort '--fetch-threads requires --fetch' if options[:fetch_threads] && !options[:fetch]
@@ -142,7 +149,7 @@ abort '--fixed-window requires dflash or strata-dflash with an eight-row draft' 
 abort '--fixed-window 1 requires strata-dflash' if options[:fixed_window] == '1' && mode != 'strata-dflash'
 abort '--strata-bin requires strata-target or strata-dflash' if options[:strata_bin] && !%w[strata-target strata-dflash].include?(mode)
 abort '--draft-width requires dflash' if options[:draft_width] && mode != 'dflash'
-abort '--adaptive-window requires dflash without --fixed-window' if options[:adaptive] && (mode != 'dflash' || options[:fixed_window])
+abort '--dflash2 adaptive conflicts with --fixed-window' if policy == 'adaptive' && options[:fixed_window]
 abort '--draft requires dflash or llama-dflash' if options[:draft] && !%w[dflash llama-dflash].include?(mode)
 abort '--limit applies to generation commands' if options[:limit] && %w[verify routes].include?(mode)
 prompt = case name
@@ -206,9 +213,11 @@ end
 if mode == 'dflash' && options[:fixed_window]
   env['HAMAGURI_DRAFT_CONFIDENCE'] = '0'
   env['HAMAGURI_VERIFY_WIDTH'] = '8'
+  env['HAMAGURI_ADAPTIVE_WINDOW'] = '0'
+elsif mode == 'dflash' && policy
+  env['HAMAGURI_ADAPTIVE_WINDOW'] = policy == 'adaptive' ? '1' : '0'
 end
 env['HAMAGURI_VERIFY_WIDTH'] = options[:draft_width] if options[:draft_width]
-env['HAMAGURI_ADAPTIVE_WINDOW'] = '1' if options[:adaptive]
 env['HAMAGURI_PREFILL_BATCH'] = options[:batch].to_s if options[:batch]
 default_limit = { 'english' => 256, 'python' => 256, 'rfc-prose' => 2048 }.fetch(name,512)
 limit = options.fetch(:limit,default_limit)
@@ -333,4 +342,4 @@ if options[:expect]
   puts "Output matches #{options[:expect]}"
 end
 log = %w[verify routes].include?(mode) ? base+'.txt' : base+'.log'
-File.foreach(log) { |line| puts line if line.start_with?('strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
+File.foreach(log) { |line| puts line if line.start_with?('adaptive window:', 'strata prefill timing:', 'prefill GPU ', 'draft GPU ', 'llama.cpp timings','segment ','fetch ') || line.include?('eval time =') || line.match?(/^(first token|decode |speculation +[0-9]|dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens|\d+ accepted-prefix cases|ordinary scalar step)/) }
