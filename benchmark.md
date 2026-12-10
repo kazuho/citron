@@ -35,7 +35,7 @@ Both prompts ask for the same three codes from inventory records, then request e
 
 ## Reproduce the IQ3_XXS results
 
-Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#generate-with-qwen4). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The README uses Strata’s frozen 65,024-token trial-zero prompts in the default 262,144-token window. Run each mode sequentially. The `english` and `python` presets use greedy decoding, a 256-token output limit and the automatic prefill batch.
+Build Citron and download the two IQ3_XXS model shards as described in the [README](README.md#build). From the repository root, set `model` to the first shard and `draft_gguf` to the Q8_0 DFlash2 drafter. The README uses Strata’s frozen 65,024-token trial-zero prompts in the default 262,144-token window. Run each mode sequentially. The `english` and `python` presets use greedy decoding, a 256-token output limit and the automatic prefill batch.
 
 ```sh
 prompts=https://raw.githubusercontent.com/nicejunjie/Strata-rdna3/5a2a4d30fcc0d6b32a9b3982a8e0b7393fe77860/benchmarks/prompts/Qwen4
