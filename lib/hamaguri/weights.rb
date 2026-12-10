@@ -12,7 +12,7 @@ module Hamaguri
     extern 'void *hm_map_weights(int,size_t)'
     extern 'void hm_unmap_weights(void *,size_t)'
     extern 'void hm_ple_rows(void *,size_t,void *,size_t,void *,void *,void *,size_t,unsigned int,void *)'
-    extern 'int hm_gather_rows(void *,int,int,unsigned int,void *,int,int,void *)'
+    extern 'int hm_gather_rows(void *,int,int,unsigned int,void *,int,int,void *,int)'
     extern 'size_t ggml_row_size(int, int64_t)'
     extern 'void ggml_bf16_to_fp32_row(void *, void *, int64_t)'
     extern 'void ggml_fp32_to_fp16_row(void *, void *, int64_t)'
@@ -83,10 +83,10 @@ module Hamaguri
         gather_packed(ids.pack('L*'),copies,&output)
       end
 
-      def gather_packed(ids,copies=1)
+      def gather_packed(ids,copies=1,prefetch:false)
         bytes = ids.bytesize*copies*@cols
         data = block_given? ? yield(bytes) : "\0" * bytes
-        status = Weights.hm_gather_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,copies,data)
+        status = Weights.hm_gather_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,copies,data,prefetch ? 1 : 0)
         raise RangeError, 'invalid embedding row or type' unless status.zero?
         data
       end

@@ -887,9 +887,11 @@ module Hamaguri
     def write_inputs(active,ids)
       packed,rows = ple_rows(ids)
       graph,_,arena = active.first
-      @main.gather_packed(packed,@copies) { |bytes| arena.pointer(graph.input*4,bytes) }
+      # A decode window can touch sixteen unrelated PLE rows per token.
+      prefetch = ids.size <= 8
+      @main.gather_packed(packed,@copies,prefetch:prefetch) { |bytes| arena.pointer(graph.input*4,bytes) }
       active.each do |g,_,dst|
-        @shard.gather_packed(rows) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+        @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
     end
 

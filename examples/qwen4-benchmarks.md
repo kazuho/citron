@@ -55,6 +55,16 @@ GPU timestamps over the same 20 eight-position windows put pooled-key scoring at
 
 A fresh-process repeat on frozen Q4 Python trial one measured host input gathering separately from the GPU submission and wait. Both runs returned identical text in 72 rounds. The first gather incurred 1,083 major page faults, read 136,097,792 bytes from storage and took 287 ms. The repeat incurred zero major faults, read zero bytes and took 27 ms. GPU submission and wait took 1,218 and 1,160 ms respectively. TG rose from 148.76 to 184.36. The additional host time accounted for about 79% of the generation-time difference on this pair. These are file-backed input embeddings, including the host PLE table. The earlier 117.90 TG run did not record page faults.
 
+The input gather now issues Linux read-ahead advice for the exact rows in a short block before dequantizing them. This lets storage service multiple pending reads. The model layout and GPU allocations stay the same. A controlled Q4 trial-zero run used the real checkpoint and prompt, ran prefill normally, and replaced only the PLE file mapping for generation with a private sparse file containing byte-identical pages for the recorded windows. Each process started with those pages cold. All 70 rounds, their commit lengths and all 256 output tokens matched ordinary production generation.
+
+| Q4 Python DFlash2, batch 4,096 | Storage read during input gather | Major faults during gather | Total gather time | TG |
+|---|---:|---:|---:|---:|
+| Cold PLE pages, demand reads | 23,724,032 bytes | 5,487 | 691 ms | 120.35 |
+| Cold PLE pages, block read-ahead | 23,724,032 bytes | 0 | 74 ms | 186.92 |
+| Original model files, warm gather, block read-ahead | 0 bytes | 0 | 28 ms | 194.19 |
+
+An independent host-only replay gathered the PLE rows from the earlier 59-round trace in alternating order with read-ahead off, on, on and off. Dropping only the private test file's cached pages before each pair yielded 473–480 ms for cold demand reads and 41 ms for cold block read-ahead. Warm gathers took 12–17 ms, and all eight output digests matched.
+
 ## Native DFlash2 on the RX 7900 XTX
 
 Hamaguri uses a Q8_0 drafter with BF16 selector tables. It records the five-layer drafter, the 2,048-position F16 sliding K/V cache, and the learned top-16 selector in Vulkan. It queues accepted-feature injection and the next forecast together. The verifier and drafter share the five tapped feature buffers and the target’s packed vocabulary head. The GPU reads the two sparse selector embedding tables from 242.50 MiB of host-visible memory. The mask embeddings stay on device, and Ruby gathers one anchor embedding per forecast.
