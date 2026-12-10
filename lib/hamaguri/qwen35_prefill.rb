@@ -74,7 +74,9 @@ module Hamaguri
     end
 
     def schedule_prompt_attention(groups, args, heads, merge)
-      if @matrix_partials.key?(args[3])
+      # Matrix attention consumes complete groups of 16 prompt rows. Verification
+      # reuses the same arena for shorter windows through the tiled attention path.
+      if @batch % 16 == 0 && @matrix_partials.key?(args[3])
         schedule_matrix_attention(args, merge)
         return
       end

@@ -110,8 +110,6 @@ module Hamaguri
       super
     end
 
-    def matrix_prompt_enabled? = false
-
     def build_prompt_schedule
       max_batch = @batch
       raise 'verifier needs storage for at least eight rows' if max_batch < 8
