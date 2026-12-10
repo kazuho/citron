@@ -144,6 +144,35 @@ For Hamaguri at 512, GPU timestamps cover 64,512 tokens in complete batches and 
 
 Use `bin/bench-qwen4 dflash --model "$q4" --batch 512 --prompt python --profile full` for the Hamaguri shader timings and the corresponding `strata-dflash` command with `--batch 8192` for upstream timings. Set `STRATA_PREFILL_CPU_SHARE=0` to repeat the 512-token GPU-only Strata control.
 
+### One model-wide prefill workspace on the 7900 XTX
+
+The `experiment/shared-prefill-workspace` branch at `875ecf9` shares one Vulkan scratch allocation across the 40 layers. The compact weights and the 65,536-position KV cache remain resident. At width 1,024 the target layout shrank from 23.79 to 22.60 GiB. At 8,192 it used 23.64 GiB, including 1,102 MiB of shared scratch, plus 0.29 GiB for the Q8 drafter. These are allocation sizes. The 8,192-token configuration completed both ordinary and DFlash2 generation on the card.
+
+Each row below is one uninstrumented run of Python trial zero with the same 65,024 input tokens and a limit of 256 emitted tokens. First-token timing starts at model readiness.
+
+| Engine and layout | Batch width | Time to first token | Effective input tok/s | Emitted tok/s |
+|---|---:|---:|---:|---:|
+| Hamaguri DFlash2, production | 512 | 21.802 s | 2,982 | 250.91 |
+| Hamaguri DFlash2, production layout on experiment branch | 512 | 21.648 s | 3,004 | 247.05 |
+| Hamaguri DFlash2, shared | 1,024 | 24.230 s | 2,684 | 181.49 |
+| Hamaguri DFlash2, shared | 2,048 | 24.135 s | 2,694 | 180.75 |
+| Hamaguri DFlash2, shared | 4,096 | 23.701 s | 2,744 | 179.41 |
+| Hamaguri DFlash2, shared | 8,192 | 23.830 s | 2,729 | 167.20 |
+| Hamaguri ordinary, shared | 8,192 | 23.842 s | 2,727 | 101.00 |
+| Upstream Strata DFlash2 | 8,192 | 15.140 s | 4,295 | 120.08 |
+
+All four shared-workspace DFlash2 runs returned byte-identical text, including the three codes requested in the prompt. Ordinary greedy decoding at width 8,192 reproduced all 256 emitted tokens. The wide answer first differed from the production answer at byte 175. Production DFlash2 needed 59 rounds, compared with 73 for the wide answer, so the decode rates also reflect differences in the generated sequence.
+
+An intermediate GPU trace compared complete batches only, covering 64,512 tokens at 512 and 57,344 at 8,192. Routed gate/up and down projections fell from 75.7 to 60.3 microseconds per input token. Sparse attention's value accumulation rose from 27.6 to 47.8 microseconds. The three dense panel projections together moved from 85.3 to 83.0 microseconds. The value-accumulation regression alone exceeded the routed-projection saving. These timings exclude the final partial batch and predate the final wide shader changes. They identify two expensive paths but do not assign the entire difference from Strata to either one.
+
+Layer replay on the first 8,192 real prompt embeddings compared one wide dispatch with sixteen 512-token dispatches. Layers 0, 2, 4 and 20 reproduced every output row bit for bit given the same input. In a staged replay of layer 1, the normalized input matched and the BF16 `ple_key` projection differed by up to 4.77e-7 in the first differing row. The replay establishes a batch-sensitive arithmetic difference. Its contribution to the later greedy-token divergence is unresolved.
+
+```sh
+bin/bench-qwen4 ordinary --model "$q4" --batch 8192 --prompt python --limit 256 --label wide-target
+bin/bench-qwen4 dflash --model "$q4" --batch 8192 --prompt python --limit 256 \
+    --label wide-dflash --expect build/iterate/wide-target.txt
+```
+
 ## Same-card comparison with llama.cpp Vulkan
 
 Both engines used the GSQ-RCO-IQ3_XXS target and Q8 K/V on one RX 7900 XTX. Each run started a fresh process with an empty prompt cache. The RFC used a 262,144-token context, temperature 1, top-k 20, top-p 0.95 and seed 42. The English and Python rows below are greedy trial zero at a 65,536-token allocation, with 256 generated tokens. Hamaguri used its default prefill widths of 768 for ordinary generation and 512 for verification. The first table uses llama.cpp’s defaults of 2,048 logical and 512 physical batch slots. The local llama.cpp revision was `7258196bf`. Its completion executable ran ordinary generation. Its server handled DFlash2 through a private Unix socket. Both engines used the same prepared draft for each speculative comparison, BF16 for the RFC and Q8_0 for English and Python.
