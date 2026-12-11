@@ -1,4 +1,7 @@
 #version 460
+#ifdef COMPACT_BACKBONE
+#extension GL_EXT_integer_dot_product : require
+#endif
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -15,6 +18,10 @@ layout(local_size_x=2*TILE) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
 layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+#ifdef COMPACT_BACKBONE
+#include "tile_dot.glsl"
+layout(constant_id=0) const uint format=44;
+#endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TILE*36], b_tile[TILE*36];
 #include "qwen4_matrix_half.glsl"
@@ -35,12 +42,24 @@ void main() {
 #else
         uint wr=row+r;
 #endif
+#ifdef COMPACT_BACKBONE
+        uint fmt=(format&255)-32;
+        bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
+        QuantBlock quant;
+        load_quant_block(p.a,fmt,wr*blocks+kb,quant);
+#else
         uint wi=wr*blocks+kb,tile=p.a+(wi/32)*272,wl=wi%32;
+        float ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
+#endif
         uint q=p.qx+((token+r)*blocks+kb)*10;
         float xs=uintBitsToFloat(w[q]);
-        float ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
         [[unroll]] for(uint j=0;j<8;j++) {
+#ifdef COMPACT_BACKBONE
+            float ws=asymmetric ? quant.factors.x : fmt==G_Q6 ? quant.factors[j/4] : quant.d;
+            uvec2 b=scaled_bytes(quant.codes[j],!asymmetric,ws,asymmetric ? quant.factors.y : 0.0);
+#else
             uvec2 b=scaled_bytes(private_words[tile+wl+32*j],true,ws,0);
+#endif
             uint at=r*36+(tid%2)*16+j*2;
             uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
             a_tile[at]=a.x; a_tile[at+1]=a.y;

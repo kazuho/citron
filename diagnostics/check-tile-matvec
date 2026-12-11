@@ -146,3 +146,45 @@ if t&.type == 'Q8_0' && t.dims == [8192,260]
     puts 'packed mixer matched the staged projection, SiLU and Q8 preparation byte for byte'
   end
 end
+
+# Compare one matrix tile per supported quant and input width with the existing
+# packed-dot projection. Zero one token to exercise the zero-scale path too.
+tensors = model.tensors.values.select do |tensor|
+  tensor.name.start_with?('blk.') && tensor.dims.size == 2 &&
+    [2048, 4096].include?(tensor.dims.first) && tensor.dims.last >= 2048 &&
+    Citron::Qwen4::BACKBONE_MATRIX_FORMATS.include?(Citron::Qwen4::TILES.dig(tensor.type, 0))
+end
+tensors.uniq { |t| [t.type, t.dims.first] }.each do |tensor|
+  cols = tensor.dims.first
+  rows = tokens = 128
+  weight_bytes = rows * weights.row_size(tensor)
+  qx = weight_bytes / 4
+  reference = qx + tokens * (cols / 32) * 10
+  matrix = reference + tokens * rows
+  format = Citron::Qwen4::TILES.fetch(tensor.type).first
+  vk.open((matrix + tokens * rows) * 4, File.join(build, 'prepare.spv')) do |ctx, arena|
+    packed = File.binread(File.join(build, 'qwen4_projection_prompt.spv'))
+    tiled = File.binread(File.join(build, 'qwen4_backbone_wmma.spv'))
+    variant = [format, 0].pack('L2')
+    vk.check(vk.add_variant(ctx, packed, packed.bytesize, 2, variant))
+    vk.check(vk.add_wave32_variant(ctx, tiled, tiled.bytesize, 2, variant))
+    raw = File.open(model.path, 'rb') { |io| io.pread(weight_bytes, tensor.offset) }
+    type = Citron::GGUF::TYPES.index(tensor.type)
+    abort 'invalid backbone weight tile' unless weights.compact_tiles(type, raw, arena, cols, rows).zero?
+    inputs = Array.new(tokens * (cols / 32)) do |i|
+      codes = rng.bytes(32)
+      [i < cols / 32 ? 0.0 : rng.rand * 0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
+    end.join
+    arena[qx * 4, inputs.bytesize] = inputs
+    params = [0, qx, reference, cols, 0, 0, 0, 0, 0, rows] + [0] * 6
+    vk.record_grid(ctx, 1, params.pack('L16'), rows / 8, tokens / 16, 1)
+    params[2] = matrix
+    vk.record_grid(ctx, 2, params.pack('L16'), 1, 1, 1)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    a, b = [reference, matrix].map { |offset| arena[offset * 4, rows * tokens * 4].unpack('e*') }
+    error = Math.sqrt(a.zip(b).sum { |x, y| (x - y)**2 } / a.sum { |x| x*x })
+    abort "#{tensor.name}: matrix relative L2 #{error}" unless error < 0.001 && b.first(rows).all?(&:zero?)
+    puts "#{tensor.type} x #{cols} backbone matrix relative L2 #{error}"
+  end
+end

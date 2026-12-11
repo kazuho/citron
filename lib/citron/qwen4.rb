@@ -13,6 +13,7 @@ module Citron
     end.freeze
     WMMA_EXPERT_TYPES = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].freeze
     WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| TILES.fetch(type).first }.freeze
+    BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
@@ -144,7 +145,7 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -462,6 +463,12 @@ module Citron
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
+          return
+        end
+        if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
+           [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
+          tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
+          @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
           return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
