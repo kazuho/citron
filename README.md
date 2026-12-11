@@ -85,7 +85,7 @@ echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 
 ## Frequently Asked Questions
 
-### Any plan to support other video cards?
+### Any plan to support other models or video cards?
 
 No. But you can fork the repository and have an AI agent adjust the code.
 
