@@ -214,12 +214,12 @@ stride = heads*(tiles*18+4*257)
 scratch = take.call(tokens*stride)
 matrix_stride = heads*splits*258
 partials = take.call(tokens*matrix_stride)
-out, reference = 2.times.map { take.call(tokens*heads*256) }
+out, gated, reference = 3.times.map { take.call(tokens*heads*256) }
 shader = ->(name) { File.expand_path("../build/#{name}.spv",__dir__) }
 vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
-  %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end].each do |name|
+  %w[qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_matrix_end qwen4_sparse_gated].each do |name|
     code = File.binread(shader.call(name))
-    status = name=='qwen4_sparse_matrix' ? vk.add_matrix_kernel(ctx,code,code.size,0) : vk.add_kernel(ctx,code,code.size)
+    status = %w[qwen4_sparse_matrix qwen4_sparse_gated].include?(name) ? vk.add_matrix_kernel(ctx,code,code.size,0) : vk.add_kernel(ctx,code,code.size)
     vk.check(status)
   end
   [q,gate].zip([tokens*heads*256,tokens*heads*512]).each do |addr,n|
@@ -246,13 +246,17 @@ vk.open(words*4,shader.call('qwen4_sparse_qk')) do |ctx,arena|
   grid.call(2,[scratch+heads*tiles*18,gate,reference,stride,0,heads],heads,tokens,1)
   grid.call(3,[q,k,v,partials,last,selected,splits,heads,kvheads,513,matrix_stride,0],splits,tokens,kvheads)
   grid.call(4,[partials,gate,out,last,matrix_stride,0,heads,splits],heads,tokens,1)
+  grid.call(5,[q,k,v,gated,last,selected,gate,heads,kvheads,513],1,tokens,kvheads)
   vk.check(vk.finish(ctx))
   vk.check(vk.run(ctx))
-  actual, expected = [out,reference].map { |addr| arena[addr*4,tokens*heads*1024].unpack('e*') }
-  errors = actual.zip(expected).map { |a,b| (a-b).abs }
-  abort 'nonfinite sparse attention result' unless errors.all?(&:finite?)
-  abort "sparse attention max error #{errors.max}" if errors.max>0.002
-  puts "sparse matrix attention matched FP32 within %.6g across %d outputs at nine selection lengths" % [errors.max,errors.size]
+  expected = arena[reference*4,tokens*heads*1024].unpack('e*')
+  {split: out, gated: gated}.each do |name,addr|
+    actual = arena[addr*4,tokens*heads*1024].unpack('e*')
+    errors = actual.zip(expected).map { |a,b| (a-b).abs }
+    abort "nonfinite #{name} attention result" unless errors.all?(&:finite?)
+    abort "#{name} attention max error #{errors.max}" if errors.max>0.002
+    puts "#{name} attention matched FP32 within %.6g across %d outputs at nine selection lengths" % [errors.max,errors.size]
+  end
 end
 
 # Score a partial matrix tile spanning the first selected pool. A short grid

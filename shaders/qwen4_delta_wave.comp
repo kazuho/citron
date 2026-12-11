@@ -2,54 +2,53 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=32) in;
-layout(binding=0,std430) buffer Arena {uint w[];};
-layout(push_constant) uniform Params {uint x,coefficients,state,result,kh,vh,batch,position,saved;} p;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved; } p;
 float readf(uint i) { return uintBitsToFloat(w[i]); }
-vec4 read_state(uint i) { return vec4(readf(i),readf(i+128),readf(i+32),readf(i+160)); }
-// Each half of x holds two value channels. Fold virtual lanes 32 apart
-// first to preserve the 64-lane kernel's summation tree in a single wave.
-vec2 reduce(vec4 x) {
-    vec2 v=x.xy+x.zw;
-    [[unroll]] for(uint step=16;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
+vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); }
+
+// A half-wave owns a complete value channel. Fold the contributions 32 and
+// 16 lanes apart locally, in the same order as the scalar recurrence.
+float reduce(vec4 x) {
+    float v=(x.x+x.z)+(x.y+x.w);
+    [[unroll]] for(uint step=8;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
     return v;
 }
 void main() {
-    uint lane=gl_LocalInvocationIndex,row=gl_WorkGroupID.x*2,head=row/128,state=p.state+row*128+lane;
-    precise vec4 s0=read_state(state),s1=read_state(state+64);
+    uint lane=gl_LocalInvocationIndex%16, row=gl_WorkGroupID.x*2+gl_LocalInvocationIndex/16;
+    uint head=row/128, state=p.state+row*128+lane;
+    precise vec4 s0=load4(state), s1=load4(state+64);
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
     const uint CHUNK=4;
     for(uint group=0;group<valid;group+=CHUNK) {
-        vec4 keys[CHUNK],queries[CHUNK],coeff[CHUNK];
-        vec2 values[CHUNK];
+        vec4 keys0[CHUNK], keys1[CHUNK], queries0[CHUNK], queries1[CHUNK], coeff[CHUNK];
+        float values[CHUNK];
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
-            uint t=min(valid-1,group+i),base=p.x+t*128*(2*p.kh+p.vh);
-            uint q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
-            uint c=p.coefficients+4*(t*p.vh+head),v=base+256*p.kh+row;
-            keys[i]=vec4(readf(k),readf(k+32),readf(k+64),readf(k+96));
-            queries[i]=vec4(readf(q),readf(q+32),readf(q+64),readf(q+96));
+            uint t=min(valid-1,group+i), base=p.x+t*128*(2*p.kh+p.vh);
+            uint q=base+(head%p.kh)*128+lane, k=q+128*p.kh;
+            uint c=p.coefficients+4*(t*p.vh+head);
+            keys0[i]=load4(k); keys1[i]=load4(k+64);
+            queries0[i]=load4(q); queries1[i]=load4(q+64);
             coeff[i]=vec4(readf(c),readf(c+1),readf(c+2),readf(c+3));
-            values[i]=vec2(readf(v),readf(v+1));
+            values[i]=readf(base+256*p.kh+row);
         }
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
             if(group+i>=valid) break;
-            vec4 k=keys[i],q=queries[i],c=coeff[i];
-            precise vec4 d0=s0*c.z,d1=s1*c.z;
-            precise vec4 pred=d0*k.xxyy*c.y;
-            pred=fma(d1*k.zzww,vec4(c.y),pred);
-            vec2 err=(values[i]-reduce(pred))*c.w;
-            s0=fma(err.xyxy*k.xxyy,vec4(c.y),d0);
-            s1=fma(err.xyxy*k.zzww,vec4(c.y),d1);
-            precise vec4 proj=s0*q.xxyy*c.x;
-            proj=fma(s1*q.zzww,vec4(c.x),proj);
-            vec2 y=reduce(proj);
-            if(lane==0) {
-                uint addr=p.result+(group+i)*128*p.vh+row;
-                w[addr]=floatBitsToUint(y.x); w[addr+1]=floatBitsToUint(y.y);
-            }
+            vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
+            precise vec4 d0=s0*c.z, d1=s1*c.z;
+            precise vec4 pred=d0*k0*c.y;
+            pred=fma(d1*k1,vec4(c.y),pred);
+            float err=(values[i]-reduce(pred))*c.w;
+            s0=fma(err*k0,vec4(c.y),d0);
+            s1=fma(err*k1,vec4(c.y),d1);
+            precise vec4 proj=s0*queries0[i]*c.x;
+            proj=fma(s1*queries1[i],vec4(c.x),proj);
+            float y=reduce(proj);
+            if(lane==0) w[p.result+(group+i)*128*p.vh+row]=floatBitsToUint(y);
         }
     }
-    w[state]=floatBitsToUint(s0.x);w[state+128]=floatBitsToUint(s0.y);
-    w[state+32]=floatBitsToUint(s0.z);w[state+160]=floatBitsToUint(s0.w);
-    w[state+64]=floatBitsToUint(s1.x);w[state+192]=floatBitsToUint(s1.y);
-    w[state+96]=floatBitsToUint(s1.z);w[state+224]=floatBitsToUint(s1.w);
+    [[unroll]] for(uint i=0;i<4;i++) {
+        w[state+i*16]=floatBitsToUint(s0[i]);
+        w[state+64+i*16]=floatBitsToUint(s1[i]);
+    }
 }

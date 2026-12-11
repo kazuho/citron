@@ -40,6 +40,8 @@ module Citron
       @prefill_combine = {}
       @combined_norm = {}
       @prefill_mix = {}
+      @mixer_down_q8 = {}
+      @mixer_low = {}
       @q8_mix_weights = {}.compare_by_identity
       @use_langfix = langfix
       @split_ffn = split_ffn
@@ -147,7 +149,7 @@ module Citron
     def decode_shader = 'decode_qwen4'
 
     def temporary_operands(kernel, args)
-      if kernel >= KERNELS.size && (dest = @routed_quant[args[2]])
+      if kernel >= KERNELS.size && (dest = @mixer_down_q8[args[2]] || @routed_quant[args[2]])
         return args + [dest]
       end
       if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
@@ -243,6 +245,10 @@ module Citron
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
       return if kernel==2 && first.zero? && count>=512 && @routed_quant.key?(args[0])
+      if first.zero? && packed_mixer_width?(count)
+        return if kernel.zero? && args.first == 21 && @mixer_down_q8.key?(args[1])
+        return if kernel == 2 && @mixer_low.key?(args[0])
+      end
       if kernel.zero? && first.zero? && count>=64
         return if args.first==23 && @prefill_combine.key?(args[4])
         if args.first==36 && (combined=@combined_norm[args[2]])
@@ -311,6 +317,12 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
+      if repeats == 8 && @batch >= 512
+        # Independent tokens supply enough work to finish each K/V head in one group.
+        params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
+        return
+      end
       if repeats == 8 && @batch >= 64
         splits = (tiles+7)/8
         stride = heads*splits*258
@@ -391,6 +403,11 @@ module Citron
       arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
     end
 
+    # These prompt widths underfill the 64 x 64 FP16 mixer-down tiles.
+    def packed_mixer_width?(width)
+      width.between?(128, 768) && (width % 128).zero?
+    end
+
     def schedule_projection(kernel, groups, args)
       if @short_kernels.key?(kernel)
         grid = groups.is_a?(Array) ? groups : [groups,@batch]
@@ -413,6 +430,11 @@ module Citron
           return
         end
         return super if (first & LANGFIX_HEAD) != 0
+        if packed_mixer_width?(@batch) && (low_q = @mixer_down_q8[args[2]])
+          params = [args[1], args[4], low_q, args[2]]
+          @prompt_dispatches << [prompt_kernel('qwen4_mixer_down'), params.pack('L*').ljust(64,"\0"), 9, @batch/8]
+          return
+        end
         # The hyperconnection has 256 low-rank channels and four injection gates.
         if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
@@ -582,7 +604,8 @@ module Citron
       @stream_prepares[inverse] = [x,norm,normalized,quantized,@eps,streams] if @emb == 2048
       record(2, blocks, x, 0, 0, norm, normalized,
              quantized, 0, inverse, @emb)
-      down = matrix(head ? "#{prefix}_down" : "#{prefix}_down_inject", normalized)
+      down_name = head ? "#{prefix}_down" : "#{prefix}_down_inject"
+      down = matrix(down_name, normalized)
       rank = meta('hyper_connection.low_rank')
       low = alloc(rank)
       record(0, (rank+63)/64, 21, down, 0, low, rank, streams)
@@ -591,7 +614,15 @@ module Citron
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
-        @prefill_mix[gates] = [up.first,@quantized.fetch(low)] if @batch >= 128
+        if @batch >= 128
+          low_q = @quantized.fetch(low)
+          @prefill_mix[gates] = [up.first,low_q]
+          tensor = weight("#{down_name}.weight")[1]
+          if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
+            @mixer_down_q8[down] = low_q
+            @mixer_low[low] = true
+          end
+        end
         @q8_mix_weights[@dispatches.last] = up.first
       end
       [mixed, view(down,rank)]

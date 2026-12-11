@@ -104,3 +104,45 @@ if t
     puts "IQ4_XS integer matrix matched all #{rows*tokens} packed projection outputs"
   end
 end
+
+# The packed mixer must reproduce both consumers of the Q8 down projection.
+t = model.tensors['blk.0.hc_attn_down_inject.weight']
+if t&.type == 'Q8_0' && t.dims == [8192,260]
+  tokens, blocks, rows = 16,256,260
+  weight = 0
+  qx = rows*blocks*34/4
+  down = qx+tokens*blocks*10
+  low = down+tokens*rows
+  expected = low+tokens*256
+  packed = expected+tokens*80
+  injection = packed+tokens*80
+  vk.open((injection+tokens*rows)*4,File.join(build,'qwen4_projection_prompt.spv')) do |ctx,arena|
+    %w[decode_qwen4 prepare qwen4_mixer_down].each do |shader|
+      code = File.binread(File.join(build,shader+'.spv'))
+      vk.check(vk.add_kernel(ctx,code,code.bytesize))
+    end
+    raw = File.open(model.path,'rb') { |io| io.pread(weights.row_size(t)*rows,t.offset) }
+    type = Citron::GGUF::TYPES.index(t.type)
+    abort 'invalid mixer Q8 tile' unless weights.compact_tiles(type,raw,arena,8192,rows).zero?
+    inputs = Array.new(tokens*blocks) do |i|
+      codes = rng.bytes(32)
+      [i<blocks ? 0.0 : rng.rand*0.02].pack('e') + codes + [codes.unpack('c*').sum].pack('l')
+    end.join
+    arena[qx*4,inputs.bytesize] = inputs
+    params = ->(*args) { args.pack('L*').ljust(64,"\0") }
+    vk.record_grid(ctx,0,params.call(0,qx,down,8192,weight,0,0,0,0,rows),33,tokens/16,1)
+    tokens.times do |i|
+      vk.record(ctx,1,params.call(21,down+i*rows,0,low+i*256,256,4),4)
+      vk.record(ctx,2,params.call(low+i*256,0,0,0,0,expected+i*80),8)
+    end
+    vk.record_grid(ctx,3,params.call(qx,weight,packed,injection),9,tokens/8,1)
+    vk.check(vk.finish(ctx))
+    vk.check(vk.run(ctx))
+    abort 'packed mixer activations differ' unless arena[packed*4,tokens*320] == arena[expected*4,tokens*320]
+    tokens.times do |i|
+      offset = i*rows+256
+      abort 'mixer injection gates differ' unless arena[(injection+offset)*4,16] == arena[(down+offset)*4,16]
+    end
+    puts 'packed mixer matched the staged projection, SiLU and Q8 preparation byte for byte'
+  end
+end

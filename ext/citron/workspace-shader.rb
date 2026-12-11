@@ -32,8 +32,10 @@ name = File.basename(source,'.spv')
 fields = case name
          when /panel|segment_prompt|routed_wmma|projection.*_prompt|tile_matvec|tile_prompt|verify[24]|verify_partial|expert_prompt|iq4_matrix/
            [0,1,2,4,5,6,7,8,10]
+         when /mixer_down/ then [0,2,3]
          when /combine_norm/ then [0,1,2,3,5,6]
          when /dense_wmma|small_wmma|hc_wmma/ then [0,1,2,6,7]
+         when /sparse_gated/ then [0,3,4,5,6]
          when /sparse_matrix_end/ then [0,1,2,3]
          when /sparse_matrix/ then [0,3,4,5]
          when /sparse_qk|sparse_value/ then [0,1,2,3,4]
