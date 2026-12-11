@@ -2,12 +2,12 @@
 
 Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
 
-At commit `72423aa`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
+At commit `da9006a`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 3,663.3 | 166.38 | 3,435.7 | 169.47 |
-| Python | 3,662.1 | 165.82 | 3,439.2 | 241.49 |
+| English | 3,664.6 | 168.17 | 3,439.7 | 179.07 |
+| Python | 3,666.1 | 166.19 | 3,438.6 | 255.01 |
 
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 

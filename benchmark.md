@@ -2,14 +2,29 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-On revision `72423aa`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each workload ran once per mode on one RX 7900 XTX and generated 256 tokens greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
+On revision `da9006a`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each cell uses the first unprofiled run of the final build on one RX 7900 XTX, with 256 tokens generated greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 3,663.3 | 166.38 | 3,435.7 | 169.47 |
-| Python | 3,662.1 | 165.82 | 3,439.2 | 241.49 |
+| English | 3,664.6 | 168.17 | 3,439.7 | 179.07 |
+| Python | 3,666.1 | 166.19 | 3,438.6 | 255.01 |
 
-The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four outputs matched the corresponding runs at `5caf6c4` byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
+The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. A second adaptive DFlash2 run reached 179.07 emitted tokens/s on English and 252.47 on Python. All outputs matched the corresponding runs at `72423aa` byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
+
+### DFlash2 verifier profile
+
+GPU timestamps at `087f61f` and `da9006a` cover the same draft tokens and verification widths. Each time is the mean across 85 width-four English rounds or 36 width-eight Python rounds, summed over 40 target layers. Effective bandwidth counts the compact weights used by each stage once per distinct expert or shared tensor per round. Physical VRAM traffic can differ due to cache hits and repeated loads.
+
+| Stage | English ms, before → after | English GB/s | Python ms, before → after | Python GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Router and input packing | 0.511 → 0.195 | 165 → 431 | 0.557 → 0.244 | 151 → 346 |
+| Expert selection and grouping | included in gate/up → 0.131 | — | included in gate/up → 0.131 | — |
+| Expert gate/up | 1.486 → 1.256 | 454 → 537 | 2.617 → 1.826 | 400 → 574 |
+| Expert down and residual update | 0.868 → 0.813 | 436 → 465 | 1.340 → 1.264 | 438 → 464 |
+| **Router and experts combined** | **2.865 → 2.396** | | **4.514 → 3.465** | |
+| All verifier dispatches | 9.986 → 9.600 | | 13.901 → 12.851 | |
+
+The verifier shares router rows across positions and reuses decoded gate/up weights in registers when several positions select an expert. The down projection visits the same output rows across positions and accumulates each token’s routed, shared, and residual contributions in one dispatch. Grouping down by expert in a separate experiment took 1.41 ms on width-eight Python before the merge and residual update.
 
 ## Returning to a cached conversation
 
