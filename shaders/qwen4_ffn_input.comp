@@ -3,23 +3,39 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
-layout(local_size_x=64) in;
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,router,shared_router,logits,quantized,cols; } p;
 uint lane=gl_LocalInvocationIndex;
-shared float scratch[64];
-#define QWEN4
-#include "wave_sum64.glsl"
+shared float row_weights[2048];
+shared float row_input[2048];
+shared float partial[64];
 void main() {
     uint row=gl_WorkGroupID.x, t=gl_WorkGroupID.y;
     if(row<=256) {
+        // One 64-lane wave per row left too few loads in flight. Four waves
+        // stage the row and input, then the first 64 invocations keep the
+        // original per-lane order and replay sum64's pairing tree.
         uint weights=row==256 ? p.shared_router : p.router+row*p.cols;
-        float v=0;
-        [[unroll]] for(uint i=lane;i<2048;i+=64)
-            v+=uintBitsToFloat(w[weights+i])*uintBitsToFloat(w[p.x+t*p.cols+i]);
-        v=sum64(v);
-        if(lane==0) w[p.logits+257*t+row]=floatBitsToUint(v);
-    } else {
+        [[unroll]] for(uint i=lane;i<2048;i+=256) {
+            row_weights[i]=uintBitsToFloat(w[weights+i]);
+            row_input[i]=uintBitsToFloat(w[p.x+t*p.cols+i]);
+        }
+        barrier();
+        if(lane<64) {
+            float v=0;
+            [[unroll]] for(uint i=lane;i<2048;i+=64) v+=row_weights[i]*row_input[i];
+            partial[lane]=v;
+        }
+        barrier();
+        if(lane==0) {
+            float s[32];
+            [[unroll]] for(uint i=0;i<32;i++) s[i]=partial[i]+partial[i+32];
+            [[unroll]] for(uint d=16;d>0;d/=2)
+                [[unroll]] for(uint i=0;i<d;i++) s[i]=s[i]+s[i+d];
+            w[p.logits+257*t+row]=floatBitsToUint(s[0]);
+        }
+    } else if(lane<64) {
         uint block=(row-257)*2+lane/32, i=lane%32;
         float v=uintBitsToFloat(w[p.x+t*p.cols+32*block+i]);
         float scale=subgroupClusteredMax(abs(v),32)/127.0;

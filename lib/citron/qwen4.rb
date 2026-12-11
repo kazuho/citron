@@ -60,11 +60,11 @@ module Citron
       @candidates = candidates
       @sampling = sampling
       @keep_checkpoints = checkpoints
+      @select_scratch = []
       super(*args, batch: batch, **kwargs)
       @dispatches = short_operations(scalar: true) unless @split_ffn
-      @dispatches.each do |op|
-        op[0] = prompt_kernel('qwen4_cutoff') if op.first.zero? && op[2].first == 31
-      end
+      @dispatches = substitute_selection(@dispatches)
+      @dispatches = substitute_attention_tiles(@dispatches)
       if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
         # The immediate replay overwrites the same gate output. Give it a
         # separate timing label so each layer is its own cache-reuse control.
@@ -178,6 +178,22 @@ module Citron
         return args + [grid.last[1]]
       end
       super
+    end
+
+    # Selection for decode and target verification (qwen4_select.comp).
+    SELECT_ROWS = 8
+    SELECT_SCORE_GROUPS = 256
+    def select_scratch_words(blocks) = 264 + 3*((blocks+255)/256) + 2*2048
+
+    # Four dispatches selecting attention pools for `rows` rows, matching
+    # op30, op35, qwen4_cutoff and op39/op40.
+    def select_dispatches(score_args, cutoff_args, scratch, tiles, stride)
+      _, query, pooled, scores, position, keep = score_args
+      _, _, selected, last = cutoff_args
+      params = [query,pooled,scores,stride,position,keep,scratch,selected,last,tiles]
+      [[0,SELECT_SCORE_GROUPS],[1,tiles],[2,1],[3,tiles]].map do |stage,groups|
+        [prompt_kernel("qwen4_select#{stage}"),groups,params]
+      end
     end
 
     def attention_workspace(stride, slots)
@@ -321,6 +337,14 @@ module Citron
         # Select the pools for each window before the next window reuses its scores.
         return
       end
+      if kernel.zero? && args.first == 31 && @saving_prefix && @batch <= SELECT_ROWS &&
+         (grid = @pool_score_grids[args[1]]) && first.zero?
+        address, tiles, stride = @select_scratch.fetch(@pool_score_grids.keys.index(args[1]))
+        select_dispatches(grid.last, args, address, tiles, stride).each do |k,groups,params|
+          @prompt_dispatches << [k,params.pack('L*').ljust(64,"\0"),groups,@batch]
+        end
+        return
+      end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         scores = args[1]
         slots = @partial_slots.fetch(scores)
@@ -348,6 +372,12 @@ module Citron
     # partial vector for every 16-position tile.
     def schedule_prompt_attention(groups, args, head_groups, merge)
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
+      if verify_rows? && sparse_tiles?(args) && @partial_slots.fetch(scratch) >= @batch && @strides.fetch(last) == 1
+        kernel, grid, params, merged = sparse_tiles_dispatch(args, merge, [q,scratch,selected].map { |a| @strides.fetch(a) })
+        @prompt_dispatches << [kernel,params.pack('L*').ljust(64,"\0"),grid,@batch]
+        prompt_op(0, head_groups, merged, 0, @batch)
+        return
+      end
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
       if repeats == 8 && @batch >= 512
@@ -429,8 +459,70 @@ module Citron
       fused_projection(x, weight('output.weight'), extra: [@langfix_base + ids_offset, bias])
     end
 
+    # Positions per qwen4_sparse_tiles workgroup. Decode and verification
+    # must use the same value: it determines the softmax grouping.
+    ATTENTION_SPLIT = Integer(ENV.fetch('CITRON_ATTN_SPLIT','32')) # multiple of 16; 0 disables
+
+    def sparse_tiles?(args)
+      _, _, _, _, _, dim, _, repeats = args
+      @sparse && dim == 256 && repeats == 8 && ATTENTION_SPLIT.positive? && ATTENTION_SPLIT % 16 == 0
+    end
+
+    # The attention dispatch and its op13 merge arguments over splits.
+    def sparse_tiles_dispatch(args, merge, strides)
+      q, k, v, partial, last, dim, kvheads, repeats, tiles, selection = args
+      splits = (tiles*16+ATTENTION_SPLIT-1)/ATTENTION_SPLIT
+      params = [q,k,v,partial,last,dim,kvheads,repeats,splits,selection,*strides,ATTENTION_SPLIT]
+      merge = merge.dup
+      raise 'expected op13 merge' unless merge[0] == 13
+      merge[6], merge[7] = splits, ATTENTION_SPLIT
+      [prompt_kernel('qwen4_sparse_tiles'),[splits,kvheads],params,merge]
+    end
+
+    # Replace each sparse attention dispatch (kernel 1) and its merge for decode.
+    def substitute_attention_tiles(ops)
+      result = []
+      ops.each_with_index do |op,i|
+        kernel, _, args = op
+        if kernel == 1 && sparse_tiles?(args)
+          merge = ops[i+1]
+          k, g, params, merged = sparse_tiles_dispatch(args, merge[2], [0,0,0])
+          result << [k,g,params.fill(0,params.size...16)]
+          merge[2] = merged
+        else
+          result << op
+        end
+      end
+      result
+    end
+
+    # Replace op30, op35, op31, op39 and op40 of each attention layer.
+    def substitute_selection(ops)
+      scratch = @select_scratch.each
+      result = []
+      i = 0
+      while i < ops.size
+        kernel, _, args = ops[i]
+        if kernel.zero? && args.first == 30
+          codes = ops[i,5].map { |k,_,a| k.zero? ? a.first : nil }
+          raise 'unexpected pool selection sequence' unless codes == [30,35,31,39,40]
+          address, tiles, stride = scratch.next
+          result.concat(select_dispatches(args, ops[i+2][2], address, tiles, stride).map { |k,g,a| [k,g,a.fill(0,a.size...16)] })
+          i += 5
+        else
+          result << ops[i]
+          i += 1
+        end
+      end
+      result
+    end
+
     def upload_extra_parameters(arena)
       super
+      @select_scratch.each do |address,tiles,_|
+        bytes = SELECT_ROWS*select_scratch_words(tiles*256)*4
+        arena[address*4,bytes] = "\0"*bytes
+      end
       return unless @langfix
       arena[@langfix_base*4, @langfix.bytesize] = @langfix
       arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
@@ -618,6 +710,7 @@ module Citron
       ranked = reserve(1+2*tiles256)
       record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
       [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }
+      @select_scratch << [reserve(SELECT_ROWS*select_scratch_words(blocks)),tiles256,@strides.fetch(scores)]
       [selected,last,budget+pool-1]
     end
 
@@ -704,6 +797,9 @@ module Citron
       output
     end
 
+    # Target verification widths reuse the fused decode kernels row by row.
+    def verify_rows? = @saving_prefix && @batch.between?(2,8) && ENV['CITRON_VERIFY_FUSED'] != '0'
+
     def short_operations(scalar: false)
       ops = streamed_ffn_operations(scalar)
       return ops unless @emb == 2048
@@ -717,23 +813,34 @@ module Citron
           _,streams,norm = result.pop
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
           combine = result.last
-          if scalar && streams==4 && combine && combine[0].zero? && combine[2][0]==23 && combine[2][4]==args[0]
+          rows = verify_rows?
+          if (scalar || rows) && streams==4 && combine && combine[0].zero? && combine[2][0]==23 && combine[2][4]==args[0]
             # The prefill arena planner already keeps these three inputs live
             # through normalization. Each tile also stores its residual slice.
             params.concat(result.pop[2][1,3])
             shader = prompt_kernel('qwen4_norm_scalar',[1,0])
           else
-            shader = prompt_kernel(scalar ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
+            shader = prompt_kernel(scalar || rows ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
+          end
+          if rows
+            # Per-token strides: x, normalized, qx, then residual, branch, inject.
+            params.fill(0,params.size...9)
+            strides = [params[0],params[2],params[3],params[6],params[7],params[8]]
+            params.concat(strides.map { |a| a.zero? ? 0 : @strides.fetch(a) })
           end
           @short_kernels[shader] = true
-          result << [shader,streams*(scalar ? 4 : 16),params.fill(0,params.size...16)]
+          result << [shader,streams*(scalar || rows ? 4 : 16),params.fill(0,params.size...16)]
         elsif scalar && kernel.zero? && args.first==2 && args[10]==128
           result << [prompt_kernel('qwen4_delta_scalar'),groups/16,args]
-        elsif scalar && (weight = @q8_mix_weights[op])
+        elsif (scalar || verify_rows?) && (weight = @q8_mix_weights[op])
           # Replace SiLU, Q8 packing, the up projection and stream mixing.
+          # Verification rows use the decode arithmetic for each token.
           activation = result.pop(3).first
           shader = prompt_kernel('qwen4_mix_q8')
-          params = [activation[2][1],weight,args[1],args[3]]
+          down = activation[2][1]
+          params = [down,weight,args[1],args[3]]
+          params += [down,args[1],args[3]].map { |a| @strides.fetch(a) } unless scalar
+          @short_kernels[shader] = true
           result << [shader,64,params.fill(0,params.size...16)]
         else
           result << op

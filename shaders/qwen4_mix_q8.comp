@@ -5,14 +5,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint down, weight, normalized, output_row; } p;
+// One token row per workgroup row (gl_WorkGroupID.y). Decode passes zero strides.
+layout(push_constant) uniform Params { uint down, weight, normalized, output_row, down_stride, normalized_stride, output_stride; } p;
 
 shared uint codes[64];
 shared float scales[8];
 
 void main() {
-    uint thread=gl_LocalInvocationIndex;
-    float low=uintBitsToFloat(w[p.down+thread])*0.25;
+    uint thread=gl_LocalInvocationIndex, token=gl_WorkGroupID.y;
+    uint down=p.down+token*p.down_stride, normalized=p.normalized+token*p.normalized_stride;
+    float low=uintBitsToFloat(w[down+thread])*0.25;
     low*=1.0/(1.0+exp(-low));
     float scale=subgroupClusteredMax(abs(low),32)/127.0;
     uint q=scale==0 ? 0 : uint(int(roundEven(low/scale)))&255;
@@ -34,7 +36,7 @@ void main() {
         [[unroll]] for(uint j=0;j<8;j++)
             sum+=dotPacked4x8EXT(int(w[tile+32*j+plane]),int(codes[8*block+j]));
         float gate=subgroupClusteredAdd(scales[block]*d*float(sum),8);
-        mixed+=uintBitsToFloat(w[p.normalized+row])*(1.0/(1.0+exp(-gate)));
+        mixed+=uintBitsToFloat(w[normalized+row])*(1.0/(1.0+exp(-gate)));
     }
-    if(block==0) w[p.output_row+channel]=floatBitsToUint(mixed*0.25);
+    if(block==0) w[p.output_row+token*p.output_stride+channel]=floatBitsToUint(mixed*0.25);
 }

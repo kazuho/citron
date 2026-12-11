@@ -226,7 +226,14 @@ build/qwen4_attention_prompt_strided.spv: shaders/attention_tile.comp shaders/qw
 build/prepare_prompt_strided.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DSTRIDED -O $< -o $@
 
-WORKSPACE_SHADERS = attention_tile attention_tile_prompt attention_tile_prompt_strided prompt_attention \
+SELECT_STAGES = qwen4_select0 qwen4_select1 qwen4_select2 qwen4_select3 qwen4_sparse_tiles
+build/qwen4_sparse_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+all: $(addprefix build/,$(addsuffix .spv,$(SELECT_STAGES)))
+build/qwen4_select0.spv build/qwen4_select1.spv build/qwen4_select2.spv build/qwen4_select3.spv: build/qwen4_select%.spv: shaders/qwen4_select.comp | build
+	glslc --target-env=vulkan1.3 -O -DSTAGE=$* $< -o $@
+
+WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attention_tile_prompt_strided prompt_attention \
     decode_qwen4_prompt_strided qwen4_attention_prompt_strided prepare_prompt_strided decode_qwen4 qwen4_attention prepare tile_matvec decode_qwen4_prompt prepare_prompt tile_prompt \
     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \

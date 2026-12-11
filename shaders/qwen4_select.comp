@@ -1,0 +1,234 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+// Sparse attention pool selection for one to eight rows (decode and target
+// verification share these kernels). The selected pools match op30, op35,
+// qwen4_cutoff and op39/op40 exactly: scores above the kth largest in source
+// order, then ties in source order up to the budget.
+//
+//   STAGE 0  score every pool for all rows and count coarse score bins
+//   STAGE 1  per 256-score tile: count scores above the cutoff bin and
+//            collect the cutoff bin's members
+//   STAGE 2  per row: refine the exact threshold, per-tile output offsets,
+//            and clear the histogram for the next step
+//   STAGE 3  per 256-score tile: write the selected pool indices
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint query,pooled,scores,score_stride,position,keep,scratch,selected,last,tiles;
+} p;
+
+// Per-row scratch, cleared by STAGE 2 after use (zero at upload).
+const uint HIST=0, CAND_COUNT=256, THRESHOLD=257, TILE_BASE=264;
+const uint CAND_MAX=2048;
+uint scratch_words() { return TILE_BASE+3*p.tiles+2*CAND_MAX; }
+uint row_base(uint row) { return p.scratch+row*scratch_words(); }
+uint tile_above(uint row) { return row_base(row)+TILE_BASE; }
+uint tile_greater(uint row) { return row_base(row)+TILE_BASE+p.tiles; }
+uint tile_equal(uint row) { return row_base(row)+TILE_BASE+2*p.tiles; }
+uint candidates(uint row) { return row_base(row)+TILE_BASE+3*p.tiles; }
+
+uint score_bin(uint v) { return uint(clamp(int(v>>20)-888,0,255)); }
+
+uint lane=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
+shared uint waves[32];
+// Number of items in preceding lanes across the entire workgroup.
+uint prefix_count(uint count) {
+    uint prefix=subgroupExclusiveAdd(count);
+    uint total=subgroupAdd(count);
+    barrier();
+    if(subgroupElect()) waves[gl_SubgroupID]=total;
+    barrier();
+    for(uint i=0;i<gl_SubgroupID;i++) prefix+=waves[i];
+    return prefix;
+}
+
+#if STAGE==0
+shared uint bins[256];
+void main() {
+    uint row=gl_WorkGroupID.y, n=(w[p.position+row]+1)/4;
+    if(n<=p.keep) return;
+    bins[lane]=0;
+    // Lane t of a 16-lane cluster always reads channel pairs t, t+16, t+32
+    // and t+48, so its query values stay in registers.
+    uint t=gl_LocalInvocationID.x%16, cluster=gl_LocalInvocationID.x/16;
+    uint query=p.query+row*512;
+    vec2 q[4][4];
+    [[unroll]] for(uint k=0;k<4;k++) [[unroll]] for(uint h=0;h<4;h++) {
+        uint at=query+h*128+2*(t+16*k);
+        q[k][h]=vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1]));
+    }
+    barrier();
+    uint scores=p.scores+row*p.score_stride;
+    uint stride=16*gl_NumWorkGroups.x;
+    // Every lane runs the same number of iterations for the shuffles.
+    for(uint first=16*gl_WorkGroupID.x;first<n;first+=stride) {
+        uint block=first+cluster;
+        vec4 s=vec4(0);
+        if(block<n) [[unroll]] for(uint k=0;k<4;k++) {
+            vec2 key=unpackHalf2x16(w[p.pooled+block*64+t+16*k]);
+            [[unroll]] for(uint h=0;h<4;h++) s[h]+=dot(key,q[k][h]);
+        }
+        // op30's reduction tree within each 16-lane cluster.
+        for(uint step=8;step!=0;step/=2) s+=subgroupShuffleDown(s,step);
+        if(t==0 && block<n) {
+            vec4 positive=max(s,vec4(0));
+            float score=((positive.x+positive.y)+positive.z)+positive.w;
+            w[scores+block]=floatBitsToUint(score);
+            atomicAdd(bins[score_bin(floatBitsToUint(score))],1);
+        }
+    }
+    barrier();
+    uint count=bins[lane];
+    if(count!=0) atomicAdd(w[row_base(row)+HIST+lane],count);
+}
+#else
+shared uint bucket,bucket_count,rank_in_bucket;
+// The bin holding the (n-keep)th smallest score, as in qwen4_cutoff.
+void find_bucket(uint row,uint n) {
+    uint local=w[row_base(row)+HIST+lane];
+    uint prior=prefix_count(local),rank=n-p.keep;
+    if(prior<=rank && rank<prior+local) {
+        bucket=lane;
+        bucket_count=local;
+        rank_in_bucket=rank-prior;
+    }
+    barrier();
+}
+#endif
+
+#if STAGE==1
+void main() {
+    uint row=gl_WorkGroupID.y, tile=gl_WorkGroupID.x;
+    uint n=(w[p.position+row]+1)/4;
+    if(n<=p.keep || tile*256>=n) return;
+    find_bucket(row,n);
+    uint i=tile*256+lane, v=i<n ? w[p.scores+row*p.score_stride+i] : 0;
+    uint bin=score_bin(v);
+    uint above=prefix_count(uint(i<n && bin>bucket));
+    if(lane==255) w[tile_above(row)+tile]=above+uint(i<n && bin>bucket);
+    bool member=i<n && bin==bucket && bucket_count<=CAND_MAX;
+    uvec4 ballot=subgroupBallot(member);
+    uint matches=subgroupBallotBitCount(ballot);
+    if(matches!=0) {
+        uint start=0;
+        if(subgroupElect()) start=atomicAdd(w[row_base(row)+CAND_COUNT],matches);
+        start=subgroupBroadcastFirst(start);
+        if(member) {
+            uint at=candidates(row)+2*(start+subgroupBallotExclusiveBitCount(ballot));
+            w[at]=v; w[at+1]=i;
+        }
+    }
+}
+#endif
+
+#if STAGE==2
+shared uint histogram[64],values[CAND_MAX],indices[CAND_MAX];
+shared uint threshold,greater[256],equal[256],total_greater;
+void main() {
+    uint row=gl_WorkGroupID.y, len=w[p.position+row]+1, n=len/4;
+    uint selected=p.selected+row*(p.keep+1);
+    if(lane==0) w[p.last+row]=4*min(n,p.keep)+len%4-1;
+    if(n<=p.keep) {
+        for(uint i=lane;i<=n;i+=256) w[selected+i]=i;
+        return;
+    }
+    find_bucket(row,n);
+    uint count=bucket_count;
+    bool compact=count<=CAND_MAX;
+    uint scores=p.scores+row*p.score_stride;
+    if(compact) for(uint i=lane;i<count;i+=256) {
+        uint at=candidates(row)+2*i;
+        values[i]=w[at]; indices[i]=w[at+1];
+    }
+    if(lane==0) threshold=0;
+    barrier();
+    // Radix refinement copied from qwen4_cutoff.
+    uint mask=0;
+    int shift=30;
+    if(bucket!=0 && bucket!=255) {
+        mask=0xfff00000u;
+        if(lane==0) threshold=(bucket+888)<<20;
+        shift=18;
+    } else if(!compact) {
+        if(lane==0) rank_in_bucket=n-p.keep;
+    }
+    barrier();
+    for(;shift>=0;shift-=6) {
+        if(lane<64) histogram[lane]=0;
+        barrier();
+        for(uint i=lane;i<(compact ? count : n);i+=256) {
+            uint v=compact ? values[i] : w[scores+i];
+            if((v&mask)==threshold) atomicAdd(histogram[(v>>shift)&63],1);
+        }
+        barrier();
+        uint bin_count=lane<64 ? histogram[lane] : 0;
+        uint remaining=rank_in_bucket;
+        uint before=prefix_count(bin_count);
+        barrier();
+        if(before<=remaining && remaining<before+bin_count) {
+            threshold|=lane<<shift;
+            rank_in_bucket=remaining-before;
+        }
+        mask|=63u<<shift;
+        barrier();
+    }
+    uint cut=threshold;
+    // Scores above the threshold per tile: those in higher bins (STAGE 1)
+    // plus the cutoff bin's members above it. Ties occur only in the bin.
+    for(uint t=lane;t<p.tiles;t+=256) { greater[t]=0; equal[t]=0; }
+    barrier();
+    if(compact) {
+        for(uint i=lane;i<count;i+=256) {
+            uint v=values[i], tile=indices[i]/256;
+            if(v>cut) atomicAdd(greater[tile],1);
+            else if(v==cut) atomicAdd(equal[tile],1);
+        }
+    } else {
+        for(uint i=lane;i<n;i+=256) {
+            uint v=w[scores+i], tile=i/256;
+            if(score_bin(v)==bucket) {
+                if(v>cut) atomicAdd(greater[tile],1);
+                else if(v==cut) atomicAdd(equal[tile],1);
+            }
+        }
+    }
+    barrier();
+    uint tiles=(n+255)/256;
+    // One lane per tile (at most 256 tiles).
+    uint g=lane<tiles ? w[tile_above(row)+lane]+greater[lane] : 0;
+    uint e=lane<tiles ? equal[lane] : 0;
+    uint gp=prefix_count(g);
+    if(lane==255) total_greater=gp+g;
+    uint ep=prefix_count(e);
+    barrier();
+    if(lane<tiles) {
+        w[tile_greater(row)+lane]=gp;
+        w[tile_equal(row)+lane]=total_greater+ep;
+    }
+    if(lane==0) {
+        w[row_base(row)+THRESHOLD]=cut;
+        w[selected+p.keep]=n;
+        w[row_base(row)+CAND_COUNT]=0;
+    }
+    w[row_base(row)+HIST+lane]=0;
+}
+#endif
+
+#if STAGE==3
+void main() {
+    uint row=gl_WorkGroupID.y, tile=gl_WorkGroupID.x;
+    uint n=(w[p.position+row]+1)/4;
+    if(n<=p.keep || tile*256>=n) return;
+    uint cut=w[row_base(row)+THRESHOLD];
+    uint i=tile*256+lane, v=i<n ? w[p.scores+row*p.score_stride+i] : 0;
+    bool above=i<n && v>cut, tie=i<n && v==cut;
+    uint g=w[tile_greater(row)+tile]+prefix_count(uint(above));
+    uint e=w[tile_equal(row)+tile]+prefix_count(uint(tie));
+    uint selected=p.selected+row*(p.keep+1);
+    if(above) w[selected+g]=i;
+    else if(tie && e<p.keep) w[selected+e]=i;
+}
+#endif

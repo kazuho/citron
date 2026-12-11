@@ -6,25 +6,29 @@ layout(local_size_x=256) in;
 const uint TILES=4;
 layout(constant_id=0) const uint COMBINE=0;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams,residual,branch,inject; } p;
+// One token row per workgroup row (gl_WorkGroupID.y). Decode passes zero strides.
+layout(push_constant) uniform Params { uint x,weight,normalized,qx,eps,streams,residual,branch,inject,
+    x_stride,normalized_stride,qx_stride,residual_stride,branch_stride,inject_stride; } p;
 shared float values[2048];
 shared float partial[64];
 shared float inv;
 
 void main() {
-    uint tid=gl_LocalInvocationIndex;
+    uint tid=gl_LocalInvocationIndex, token=gl_WorkGroupID.y;
+    uint px=p.x+token*p.x_stride, pnormalized=p.normalized+token*p.normalized_stride, pqx=p.qx+token*p.qx_stride;
+    uint presidual=p.residual+token*p.residual_stride, pbranch=p.branch+token*p.branch_stride, pinject=p.inject+token*p.inject_stride;
     uint stream=gl_WorkGroupID.x/TILES, tile=gl_WorkGroupID.x%TILES;
     uint base=stream*2048;
     float gate;
-    if(COMBINE!=0) gate=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+stream])*0.25)));
+    if(COMBINE!=0) gate=2*(1.0/(1.0+exp(-uintBitsToFloat(w[pinject+stream])*0.25)));
     // Issue the stream reads cooperatively, then reproduce the scalar RMS
     // reduction in LDS. Explicit FMA preserves the original rounding order.
     [[unroll]] for(uint j=0;j<2048/gl_WorkGroupSize.x;j++) {
         uint i=j*gl_WorkGroupSize.x+tid;
         if(COMBINE!=0)
-            values[i]=fma(gate,uintBitsToFloat(w[p.branch+i]),uintBitsToFloat(w[p.residual+base+i]));
+            values[i]=fma(gate,uintBitsToFloat(w[pbranch+i]),uintBitsToFloat(w[presidual+base+i]));
         else
-            values[i]=uintBitsToFloat(w[p.x+base+i]);
+            values[i]=uintBitsToFloat(w[px+base+i]);
     }
     barrier();
     if(tid<64) {
@@ -48,13 +52,13 @@ void main() {
     barrier();
     for(uint k=tid;k<2048/TILES;k+=gl_WorkGroupSize.x) {
         uint i=tile*(2048/TILES)+k;
-        if(COMBINE!=0) w[p.x+base+i]=floatBitsToUint(values[i]);
+        if(COMBINE!=0) w[px+base+i]=floatBitsToUint(values[i]);
         float x=values[i]*inv*uintBitsToFloat(w[p.weight+base+i]);
-        w[p.normalized+base+i]=floatBitsToUint(x);
+        w[pnormalized+base+i]=floatBitsToUint(x);
         float scale=subgroupClusteredMax(abs(x),32)/127.0;
         int code=scale==0 ? 0 : int(roundEven(x/scale));
         int total=subgroupClusteredAdd(code,32);
-        uint q=p.qx+(base+i)/32*10;
+        uint q=pqx+(base+i)/32*10;
         uint bits=uint(code)&255;
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
         if(tid%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }

@@ -1,0 +1,97 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Sparse attention for decode and target verification. One workgroup
+// covers `split` selected positions of one token row (gl_WorkGroupID.y) for
+// all eight query heads of a K/V head (gl_WorkGroupID.z), with an online
+// softmax over 16-position steps. It writes one partial (value sums,
+// maximum, denominator) per split; op13 merges the splits with granularity
+// `split`. Decode and verification use the same split, so a token's result
+// does not depend on the verification width.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint q,k,v,partial,last,dim,kvheads,repeat_heads,splits,selection,
+         q_stride,partial_stride,selection_stride,split;
+} p;
+#include "qwen4_kv.glsl"
+// Query (prescaled) per channel: heads 0-3 and 4-7. Per step: the softmax
+// factors of each position and the rescale of the running sums.
+shared vec4 query[256][2];
+shared vec4 scores[16][2], rescale[2];
+
+float cached(uint base,uint at) { return cache_value(base+(at/256)*Q8_HEAD_WORDS,at%256); }
+
+void main() {
+    uint token=gl_WorkGroupID.y, kvhead=gl_WorkGroupID.z, split=gl_WorkGroupID.x;
+    uint head=kvhead*p.repeat_heads;
+    uint q=p.q+token*p.q_stride, partial=p.partial+token*p.partial_stride;
+    uint selection=p.selection+token*p.selection_stride, last=w[p.last+token];
+    uint lane=gl_LocalInvocationID.x;
+    uint start=split*p.split;
+    if(start>last) return;
+    uint stop=min(start+p.split,last+1);
+    float s=inversesqrt(float(p.dim));
+    [[unroll]] for(uint h=0;h<4;h++) {
+        query[lane][0][h]=uintBitsToFloat(w[q+(head+h)*p.dim+lane])*s;
+        query[lane][1][h]=uintBitsToFloat(w[q+(head+4+h)*p.dim+lane])*s;
+    }
+    vec4 ma=vec4(-1.0/0.0),mb=vec4(-1.0/0.0);   // running maxima (lanes < 16)
+    vec4 aa=vec4(0),ab=vec4(0);                 // value sums for channel `lane`
+    vec4 suma=vec4(0),sumb=vec4(0);             // denominators (lane 0)
+    barrier();
+    for(uint first=start;first<stop;first+=16) {
+        uint count=min(16,stop-first);
+        uint pos=first+lane/16;
+        // Value loads do not depend on the scores; issue them with the keys.
+        float values[16];
+        [[unroll]] for(uint i=0;i<16;i++) {
+            uint at=first+i;
+            values[i]=i<count ? cached(p.v,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane) : 0;
+        }
+        vec4 da=vec4(0),db=vec4(0);
+        if(pos<stop) {
+            uint base=((w[selection+pos/4]*4+pos%4)*p.kvheads+kvhead)*p.dim;
+            [[unroll]] for(uint j=0;j<16;j++) {
+                uint i=lane%16+16*j;
+                float key=cached(p.k,base+i);
+                da=fma(vec4(key),query[i][0],da);
+                db=fma(vec4(key),query[i][1],db);
+            }
+        }
+        vec4 sa=subgroupClusteredAdd(da,16), sb=subgroupClusteredAdd(db,16);
+        if(lane%16==0) {
+            scores[lane/16][0]=pos<stop ? sa : vec4(-1.0/0.0);
+            scores[lane/16][1]=pos<stop ? sb : vec4(-1.0/0.0);
+        }
+        barrier();
+        // Lanes 0-15 (one position each) update the maxima and factors.
+        if(lane<16) {
+            vec4 xa=scores[lane][0], xb=scores[lane][1];
+            vec4 na=max(ma,subgroupClusteredMax(xa,16)), nb=max(mb,subgroupClusteredMax(xb,16));
+            scores[lane][0]=exp(xa-na);
+            scores[lane][1]=exp(xb-nb);
+            if(lane==0) { rescale[0]=exp(ma-na); rescale[1]=exp(mb-nb); }
+            ma=na; mb=nb;
+        }
+        barrier();
+        vec4 ra=rescale[0], rb=rescale[1];
+        aa*=ra; ab*=rb; suma*=ra; sumb*=rb;
+        [[unroll]] for(uint i=0;i<16;i++) {
+            if(i>=count) break;
+            vec4 fa=scores[i][0], fb=scores[i][1];
+            aa=fma(fa,vec4(values[i]),aa);
+            ab=fma(fb,vec4(values[i]),ab);
+            suma+=fa; sumb+=fb;
+        }
+        barrier();
+    }
+    [[unroll]] for(uint h=0;h<8;h++) {
+        uint at=partial+((head+h)*p.splits+split)*(p.dim+2);
+        w[at+lane]=floatBitsToUint(h<4 ? aa[h] : ab[h-4]);
+        if(lane==0) {
+            w[at+p.dim]=floatBitsToUint(h<4 ? ma[h] : mb[h-4]);
+            w[at+p.dim+1]=floatBitsToUint(h<4 ? suma[h] : sumb[h-4]);
+        }
+    }
+}
