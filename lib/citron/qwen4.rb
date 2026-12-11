@@ -14,7 +14,6 @@ module Citron
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
-    FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
@@ -43,7 +42,6 @@ module Citron
       @pool_score_grids = {}
       @stream_prepares = {}
       @attention_workspaces = {}
-      @ffns = []
       @short_kernels = {}
       @routed_quant = {}
       @prefill_combine = {}
@@ -161,9 +159,6 @@ module Citron
       @ple_input = resolve.call(@ple_input) if @ple_input
       @penalty_input = resolve.call(@penalty_input) if @penalty_input
       @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
-      @ffns.each do |ffn|
-        %i[input residual injection output].each { |field| ffn[field] = resolve.call(ffn[field]) }
-      end
     end
 
     def variant_loader(shader)
@@ -526,17 +521,18 @@ module Citron
     # groups is x or [x, z], y defaults to one workgroup row per token row,
     # and kernel 0 entries stay generic ops. `stride` gives an operand's
     # per-row stride (zero for one row). Prefill keeps the generic ops.
-    RowUnit = Struct.new(:first, :last, :emit, :state)
+    RowUnit = Struct.new(:first, :last, :emit, :state, :tails)
 
-    def row_unit(first, last, &emit)
-      unit = RowUnit.new(first, last, emit, {})
+    # tails: also used by short prefill tails of up to eight tokens.
+    def row_unit(first, last, tails: false, &emit)
+      unit = RowUnit.new(first, last, emit, {}, tails)
       @row_units << unit
       unit
     end
 
-    def apply_row_units(ops, rows)
-      return ops if @row_units.empty? || (rows > 1 && ENV['CITRON_VERIFY_FUSED'] == '0')
-      starts = @row_units.to_h { |u| [u.first.object_id,u] }
+    def apply_row_units(ops, rows, tails: false)
+      return ops if @row_units.empty? || (rows > 1 && !tails && ENV['CITRON_VERIFY_FUSED'] == '0')
+      starts = @row_units.select { |u| !tails || u.tails }.to_h { |u| [u.first.object_id,u] }
       resolve = rows == 1 && @resolve ? @resolve : ->(word) { word }
       stride = rows == 1 ? ->(_) { 0 } : ->(addr) { addr.zero? ? 0 : @strides.fetch(addr) }
       result = []
@@ -864,8 +860,7 @@ module Citron
       mixed, inject = mix(x, 'hc_ffn')
       first = @dispatches.size
       output = combine(x, experts(mixed), inject)
-      @ffns << FeedForward.new(layer:layer,first:first,limit:@dispatches.size,input:mixed,residual:x,
-                               injection:inject,output:output,injection_stride:@strides.fetch(inject))
+      ffn_unit(@dispatches[first], @dispatches.last, layer, mixed, x, inject, output)
       # Multi-token prefill stops before the final prompt token. Only the
       # final layer's state (K/V and the indexer's pooled keys) survives until
       # that token. Verification and scalar decode still compute the logits.
@@ -887,21 +882,15 @@ module Citron
     def verify_rows? = @saving_prefix && @batch.between?(2,8) && ENV['CITRON_VERIFY_FUSED'] != '0'
 
     def short_operations(scalar: false)
-      ops = short_operations_unpacked(scalar)
-      scalar ? apply_row_units(ops, 1) : verify_rows? ? apply_row_units(ops, @batch) : ops
-    end
-
-    def short_operations_unpacked(scalar)
-      ops = streamed_ffn_operations(scalar)
-      return ops unless @emb == 2048
-      # Batch-one normalization stages the stream in workgroup memory. The
-      # short multi-row schedule uses the existing sixteen tiles per stream.
-      ops.each_with_object([]) do |op,result|
-        kernel,groups,args = op
+      return apply_row_units(@dispatches, 1) if scalar
+      return apply_row_units(@dispatches, @batch) if verify_rows?
+      # Short prefill tails: FFN units, and the stream normalization with
+      # sixteen tiles per stream.
+      apply_row_units(@dispatches, @batch, tails: true).each_with_object([]) do |op,result|
+        kernel,_,args = op
         previous = result.last
-        if !scalar && !verify_rows? && kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
+        if @emb == 2048 && kernel==2 && previous && previous[0]==0 && previous[2][0]==36 &&
            previous[2][1]==args[0] && previous[2][2]==args[7]
-          # Short schedules that are neither decode nor verification rows.
           _,streams,norm = result.pop
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
           shader = prompt_kernel('qwen4_norm_decode')
@@ -913,172 +902,41 @@ module Citron
       end
     end
 
-    # One row for scalar decode and up to eight rows for target verification.
-    # All layers in this arena reuse the same device scratch. Wide prefill has
-    # enough jobs to group tokens by expert and uses its own projection path.
-    def streamed_ffn_operations(scalar)
-      return @dispatches if @ffns.empty?
-      return @dispatches unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
-      @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
-      logits,ids,routing,input_q,hidden_q = @ffn_scratch
-      group_size = scalar ? Integer(ENV.fetch('CITRON_EXPERT_GROUP',8)) : 8
-      raise ArgumentError, 'expert group must be 1, 2, 4 or 8' unless [1,2,4,8].include?(group_size)
-      four_rows = scalar && ENV['CITRON_GATE_ROWS']=='4'
-      expert_major = scalar && ENV['CITRON_GATE_ORDER']=='expert'
-      gate_streams = Integer(ENV['CITRON_GATE_STREAMS']) if scalar && ENV['CITRON_GATE_STREAMS']
-      raise ArgumentError, 'gate streams must be 1, 2, 4 or 8' if gate_streams && ![1,2,4,8].include?(gate_streams)
-      fused_rows = Integer(ENV['CITRON_FUSED_EXPERT_ROWS']) if scalar && ENV['CITRON_FUSED_EXPERT_ROWS']
-      raise ArgumentError, 'fused expert rows must be 32, 64, 128, 256 or 512' if fused_rows && ![32,64,128,256,512].include?(fused_rows)
-      raise ArgumentError, 'fused expert tile count exceeds available prompt scratch rows' if fused_rows && 512/fused_rows>@batch
-      serial_grid = Integer(ENV['CITRON_SERIAL_EXPERT_GRID']) if scalar && ENV['CITRON_SERIAL_EXPERT_GRID']
-      raise ArgumentError, 'serial grid must be 32, 64 or 128' if serial_grid && ![32,64,128].include?(serial_grid)
-      ops = @dispatches.dup
-      @ffns.reverse_each do |ffn|
-        fetch = ->(name) { @weights.fetch("blk.#{ffn.layer}.ffn_#{name}.weight") }
-        gate, up, down, sg, su, sd = %w[gate_exps up_exps down_exps gate_shexp up_shexp down_shexp].map(&fetch)
-        next unless gate[1].dims==[@emb,512,256] && up[1].dims==gate[1].dims && down[1].dims==[512,@emb,256]
-        next unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
-        next unless gate[1].type==up[1].type && sg[1].type==su[1].type
-        next unless [sg,sd].all? { |weight| tile_formats.key?(weight[1].type) }
-        gf = tile_formats.fetch(gate[1].type).first
-        df = tile_formats.fetch(down[1].type).first
-        sgf = tile_formats.fetch(sg[1].type).first
-        sdf = tile_formats.fetch(sd[1].type).first
-        input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
+    # Routed and shared experts with the residual combination, for decode,
+    # verification rows and short prefill tails. One row: qwen4_ffn_input,
+    # qwen4_ffn_gate, qwen4_ffn_down. Verification rows add per-row router
+    # input (qwen4_ffn_verify_input) and, from four rows, decode each expert
+    # once for all rows (qwen4_ffn_plan, qwen4_ffn_reuse_gate,
+    # qwen4_ffn_verify_down). All layers share one device scratch.
+    def ffn_unit(first_op, last_op, layer, input, residual, injection, output)
+      return unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
+      fetch = ->(name) { weight("ffn_#{name}.weight") }
+      gate, up, down, sg, su, sd = %w[gate_exps up_exps down_exps gate_shexp up_shexp down_shexp].map(&fetch)
+      return unless gate[1].dims==[@emb,512,256] && up[1].dims==gate[1].dims && down[1].dims==[512,@emb,256]
+      return unless sg[1].dims==[@emb,512] && su[1].dims==sg[1].dims && sd[1].dims==[512,@emb]
+      return unless gate[1].type==up[1].type && sg[1].type==su[1].type && [sg,sd].all? { |w| tile_formats.key?(w[1].type) }
+      gf, df, sgf, sdf = [gate,down,sg,sd].map { |w| tile_formats.fetch(w[1].type).first }
+      router, shared_router = fetch.call('gate_inp').first, fetch.call('gate_inp_shexp').first
+      injection_stride = @strides.fetch(injection)
+      row_unit(first_op, last_op, tails: true) do |_stride, rows|
+        @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
+        logits,ids,routing,input_q,hidden_q = @ffn_scratch
+        route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
-        output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
-        stages = if @saving_prefix && @batch>=2
-                   [[prompt_kernel('qwen4_ffn_verify_input',[0,0]),[257+@emb/32,(@batch+3)/4],input+[@batch]]]
-                 else
-                   [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
-                 end
-        if @saving_prefix && @batch>=4
-          stages << [prompt_kernel('qwen4_ffn_plan'),[1,1],[logits,ids,routing,@batch]]
+        out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
+        verify = @saving_prefix && rows >= 2
+        stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
+                           [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
+        if verify && rows >= 4
+          stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]
           stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
-          stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,output]
-        elsif serial_grid
-          packed = ENV['CITRON_SERIAL_PACK_HIDDEN']=='1'
-          # Each expert uses the same addresses in every order. All nine
-          # activation vectors and the running output fit in existing scratch.
-          stagger = ENV['CITRON_STAGGER_EXPERTS']=='1'
-          all_ups = ENV['CITRON_ALL_UPS_FIRST']=='1'
-          raw = hidden_q+9*160
-          accum = raw+9*512
-          gate_shader = prompt_kernel('qwen4_expert_gate',[gf,sgf])
-          down_shader = prompt_kernel(packed ? 'qwen4_expert_down_packed' : 'qwen4_expert_down',[df,sdf])
-          stages << [0,1,[8,logits,ids,routing,256,8]]
-          batches = 9.times.map do |slot|
-            raw_slot = raw+slot*512
-            packed_slot = hidden_q+slot*160
-            gate_args = gates.dup
-            gate_args[1] = raw_slot
-            down_args = output.dup
-            down_args[0] = packed ? packed_slot : raw_slot
-            batch = [[gate_shader,serial_grid,gate_args+[slot]]]
-            batch << [2,16,[raw_slot,0,0,0,0,packed_slot]] if packed
-            batch << [down_shader,serial_grid,down_args+[slot,accum]]
-          end
-          # Transpose [expert][stage] into consecutive serial passes.
-          stages.concat(all_ups ? batches.transpose.flatten(1) : schedule_expert_stages(batches,stagger:stagger))
-        elsif fused_rows
-          mix_op,residual_op = ops[ffn.limit-2,2]
-          _,routed,_,shared,branch = mix_op[2]
-          partials = 512/fused_rows
-          # Use idle rows of the original projection buffers. If the arena
-          # planner placed the residual output over a partial, combine into
-          # the original branch buffer before updating the residual streams.
-          routed += (@batch-partials)*8*@emb
-          shared += (@batch-partials)*@emb
-          overlap = [[routed,8],[shared,1]].any? do |start,slots|
-            start < ffn.output+4*@emb && ffn.output < start+slots*partials*@emb
-          end
-          formats = [gf|(sgf<<8),df|(sdf<<8)|(fused_rows<<16)]
-          args = [input_q,ids,gate.first,up.first,expert_stride(gate[1]),sg.first,su.first,
-                  down.first,expert_stride(down[1]),sd.first,@emb,@table_offset,routed,shared]
-          case ENV.fetch('CITRON_FUSED_EXPERT_ORDER','concurrent')
-          when 'concurrent'
-            stages << [prompt_kernel('qwen4_expert_fused',formats),9*partials,args+[logits,routing]]
-          when 'serial','strict'
-            stages << [0,1,[8,logits,ids,routing,256,8]]
-            shader = prompt_kernel('qwen4_expert_serial',formats)
-            slots = ENV['CITRON_FUSED_EXPERT_ORDER']=='strict' ? 1 : 9
-            (0...9).step(slots) { |i| stages << [shader,partials,args+[i,i+slots]] }
-          else
-            raise ArgumentError, 'unknown fused expert order'
-          end
-          merge = [routed,routing,shared,overlap ? branch : ffn.output,@emb,logits+256,partials,
-                   ffn.residual,ffn.injection,overlap ? 0 : 4]
-          stages << [prompt_kernel('qwen4_expert_merge'),@emb*partials/128,merge]
-          stages << residual_op if overlap
-        elsif gate_streams
-          raw = hidden_q+9*16*10
-          gates[1] = raw
-          stages << [0,1,[8,logits,ids,routing,256,8]]
-          stages << [prompt_kernel('qwen4_ffn_gate_stream',[gf,sgf]),512,gates+[0,0,gate_streams.bit_length-1]]
-          stages << [2,16*9,[raw,0,0,0,0,hidden_q]]
-          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
-        elsif group_size==8 && !four_rows
-          shader = expert_major ? 'qwen4_ffn_gate_expert_major' : 'qwen4_ffn_gate'
-          if scalar && ENV['CITRON_DISPATCH_CONTROL']=='1'
-            # Match the extra eight pairs of joined, 128-group dispatches in
-            # serial decode. Use idle verifier scratch for observable stores.
-            idle = %w[gate down].map { |k| prompt_kernel("qwen4_control_#{k}",[0,0]) }
-            8.times do |i|
-              idle.each { |k| stages << [k,128,[hidden_q+9*160,i]] }
-            end
-          end
-          stages << [prompt_kernel(shader,[gf,sgf]),16*9,gates]
-          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,output]
+          stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
         else
-          stages.concat(grouped_expert_stages(gates,output,[gf,sgf],[df,sdf],group_size,four_rows,expert_major))
+          stages << [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates]
+          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,out]
         end
-        ops[ffn.first...ffn.limit] = stages.map do |kernel,groups,args,*ordering|
-          @short_kernels[kernel] = true if kernel >= KERNELS.size
-          [kernel,groups,args.fill(0,args.size...16),*ordering]
-        end
+        stages
       end
-      ops
-    end
-
-    def grouped_expert_stages(gates,output,gate_formats,down_formats,size,four_rows,expert_major)
-      gate = prompt_kernel(four_rows ? 'qwen4_ffn_gate_rows4' : 'qwen4_ffn_gate_grouped',gate_formats)
-      down = prompt_kernel('qwen4_ffn_down_grouped',down_formats)
-      stages = []
-      chunks = four_rows ? 128 : 16
-      if four_rows
-        # Only scalar decode uses this schedule. The other seven verifier rows
-        # of hidden scratch are idle and can hold the unquantized gate output.
-        hidden = gates[1]
-        raw = hidden+9*16*10
-        gates = gates.dup
-        gates[1] = raw
-        stages << [0,1,[8,gates[11],gates[2],gates[12],256,8]]
-      end
-      batches = (0...8).step(size).map do |slot|
-        count = size+(slot+size==8 ? 1 : 0)
-        ops = [[gate,chunks*count,gates+[slot,count,expert_major ? chunks : 1]]]
-        ops << [2,16*count,[raw+slot*512,0,0,0,0,hidden+slot*16*10]] if four_rows
-        ops << [down,@emb/8,output+[slot,size]]
-      end
-      stages+schedule_expert_stages(batches)
-    end
-
-    def schedule_expert_stages(batches,stagger: false)
-      overlap = ENV['CITRON_EXPERT_OVERLAP']=='1'
-      return batches.flatten(1) unless stagger || overlap
-      stages = []
-      # Each diagonal reads only earlier diagonals' results. Gate the next
-      # batch while reducing the previous one, then join at the last dispatch.
-      depth = batches.first.size
-      (batches.size+depth-1).times do |tick|
-        ready = depth.times.filter_map do |stage|
-          batch = tick-stage
-          batches[batch][stage] if batch.between?(0,batches.size-1)
-        end
-        ready[0...-1].each { |op| op << :independent } if overlap
-        stages.concat(ready)
-      end
-      stages
     end
 
     def recurrent(x)
