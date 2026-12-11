@@ -255,6 +255,10 @@ static VALUE r_last_times(VALUE self, VALUE ctx, VALUE times, VALUE capacity) {
     return INT2NUM(citron_last_times(gpu(ctx), citron_buffer_output(times, sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
 }
 
+static VALUE r_last_ticks(VALUE self, VALUE ctx, VALUE ticks, VALUE capacity) {
+    return INT2NUM(citron_last_ticks(gpu(ctx), citron_buffer_output(ticks, 2 * sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
+}
+
 // An upload may restore a shorter common prefix from a parked session.
 static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes, VALUE data) {
     uint32_t n = NUM2UINT(bytes);
@@ -310,6 +314,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
     rb_define_singleton_method(mod, "record_grid_unjoined", r_record_grid_unjoined, 6);
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
+    rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 6);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
 }

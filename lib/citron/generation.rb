@@ -146,6 +146,13 @@ module Citron
           if decode_times && generated.between?(1,32)
             collect_gpu_times(active, :gpu_times, decode_times)
             profiled_steps += 1
+            if (path = ENV['CITRON_PROFILE_TICKS'])
+              File.open(path, generated == 1 ? 'w' : 'a') do |f|
+                active.each_with_index do |(g,ctx,_),group|
+                  g.gpu_ticks(ctx).each { |label,a,b| f.puts [generated,group,label,'%.0f' % a,'%.0f' % b].join("\t") }
+                end
+              end
+            end
           end
           addr = graphs.last.output*4
           if greedy

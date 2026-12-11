@@ -168,22 +168,35 @@ module Citron
       count = Compute.last_times(ctx, buf, @dispatches.size)
       sums = Hash.new(0.0)
       buf.unpack('d*').first(count).each_with_index do |ms, i|
-        kernel, _, params = @dispatches[i]
-        kernel = @workspace_sources.fetch(kernel,kernel) if @workspace_sources
-        label = if kernel.zero?
-                  "decode_op_#{params.first}"
-                else
-                  @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
-                end
-        if label == 'projection' && ENV['CITRON_PROFILE_WEIGHTS']=='1'
-          @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')] }
-          names = params[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset) }
-          label = "projection #{names.join('+')}"
-        end
-        label = "#{label}_replay" if i.positive? && @dispatches[i].equal?(@dispatches[i-1])
-        sums[label] += ms
+        sums[dispatch_label(i)] += ms
       end
       sums
+    end
+
+    # [label, start ns, end ns] for each timed scalar dispatch of the last run.
+    def gpu_ticks(ctx)
+      buf = "\0" * (16 * @dispatches.size)
+      count = Compute.last_ticks(ctx, buf, @dispatches.size)
+      buf.unpack('d*').first(2*count).each_slice(2).each_with_index.map do |(start, finish), i|
+        [dispatch_label(i), start, finish]
+      end
+    end
+
+    def dispatch_label(i)
+      kernel, _, params = @dispatches[i]
+      kernel = @workspace_sources.fetch(kernel,kernel) if @workspace_sources
+      label = if kernel.zero?
+                "decode_op_#{params.first}"
+              else
+                @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
+              end
+      if label == 'projection' && ENV['CITRON_PROFILE_WEIGHTS']=='1'
+        @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')] }
+        names = params[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset) }
+        label = "projection #{names.join('+')}"
+      end
+      label = "#{label}_replay" if i.positive? && @dispatches[i].equal?(@dispatches[i-1])
+      label
     end
 
     private

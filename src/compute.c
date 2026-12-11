@@ -616,6 +616,17 @@ int citron_last_times(Compute *c, double *ms, uint32_t capacity) {
     return n;
 }
 
+// Absolute device times in ns: start and end of each timed dispatch.
+int citron_last_ticks(Compute *c, double *ns, uint32_t capacity) {
+    uint64_t ticks[MAX_TIMESTAMPS];
+    uint32_t n = c->timed_dispatches;
+    if (!n || n > capacity) return 0;
+    if (vkGetQueryPoolResults(c->device, c->timers, 0, 2*n, sizeof(ticks), ticks, sizeof(*ticks),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
+    for (uint32_t i = 0; i < 2*n; ++i) ns[i] = ticks[i] * (double)c->timestamp_ns;
+    return n;
+}
+
 // Bind another arena on the same device for read-only shader access.
 int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
     if (binding < (dst->host_table_bytes ? 2u : 1u) || binding >= dst->bindings ||
