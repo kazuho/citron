@@ -17,8 +17,10 @@ module Citron
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil)
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
       return 32 if tokens < 4096
+      # Leave room for the two extra passes' KV and recurrent state at 256K.
+      return 128 if looped
       if !verifier && tokens >= 32_768 && model &&
          model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&

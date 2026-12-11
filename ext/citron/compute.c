@@ -150,6 +150,10 @@ static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
     return UINT2NUM(citron_host_table_offset(gpu(ctx)));
 }
 
+static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
+    return INT2NUM(citron_upload_region(gpu(ctx), gpu(owner), NUM2UINT(offset)));
+}
+
 static VALUE r_upload(VALUE self, VALUE ctx) {
     return INT2NUM(citron_upload(gpu(ctx)));
 }
@@ -286,6 +290,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
+    rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);

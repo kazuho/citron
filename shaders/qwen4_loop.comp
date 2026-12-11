@@ -1,0 +1,70 @@
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint phase, entry, input_row, reference, norm, low, delta;
+    uint norm_s, norm_a, matrix_a, matrix_b, state_gate, mix_gate;
+} p;
+shared vec4 sums[128];
+float readf(uint a) { return uintBitsToFloat(w[a]); }
+void reduce(uint lane,vec4 v) {
+    sums[lane]=v;
+    barrier();
+    for(uint d=64; d>0; d/=2) {
+        if(lane<d) sums[lane]+=sums[lane+d];
+        barrier();
+    }
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x,t=gl_WorkGroupID.y,group=gl_WorkGroupID.x;
+    bool entry=p.entry!=0;
+    uint dims=entry ? 16384 : 8192;
+    uint x=p.input_row+t*8192, refrow=p.reference+t*8192;
+    uint base=entry ? refrow : x, prev=entry ? x : refrow;
+    uint norm=p.norm+t*dims, delta=p.delta+t*8192;
+    if(p.phase==1 || p.phase==2) {
+        // The sidecar stores transposed BF16 matrices in input-major order.
+        bool down=p.phase==1;
+        uint cols=down ? 128 : 8192, rows=down ? dims : 128;
+        uint col=group*16+lane%16;
+        uint weights=down ? p.matrix_a : p.matrix_b;
+        uint src=down ? norm : p.low+t*128;
+        float v=0;
+        for(uint i=lane/16;i<rows;i+=8) {
+            uint pair=w[weights+(i*cols+col)/2];
+            float weight=uintBitsToFloat((col%2==0 ? pair<<16 : pair)&0xffff0000u);
+            v=fma(readf(src+i),weight,v);
+        }
+        sums[lane].x=v;
+        barrier();
+        if(lane<16) {
+            for(uint i=16;i<128;i+=16) v+=sums[i+lane].x;
+            w[(down ? p.low+t*128 : delta)+col]=floatBitsToUint(v);
+        }
+        return;
+    }
+    uint stream=group*2048;
+    vec4 ss=vec4(0);
+    for(uint j=lane;j<2048;j+=128) {
+        uint i=stream+j;
+        float a=readf(base+i),s=readf(prev+i);
+        vec4 v=vec4(a,s,0,0);
+        if(p.phase==3) v.zw=vec2(readf(norm+i),readf(delta+i));
+        ss=fma(v,v,ss);
+    }
+    reduce(lane,ss);
+    vec4 rms=sqrt(sums[0]/2048.0+1e-6);
+    for(uint j=lane;j<2048;j+=128) {
+        uint i=stream+j;
+        float a=readf(base+i);
+        if(p.phase==0) {
+            w[norm+i]=floatBitsToUint(readf(prev+i)/rms.y*(1.0+readf(p.norm_s+i)));
+            if(entry) w[norm+8192+i]=floatBitsToUint(a/rms.x*(1.0+readf(p.norm_a+i)));
+        } else {
+            float z=readf(delta+i)*(rms.x/rms.w);
+            float g=readf(p.state_gate+i);
+            float y=entry ? a+g*(readf(norm+i)*(rms.x/rms.z)-a) : g*a;
+            w[x+i]=floatBitsToUint(y+readf(p.mix_gate+i)*z);
+        }
+    }
+}

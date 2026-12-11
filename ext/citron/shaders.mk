@@ -269,3 +269,7 @@ all: build/qwen4_small_wmma.spv
 
 build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSMALL_TILE -O $< -o $@
+
+all: build/qwen4_loop.spv
+build/qwen4_loop.spv: shaders/qwen4_loop.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@

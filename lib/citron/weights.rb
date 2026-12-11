@@ -3,6 +3,23 @@ require_relative 'native'
 
 module Citron
   module Weights
+    def self.loop_adapter(path)
+      require 'digest'
+      require 'json'
+      # This export folds the gates for passes two and three into its tensors.
+      error = "Expected the Looped Qwen4 v2.2 three-pass safetensors adapter at #{path}"
+      File.open(path, 'rb') do |io|
+        raise ArgumentError, error unless io.stat.size == 24_515_568
+        data = io.read
+        raise ArgumentError, error unless Digest::SHA256.hexdigest(data) == '48a982575a45f3da3a5afb3845418cf8ba154d68e696b377ee6262486d498d66'
+        header_size = data.unpack1('Q<')
+        JSON.parse(data.byteslice(8,header_size)).transform_values do |tensor|
+          first,last = tensor.fetch('data_offsets')
+          data.byteslice(8+header_size+first,last-first)
+        end
+      end
+    end
+
     def self.row_size(t)
       ggml_row_size(GGUF::TYPES.index(t.type), t.dims.first)
     end

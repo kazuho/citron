@@ -21,7 +21,7 @@ struct Compute {
     VkBuffer local_buffer, workspace;
     VkDeviceMemory workspace_memory;
     uint32_t workspace_bytes;
-    int owns_workspace;
+    int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
     VkBuffer buffer;
@@ -60,7 +60,7 @@ void citron_free(Compute *c) {
             vkDestroyBuffer(c->device, c->workspace, NULL);
             vkFreeMemory(c->device, c->workspace_memory, NULL);
         }
-        vkDestroyBuffer(c->device, c->local_buffer, NULL);
+        if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
@@ -407,7 +407,7 @@ static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAcce
 
 // Upload the initialized arena once. Only the per-token input and output ranges
 // cross the host bus on replay. The other callers can still use a mapped arena.
-int citron_upload(Compute *c) {
+static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -424,6 +424,24 @@ int citron_upload(Compute *c) {
         .allocationSize = req.size, .memoryTypeIndex = i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
     CHECK(vkBindBufferMemory(c->device, c->local_buffer, c->local_memory, 0));
+    return VK_SUCCESS;
+fail:
+    return rc;
+}
+
+// Recurrent-depth passes share weights in the owner's buffer. Each pass
+// initializes only its disjoint region for state, parameters, and scratch.
+int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
+    VkResult rc;
+    if (offset >= c->bytes || c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    if (owner) {
+        if (!owner->local_buffer || owner->device != c->device || c->bytes > owner->bytes)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        c->local_buffer = owner->local_buffer;
+        c->borrows_local = 1;
+    } else {
+        CHECK(allocate_local(c));
+    }
     VkDescriptorBufferInfo db = {c->local_buffer, 0, c->bytes};
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
@@ -435,7 +453,7 @@ int citron_upload(Compute *c) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(tmp, &begin));
-    VkBufferCopy copy = {0, 0, c->bytes};
+    VkBufferCopy copy = {offset, offset, c->bytes-offset};
     vkCmdCopyBuffer(tmp, c->buffer, c->local_buffer, 1, &copy);
     memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -448,6 +466,8 @@ int citron_upload(Compute *c) {
 fail:
     return rc;
 }
+
+int citron_upload(Compute *c) { return citron_upload_region(c, NULL, 0); }
 
 // Once the device copy is ready, replace the upload allocation with just
 // the host-visible ranges used by the recorded command buffers.

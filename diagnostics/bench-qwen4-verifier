@@ -9,9 +9,11 @@ def median(xs) = xs.sort[xs.size/2]
 
 capacity = 262_144
 batch = nil
+adapter = nil
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] MODEL.gguf PROMPT.txt"
+  opts.banner = "Usage: #{$0} [--context-size N] [--prefill-batch N] [--looped FILE] MODEL.gguf PROMPT.txt"
   opts.on('--prefill-batch N', Integer, 'Prompt batch width') { |n| batch = n }
+  opts.on('--looped FILE', 'Three-pass Qwen4 adapter') { |path| adapter = Citron::Weights.loop_adapter(path) }
   opts.on('--context-size N', Integer, 'Context capacity in tokens') { |n| capacity = n }
 end
 begin
@@ -29,11 +31,11 @@ begin
 ensure
   Citron::Vocab.close(vocab)
 end
-batch ||= Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true)
+batch ||= Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,verifier:true,looped:adapter)
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
-Citron::Qwen4Verifier.open(model,capacity,batch:batch,split_ffn:true) do |v|
+Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:true) do |v|
   puts v.device
   start = clock
   v.prefill(ids)
@@ -48,7 +50,7 @@ Citron::Qwen4Verifier.open(model,capacity,batch:batch,split_ffn:true) do |v|
     offset += keep+1
   end
 end
-Citron::Qwen4Verifier.open(model,capacity,batch:batch) do |v|
+Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   v.prefill(ids)
   widths.each do |width|
     tokens = suffix.first(width)

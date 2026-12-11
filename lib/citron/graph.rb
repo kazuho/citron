@@ -6,11 +6,14 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints
+    attr_reader :input, :output, :position, :checkpoints, :ctx
+    attr_writer :storage_bytes
+    protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1)
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
       @model = model
-      @words = 0
+      @owner, @region_start = owner, start
+      @words = start
       @batch = batch
       @strides = {}
       @temporary = {}
@@ -22,7 +25,7 @@ module Citron
       @variants = {}
       @prompt_kernels = {}
       @quantized = {}
-      @weights = {}
+      @weights = @owner&.weights || {}
       @dispatches = []
       @zero = []
       @kv_layout = []
@@ -44,9 +47,11 @@ module Citron
       place_temporaries unless @temporary.empty?
     end
 
-    def arena_bytes = @words * 4
+    def arena_bytes = @storage_bytes || @words * 4
+    def resident_arena_bytes = @owner ? 0 : arena_bytes
 
     def resident_weight_bytes
+      return 0 if @owner
       @weights.each_value.sum do |_,t,expand|
         weight_row_bytes(t,expand) * t.dims.drop(1).reduce(1, :*)
       end
@@ -68,13 +73,14 @@ module Citron
     attr_accessor :workspace_bytes
 
     def shader_path(name)
-      dir = workspace_bytes ? 'workspace' : '.'
+      dir = workspace_bytes && name != 'qwen4_loop' ? 'workspace' : '.'
       File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
     end
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+        @ctx = ctx
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
@@ -105,15 +111,17 @@ module Citron
           arena[@prompt_base * 4, @prompt_params.bytesize] = @prompt_params if @prompt_params
         end
         upload_extra_parameters(arena)
-        File.open(@model.path, 'rb') do |io|
-          @weights.each_value do |offset, t, expand|
-            Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
+        unless @owner
+          File.open(@model.path, 'rb') do |io|
+            @weights.each_value do |offset, t, expand|
+              Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
+            end
           end
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
-          Compute.check(Compute.upload(ctx))
+          Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
@@ -131,6 +139,7 @@ module Citron
           Compute.input(ctx, @position * 4, 4)
           extra_inputs.each { |addr, words| Compute.input(ctx, addr * 4, words * 4) }
         end
+        record_input_transform(ctx,1)
         record_scalar_grids(ctx)
         record_aux_outputs(ctx,1) if resident
         Compute.output(ctx, @output * 4, @output_size * 4) if resident && readback
@@ -197,6 +206,7 @@ module Citron
       end
       Compute.input(ctx, @position*4, width*4)
       extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
+      record_input_transform(ctx,width)
       dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
     end
 
@@ -215,6 +225,7 @@ module Citron
       @output_size = 1
     end
 
+    def record_input_transform(ctx,width); end
     def record_aux_outputs(ctx,width); end
     def relocate_extra_schedules(resolve); end
     def pinned_temporaries = [@position,@input,@output,*extra_inputs.map(&:first),*@checkpoints.values]
@@ -260,6 +271,7 @@ module Citron
 
     def weight(name)
       key = @layer ? "blk.#{@layer}.#{name}" : name
+      return @weights.fetch(key) if @owner
       @weights[key] ||= begin
         t = @model.tensors.fetch(key)
         tile = tile_formats[t.type]

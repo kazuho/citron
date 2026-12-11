@@ -48,6 +48,10 @@ llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf 
 
 Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
 
+### Optional three-pass adapter
+
+Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
+
 ## Using Citron
 
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`.
