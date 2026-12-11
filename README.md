@@ -22,7 +22,7 @@ git submodule update --init
 rake
 ```
 
-Download the GSQ-RCO model files from [Hugging Face](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and save with the names below:
+Download the GSQ-RCO model files from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and save with the names below:
 
 | Download | Save as |
 | --- | --- |
