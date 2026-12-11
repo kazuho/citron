@@ -2,14 +2,14 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-On revision `5caf6c4`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each workload ran once per mode on one RX 7900 XTX and generated 256 tokens greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
+On revision `72423aa`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each workload ran once per mode on one RX 7900 XTX and generated 256 tokens greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 3,675.5 | 147.81 | 3,432.6 | 171.38 |
-| Python | 3,640.6 | 145.33 | 3,428.2 | 240.70 |
+| English | 3,663.3 | 166.38 | 3,435.7 | 169.47 |
+| Python | 3,662.1 | 165.82 | 3,439.2 | 241.49 |
 
-The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four outputs matched their earlier 65,536-window controls byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
+The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four outputs matched the corresponding runs at `5caf6c4` byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
 
 ## Returning to a cached conversation
 
