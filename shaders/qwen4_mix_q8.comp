@@ -6,10 +6,13 @@
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 // One token row per workgroup row (gl_WorkGroupID.y). Decode passes zero strides.
-layout(push_constant) uniform Params { uint down, weight, normalized, output_row, down_stride, normalized_stride, output_stride; } p;
+// With qx nonzero the 32 mixed channels of a workgroup (one Q8 block) are
+// also packed for the following projections, as prepare would.
+layout(push_constant) uniform Params { uint down, weight, normalized, output_row, down_stride, normalized_stride, output_stride, qx, qx_stride; } p;
 
 shared uint codes[64];
 shared float scales[8];
+shared float mixed_block[32];
 
 void main() {
     uint thread=gl_LocalInvocationIndex, token=gl_WorkGroupID.y;
@@ -38,5 +41,19 @@ void main() {
         float gate=subgroupClusteredAdd(scales[block]*d*float(sum),8);
         mixed+=uintBitsToFloat(w[normalized+row])*(1.0/(1.0+exp(-gate)));
     }
-    if(block==0) w[p.output_row+token*p.output_stride+channel]=floatBitsToUint(mixed*0.25);
+    float mixed_out=mixed*0.25;
+    if(block==0) w[p.output_row+token*p.output_stride+channel]=floatBitsToUint(mixed_out);
+    if(p.qx==0) return;
+    if(block==0) mixed_block[thread/8]=mixed_out;
+    barrier();
+    if(thread<32) {
+        float v=mixed_block[thread];
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint dst=p.qx+token*p.qx_stride+10*gl_WorkGroupID.x, bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(thread==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+        if(thread%4==0) w[dst+1+thread/4]=packed;
+    }
 }

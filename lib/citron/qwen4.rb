@@ -63,6 +63,7 @@ module Citron
       @select_scratch = []
       super(*args, batch: batch, **kwargs)
       @dispatches = short_operations(scalar: true) unless @split_ffn
+      @dispatches = fuse_mix_quantization(@dispatches) unless @split_ffn
       @dispatches = substitute_selection(@dispatches)
       @dispatches = substitute_attention_tiles(@dispatches)
       mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
@@ -520,6 +521,27 @@ module Citron
 
     def independent_slot(op) = op[1].is_a?(String) ? 4 : 3
 
+    # Pack mixer outputs for the next projections inside qwen4_mix_q8
+    # (its workgroup covers one Q8 block of 32 channels).
+    def fuse_mix_quantization(ops, rows = false)
+      mix = prompt_kernel('qwen4_mix_q8')
+      result = []
+      ops.each do |op|
+        kernel, groups, args = op
+        previous = result.last
+        if kernel == 2 && previous && previous[0] == mix && args[0] == previous[2][3] &&
+           args[1,4].all?(&:zero?) && args[6].zero? && previous[2][7].zero?
+          params = previous[2].dup
+          params[7] = args[5]
+          params[8] = rows ? @strides.fetch(args[5]) : 0
+          result[-1] = [previous[0],previous[1],params,*previous[3..]]
+          next
+        end
+        result << op
+      end
+      result
+    end
+
     # Replace op30, op35, op31, op39 and op40 of each attention layer.
     def substitute_selection(ops)
       scratch = @select_scratch.each
@@ -825,6 +847,11 @@ module Citron
     def verify_rows? = @saving_prefix && @batch.between?(2,8) && ENV['CITRON_VERIFY_FUSED'] != '0'
 
     def short_operations(scalar: false)
+      ops = short_operations_unpacked(scalar)
+      verify_rows? && !scalar ? fuse_mix_quantization(ops, true) : ops
+    end
+
+    def short_operations_unpacked(scalar)
       ops = streamed_ffn_operations(scalar)
       return ops unless @emb == 2048
       # Batch-one normalization stages the stream in workgroup memory. The
