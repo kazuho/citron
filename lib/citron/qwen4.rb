@@ -257,26 +257,17 @@ module Citron
     end
 
     def delta_snapshot_address(_state) = nil
+    # Per-row snapshots of a recurrent state during verification.
+    def prefix_state(_state) = 0
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
     def schedule_delta(args, groups)
       vh = groups / 128
       coefficients = @delta_coefficients
-      if (conv = @pending_conv)
-        # Convolution and coefficients for verification rows (qwen4_delta_input).
-        @pending_conv = nil
-        raise 'unexpected convolution output' unless conv[4] == args[1]
-        _, qkvz, filter, history, _, channels = conv
-        raise 'unexpected DeltaNet geometry' unless channels == 128*(2*args[11]+vh) && @strides.fetch(args[1]) == channels
-        params = [qkvz,filter,history,args[1],conv[13],@batch,args[2],args[3],args[4],args[5],coefficients,
-                  args[11],vh,args[12],@strides.fetch(qkvz),@strides.fetch(conv[13])]
-        @prompt_dispatches << [prompt_kernel('qwen4_delta_input'),params.pack('L16'),args[11]+vh*128/256,1]
-      else
-        prepared = args.dup
-        prepared[0], prepared[7] = 33, coefficients
-        prompt_op(0, vh, prepared, 0, @batch)
-      end
+      prepared = args.dup
+      prepared[0], prepared[7] = 33, coefficients
+      prompt_op(0, vh, prepared, 0, @batch)
       saved = delta_snapshot_address(args[6])
       if @batch >= 32 || saved
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
@@ -296,11 +287,6 @@ module Citron
     end
 
     def prompt_op(kernel, groups, args, first, count)
-      # Verification rows: the next DeltaNet update emits the convolution too.
-      if kernel.zero? && args.first == 1 && verify_rows? && args[13] != 0 && first.zero? && ENV['CITRON_DELTA_INPUT'] != '0'
-        @pending_conv = args
-        return
-      end
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
@@ -578,8 +564,8 @@ module Citron
         j = i
         j += 1 until j == ops.size || ops[j].equal?(unit.last)
         raise 'row unit ops were rewritten' if j == ops.size
-        unit.emit.call(stride).each do |kernel,groups,params|
-          @short_kernels[kernel] = true
+        unit.emit.call(stride, rows).each do |kernel,groups,params|
+          @short_kernels[kernel] = true if kernel >= KERNELS.size
           result << [kernel,groups,params.map { |word| resolve.call(word) }.fill(0,params.size...16)]
         end
         i = j+1
@@ -942,22 +928,6 @@ module Citron
           shader = prompt_kernel('qwen4_norm_decode')
           @short_kernels[shader] = true
           result << [shader,streams*16,params.fill(0,params.size...16)]
-        elsif (scalar || verify_rows?) && kernel==2 && args[1,4].all?(&:zero?) && args[6].zero? &&
-              (gate_op=result[-1]) && gate_op[0].zero? && gate_op[2][0]==24 && gate_op[2][3]==args[0] &&
-              (norm_op=result[-2]) && norm_op[0].zero? && norm_op[2][0].zero? && norm_op[2][3]==gate_op[2][2] &&
-              norm_op[2][4]==128 && norm_op[2][6].zero?
-          # DeltaNet head norm, sigmoid gate and Q8 packing in one dispatch.
-          result.pop(2)
-          _, core, weight, _, _, eps = norm_op[2]
-          gate, gated, qx = gate_op[2][1], args[0], args[5]
-          params = [core,weight,gate,gated,qx,eps]
-          params += scalar ? [0,0,0,0] : [core,gate,gated,qx].map { |a| @strides.fetch(a) }
-          params << 128
-          shader = prompt_kernel('qwen4_ssm_gate_q8')
-          @short_kernels[shader] = true
-          result << [shader,norm_op[1],params.fill(0,params.size...16)]
-        elsif scalar && kernel.zero? && args.first==2 && args[10]==128
-          result << [prompt_kernel('qwen4_delta_scalar'),groups/16,args]
         else
           result << op
         end
@@ -1138,15 +1108,46 @@ module Citron
       qkvz = matrix('attn_qkv_gate', x)
       beta_alpha = matrix('ssm_beta_alpha', x)
       conv = alloc(channels)
-      record(0, (channels+63)/64, 1, qkvz, weight('ssm_conv1d.weight').first,
-             state(channels*3), conv, channels)
+      filter, history = weight('ssm_conv1d.weight').first, state(channels*3)
+      record(0, (channels+63)/64, 1, qkvz, filter, history, conv, channels)
+      conv_op = @dispatches.last
       core = alloc(width*vh)
-      record(0, width*vh, 2, conv, view(beta_alpha,vh), beta_alpha, weight('ssm_dt.bias').first,
-             weight('ssm_a').first, state(width*width*vh), core, 0, 0, width, kh, @eps)
+      alpha, dt_bias, ssm_a, delta_state = view(beta_alpha,vh), weight('ssm_dt.bias').first, weight('ssm_a').first, state(width*width*vh)
+      record(0, width*vh, 2, conv, alpha, beta_alpha, dt_bias, ssm_a, delta_state, core, 0, 0, width, kh, @eps)
+      delta_op = @dispatches.last
+      if width == 128
+        # Convolution and recurrent update. Decode: the generic convolution
+        # and qwen4_delta_scalar. Verification rows: qwen4_delta_input
+        # (convolution, coefficients and history snapshots) and
+        # qwen4_verify_delta (update with state snapshots).
+        eps = @eps
+        row_unit(conv_op, delta_op) do |stride, rows|
+          if rows == 1
+            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
+          else
+            conv_saved = prefix_state(history)
+            input = [qkvz,filter,history,conv,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,@delta_coefficients,
+                     kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
+            update = [conv,@delta_coefficients,delta_state,core,kh,vh,rows,@position,prefix_state(delta_state)]
+            [[prompt_kernel('qwen4_delta_input'),[kh+vh*width/256,1],input],
+             [prompt_kernel('qwen4_verify_delta'),[delta_op[1]/2,1],update]]
+          end
+        end
+      end
       gate = view(qkvz,channels)
+      start = @dispatches.size
       normalized = norm(core, 'ssm_norm', width, vh)
       gated = elementwise(24,gate,normalized,width*vh)
       output = matrix('ssm_out',gated)
+      norm_op, _, pack_op = @dispatches[start,3]
+      if width == 128 && pack_op[0] == 2 && pack_op[2][0] == gated
+        # Head RMS norm, sigmoid gate and Q8 packing (qwen4_ssm_gate_q8).
+        norm_weight, eps, qx = norm_op[2][2], norm_op[2][5], pack_op[2][5]
+        row_unit(norm_op, pack_op) do |stride|
+          params = [core,norm_weight,gate,gated,qx,eps,*[core,gate,gated,qx].map(&stride),128]
+          [[prompt_kernel('qwen4_ssm_gate_q8'),vh,params]]
+        end
+      end
       if @batch>=64 && width==128 && TILES.key?(weight('ssm_out.weight')[1].type)
         @recurrent_pack[normalized] = [gate,@quantized.fetch(gated)]
         @recurrent_gated[gated] = true

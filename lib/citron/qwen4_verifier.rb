@@ -70,6 +70,7 @@ module Citron
     end
 
     def delta_snapshot_address(state) = @saving_prefix ? @prefix_states.fetch(state) : nil
+    def prefix_state(state) = @prefix_states.fetch(state)
 
     def token_fields(op)
       @saving_prefix && STATE_OPERANDS.key?(op) ? super+[13] : super
