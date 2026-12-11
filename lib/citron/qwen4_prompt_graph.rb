@@ -24,7 +24,15 @@ module Citron
     def self.build_slice(model,slice,capacity,batch,options)
       begin
         graph = new(model,slice,capacity,batch:batch,checkpoints:false,**options)
-        return [graph] if graph.arena_bytes <= 0xffff_ffff
+        if graph.arena_bytes <= 0xffff_ffff
+          # The PLE input is uploaded at the group boundary. Starting its
+          # layer there lets the shared input rows expire before later layers.
+          if graph.ple_input && graph.ple_input >> 30 == 1
+            i = slice.index { |layer| model.metadata.fetch('qwen4exp.ple.layers').include?(layer) }
+            return [slice.take(i),slice.drop(i)].flat_map { |part| build_slice(model,part,capacity,batch,options) } if i && i.positive?
+          end
+          return [graph]
+        end
       rescue RangeError => e
         raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
       end
@@ -125,37 +133,34 @@ module Citron
       [locations,stop]
     end
 
-    # These shaders bind descriptors by tensor operand. Split a pipeline only
-    # when different dispatches place one of those operands in another buffer.
-    FIXED_BUFFER_FIELDS = {
-      'qwen4_router_prompt' => [1,2],
-      'qwen4_router8_prompt' => [1,2],
-      'qwen4_half_planes_prompt' => [0,2,6,7]
-    }.transform_values { |fields| fields.sum { |field| 1 << field } }.freeze
-
+    # Pipelines sharing the same tensor layout share one specialization. The
+    # primary decode pipeline is created before its layout is available.
     def workspace_masks
+      return @workspace_masks if @workspace_masks
       kernels = @prompt_kernels.invert
-      first_layout = {}
+      variants = @variants.invert
+      primary = [decode_shader, attention_shader, 'prepare']
       masks = {}
-      collect = lambda do |id,values,dispatch=nil|
-        shared = values.each_index.sum { |i| (values[i] >> 30 == 1 ? 1 : 0) << i }
-        shader,formats = kernels[id]
-        if dispatch && (fields = FIXED_BUFFER_FIELDS[shader])
-          layout = shared & fields
-          if (first_layout[id] ||= layout) != layout
-            dispatch[0] = id = prompt_kernel(shader, formats, storage: layout)
-          end
+      @workspace_sources = {}
+      bind = lambda do |op, words|
+        id = op.first
+        shared = words.each_index.sum { |i| words[i] >> 30 == 1 ? 1 << i : 0 }
+        if id.zero? || (masks.key?(id) && masks[id].last != shared)
+          shader, formats = kernels[id]
+          shader ||= primary[id] || 'tile_matvec'
+          formats ||= variants[id]
+          variant = prompt_kernel(shader, formats, storage: shared)
+          @workspace_sources[variant] = id
+          op[0] = id = variant
         end
-        entry = masks[id] ||= [0xffff,0xffff]
-        entry[0] &= ~shared
-        entry[1] &= shared
+        masks[id] = [0xffff ^ shared, shared]
       end
-      @dispatches.each { |id,_,values| collect.call(id,values) }
+      @dispatches.each { |op| bind.call(op,op[2]) }
       schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last)]
       schedules.compact.each do |schedule|
-        schedule.each { |op| collect.call(op[0],op[1].unpack('L16'),op) }
+        schedule.each { |op| bind.call(op,op[1].unpack('L16')) }
       end
-      masks
+      @workspace_masks = masks
     end
 
     def attention_workspace(stride, slots)
@@ -168,6 +173,15 @@ module Citron
 
   class Qwen4CompletionGraph < Qwen4PromptGraph
     private
+
+    def pinned_temporaries
+      @shared_scratch ? super - [@ple_input] : super
+    end
+
+    def pack_temporaries(spans,base)
+      spans.fetch(@ple_input)[0] = 0 if @shared_scratch && @ple_input
+      super
+    end
 
     def build_prompt_schedule
       super

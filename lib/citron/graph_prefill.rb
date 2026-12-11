@@ -8,6 +8,7 @@ module Citron
       sums = Hash.new(0.0)
       buf.unpack('d*').first(count).each_with_index do |ms, i|
         kernel, params = dispatches[i]
+        kernel = @workspace_sources.fetch(kernel,kernel) if @workspace_sources
         shader = @prompt_kernels.key(kernel)&.first
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',

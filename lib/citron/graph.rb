@@ -160,6 +160,7 @@ module Citron
       sums = Hash.new(0.0)
       buf.unpack('d*').first(count).each_with_index do |ms, i|
         kernel, _, params = @dispatches[i]
+        kernel = @workspace_sources.fetch(kernel,kernel) if @workspace_sources
         label = if kernel.zero?
                   "decode_op_#{params.first}"
                 else

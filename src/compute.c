@@ -551,6 +551,12 @@ int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t c
 void citron_input(Compute *c, uint64_t offset, uint32_t bytes) {
     uint32_t host=transfer_offset(c,offset,bytes);
     if (host==UINT32_MAX) { c->invalid_transfer=1; return; }
+    // A shared input may reuse bytes just read by the preceding group's
+    // compute dispatches or residual copy. Order the overwrite after both.
+    if (offset >> 32)
+        memory_barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkBufferCopy copy = {host, (uint32_t)offset, bytes};
     vkCmdCopyBuffer(c->cmd, c->buffer, offset>>32 ? c->workspace : c->local_buffer, 1, &copy);
     memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
