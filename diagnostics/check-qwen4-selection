@@ -337,3 +337,39 @@ vk.open(words*4,shader.call('qwen4_delta_prompt')) do |ctx,arena|
   abort 'recurrent kernel wrote padding' unless arena[outputs.last*4+empty.bytesize-tail,tail]==empty.byteslice(-tail,tail)
   puts "single-wave recurrence matched the 64-lane state and all #{tokens} valid rows bit for bit"
 end
+
+# Compare against the three production stages, including scale and sum words.
+heads, tokens = 4, 64
+channels = heads*128
+stride = 3*channels
+words = 0
+take = ->(n) { base=words; words+=n; base }
+core, weights, raw = [tokens*channels,128,tokens*stride].map(&take)
+gate = raw + stride-channels
+norm, gated = 2.times.map { take.call(tokens*channels) }
+packed_words = tokens*heads*4*10
+reference, fused = 2.times.map { take.call(packed_words) }
+epsilon = [1e-6].pack('e').unpack1('L')
+vk.open(words*4,shader.call('decode_qwen4')) do |ctx,arena|
+  %w[prepare qwen4_recurrent_pack].each do |name|
+    code = File.binread(shader.call(name))
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+  end
+  [[core,tokens*channels],[weights,128],[raw,tokens*stride]].each do |addr,size|
+    arena[addr*4,size*4] = Array.new(size) { rng.rand*8-4 }.pack('e*')
+  end
+  arena[core*4,128*4] = "\0"*(128*4)
+  params = ->(*args) { args.pack('L*').ljust(64,"\0") }
+  tokens.times do |t|
+    row = t*channels
+    vk.record(ctx,0,params.call(0,core+row,weights,norm+row,128,epsilon),heads)
+    vk.record(ctx,0,params.call(24,gate+t*stride,norm+row,gated+row,channels),channels/64)
+    vk.record(ctx,1,params.call(gated+row,0,0,0,0,reference+t*heads*40),heads*4)
+  end
+  vk.record_grid(ctx,2,params.call(core,gate,weights,fused,stride,epsilon),heads,tokens,1)
+  vk.check(vk.finish(ctx))
+  vk.check(vk.run(ctx))
+  bytes = packed_words*4
+  abort 'recurrent Q8 handoff differs' unless arena[reference*4,bytes]==arena[fused*4,bytes]
+  puts "recurrent RMS, gate and Q8 packing matched across #{tokens*heads*4} blocks"
+end

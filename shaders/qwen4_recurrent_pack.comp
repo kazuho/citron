@@ -1,0 +1,33 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+#include "private_words.glsl"
+layout(push_constant) uniform Params { uint core,gate,weight,q8,gate_stride,eps; } p;
+uint lane=gl_LocalInvocationIndex;
+shared float scratch[64];
+#define QWEN4
+#include "wave_sum64.glsl"
+
+void main() {
+    uint head=gl_WorkGroupID.x,token=gl_WorkGroupID.y;
+    uint row=token*gl_NumWorkGroups.x+head,base=p.core+row*128;
+    vec2 x=uintBitsToFloat(uvec2(w[base+lane],w[base+lane+64]));
+    // Match the staged RMS sum: accumulate lane+64 after rounding the first square.
+    float inv=inversesqrt(sum64(fma(x.y,x.y,x.x*x.x))/128.0+uintBitsToFloat(p.eps));
+    for(uint i=0;i<2;i++) {
+        uint c=lane+64*i;
+        float g=uintBitsToFloat(w[p.gate+token*p.gate_stride+head*128+c]);
+        precise float norm=x[i]*inv*uintBitsToFloat(private_words[p.weight+c]);
+        precise float value=norm*(1.0/(1.0+exp(-g)));
+        float scale=subgroupClusteredMax(abs(value),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(value/scale));
+        int sum=subgroupClusteredAdd(code,32);
+        uint q=p.q8+(row*4+c/32)*10;
+        if(lane%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(sum); }
+        uint bits=uint(code)&255u;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(lane%4==0) w[q+1+(lane%32)/4]=packed;
+    }
+}

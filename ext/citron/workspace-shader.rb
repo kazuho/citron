@@ -32,6 +32,7 @@ name = File.basename(source,'.spv')
 fields = case name
          when /panel|segment_prompt|routed_wmma|projection.*_prompt|tile_matvec|tile_prompt|verify[24]|verify_partial|expert_prompt|iq4_matrix/
            [0,1,2,4,5,6,7,8,10]
+         when /recurrent_pack/ then [0,1,3]
          when /mixer_down/ then [0,2,3]
          when /combine_norm/ then [0,1,2,3,5,6]
          when /dense_wmma|small_wmma|hc_wmma/ then [0,1,2,6,7]

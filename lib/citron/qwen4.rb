@@ -42,6 +42,8 @@ module Citron
       @prefill_mix = {}
       @mixer_down_q8 = {}
       @mixer_low = {}
+      @recurrent_pack = {}
+      @recurrent_gated = {}
       @q8_mix_weights = {}.compare_by_identity
       @use_langfix = langfix
       @split_ffn = split_ffn
@@ -149,6 +151,9 @@ module Citron
     def decode_shader = 'decode_qwen4'
 
     def temporary_operands(kernel, args)
+      if kernel.zero? && args.first.zero? && (pack = @recurrent_pack[args[3]])
+        return args + pack
+      end
       if kernel >= KERNELS.size && (dest = @mixer_down_q8[args[2]] || @routed_quant[args[2]])
         return args + [dest]
       end
@@ -245,6 +250,16 @@ module Citron
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
       return if kernel==2 && first.zero? && count>=512 && @routed_quant.key?(args[0])
+      if first.zero? && count>=64
+        if kernel.zero? && args.first.zero? && (pack = @recurrent_pack[args[3]])
+          gate,q8 = pack
+          params = [args[1],gate,args[2],q8,@strides.fetch(gate),args[5]]
+          @prompt_dispatches << [prompt_kernel('qwen4_recurrent_pack'),params.pack('L*').ljust(64,"\0"),groups,count]
+          return
+        end
+        return if kernel.zero? && args.first==24 && @recurrent_gated.key?(args[3])
+        return if kernel==2 && @recurrent_gated.key?(args[0])
+      end
       if first.zero? && packed_mixer_width?(count)
         return if kernel.zero? && args.first == 21 && @mixer_down_q8.key?(args[1])
         return if kernel == 2 && @mixer_low.key?(args[0])
@@ -881,7 +896,15 @@ module Citron
       core = alloc(width*vh)
       record(0, width*vh, 2, conv, view(beta_alpha,vh), beta_alpha, weight('ssm_dt.bias').first,
              weight('ssm_a').first, state(width*width*vh), core, 0, 0, width, kh, @eps)
-      matrix('ssm_out', elementwise(24, view(qkvz,channels), norm(core, 'ssm_norm', width, vh), width*vh))
+      gate = view(qkvz,channels)
+      normalized = norm(core, 'ssm_norm', width, vh)
+      gated = elementwise(24,gate,normalized,width*vh)
+      output = matrix('ssm_out',gated)
+      if @batch>=64 && width==128 && TILES.key?(weight('ssm_out.weight')[1].type)
+        @recurrent_pack[normalized] = [gate,@quantized.fetch(gated)]
+        @recurrent_gated[gated] = true
+      end
+      output
     end
 
     def ple(x)
