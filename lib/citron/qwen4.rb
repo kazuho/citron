@@ -62,9 +62,9 @@ module Citron
       @select_scratch = []
       @row_units = []
       super(*args, batch: batch, **kwargs)
-      @dispatches = short_operations(scalar: true) unless @split_ffn
-      @dispatches = substitute_selection(@dispatches)
-      @dispatches = substitute_attention_tiles(@dispatches)
+      # Row units also define decode arithmetic shared with verification,
+      # so they apply even when the FFN stays split for diagnostics.
+      @dispatches = @split_ffn ? apply_row_units(@dispatches, 1) : short_operations(scalar: true)
       mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
       if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
         # The immediate replay overwrites the same gate output. Give it a
@@ -352,14 +352,6 @@ module Citron
         # Select the pools for each window before the next window reuses its scores.
         return
       end
-      if kernel.zero? && args.first == 31 && @saving_prefix && @batch <= SELECT_ROWS &&
-         (grid = @pool_score_grids[args[1]]) && first.zero?
-        address, tiles, stride = @select_scratch.fetch(@pool_score_grids.keys.index(args[1]))
-        select_dispatches(grid.last, args, address, tiles, stride).each do |k,groups,params|
-          @prompt_dispatches << [k,params.pack('L*').ljust(64,"\0"),groups,@batch]
-        end
-        return
-      end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         scores = args[1]
         slots = @partial_slots.fetch(scores)
@@ -387,12 +379,6 @@ module Citron
     # partial vector for every 16-position tile.
     def schedule_prompt_attention(groups, args, head_groups, merge)
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
-      if verify_rows? && sparse_tiles?(args) && @partial_slots.fetch(scratch) >= @batch && @strides.fetch(last) == 1
-        kernel, grid, params, merged = sparse_tiles_dispatch(args, merge, [q,scratch,selected].map { |a| @strides.fetch(a) })
-        @prompt_dispatches << [kernel,params.pack('L*').ljust(64,"\0"),grid,@batch]
-        prompt_op(0, head_groups, merged, 0, @batch)
-        return
-      end
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
       if repeats == 8 && @batch >= 512
@@ -494,21 +480,21 @@ module Citron
       [prompt_kernel('qwen4_sparse_tiles'),[splits,kvheads],params,merge]
     end
 
-    # Replace each sparse attention dispatch (kernel 1) and its merge for decode.
-    def substitute_attention_tiles(ops)
-      result = []
-      ops.each_with_index do |op,i|
-        kernel, _, args = op
-        if kernel == 1 && sparse_tiles?(args)
-          merge = ops[i+1]
-          k, g, params, merged = sparse_tiles_dispatch(args, merge[2], [0,0,0])
-          result << [k,g,params.fill(0,params.size...16)]
-          merge[2] = merged
-        else
-          result << op
+    # Sparse attention and its op13 merge for decode and verification rows.
+    def attention(x)
+      start = @dispatches.size
+      output = super
+      i = @dispatches.index.with_index { |op,k| k >= start && op[0] == 1 }
+      tile_op, merge_op = @dispatches[i,2] if i
+      if tile_op && sparse_tiles?(tile_op[2])
+        q, _, _, partial, last, _, _, _, _, selected = tile_op[2]
+        row_unit(tile_op, merge_op) do |stride, rows|
+          raise 'unsupported verification attention layout' if rows > 1 && (@partial_slots.fetch(partial) < rows || @strides.fetch(last) != 1)
+          kernel, grid, params, merged = sparse_tiles_dispatch(tile_op[2], merge_op[2], [q,partial,selected].map(&stride))
+          [[kernel,grid,params],[0,merge_op[1],merged]]
         end
       end
-      result
+      output
     end
 
     # Consecutive projections of the same input (attention Q/K/V, the
@@ -536,9 +522,10 @@ module Citron
 
     # A row unit replaces a run of recorded generic ops (identified by the
     # first and last op objects) in decode and in verification widths 2-8.
-    # Its emitter returns [kernel, groups, params] for `rows` token rows;
-    # `stride` gives an operand's per-row stride (zero for one row).
-    # Prefill keeps the generic ops.
+    # Its emitter returns [kernel, groups, params, y] for `rows` token rows:
+    # groups is x or [x, z], y defaults to one workgroup row per token row,
+    # and kernel 0 entries stay generic ops. `stride` gives an operand's
+    # per-row stride (zero for one row). Prefill keeps the generic ops.
     RowUnit = Struct.new(:first, :last, :emit, :state)
 
     def row_unit(first, last, &emit)
@@ -564,32 +551,16 @@ module Citron
         j = i
         j += 1 until j == ops.size || ops[j].equal?(unit.last)
         raise 'row unit ops were rewritten' if j == ops.size
-        unit.emit.call(stride, rows).each do |kernel,groups,params|
-          @short_kernels[kernel] = true if kernel >= KERNELS.size
-          result << [kernel,groups,params.map { |word| resolve.call(word) }.fill(0,params.size...16)]
+        unit.emit.call(stride, rows).each do |kernel,groups,params,y|
+          params = params.map { |word| resolve.call(word) }.fill(0,params.size...16)
+          if rows > 1 && kernel >= KERNELS.size
+            # Verification rows: y rows of workgroups (default one per row).
+            result << [:direct,nil,[kernel,params.pack('L16'),groups,y || rows]]
+          else
+            result << [kernel,groups,params]
+          end
         end
         i = j+1
-      end
-      result
-    end
-
-    # Replace op30, op35, op31, op39 and op40 of each attention layer.
-    def substitute_selection(ops)
-      scratch = @select_scratch.each
-      result = []
-      i = 0
-      while i < ops.size
-        kernel, _, args = ops[i]
-        if kernel.zero? && args.first == 30
-          codes = ops[i,5].map { |k,_,a| k.zero? ? a.first : nil }
-          raise 'unexpected pool selection sequence' unless codes == [30,35,31,39,40]
-          address, tiles, stride = scratch.next
-          result.concat(select_dispatches(args, ops[i+2][2], address, tiles, stride).map { |k,g,a| [k,g,a.fill(0,a.size...16)] })
-          i += 5
-        else
-          result << ops[i]
-          i += 1
-        end
       end
       result
     end
@@ -787,7 +758,15 @@ module Citron
       ranked = reserve(1+2*tiles256)
       record(0, 1, 31, scores, selected, last, @position, budget/pool, bins, ranked)
       [39,40].each { |op| record(0,tiles256,op,scores,selected,ranked,@position,budget/pool) }
-      @select_scratch << [reserve(SELECT_ROWS*select_scratch_words(blocks)),tiles256,@strides.fetch(scores)]
+      scratch = reserve(SELECT_ROWS*select_scratch_words(blocks))
+      @select_scratch << [scratch,tiles256,@strides.fetch(scores)]
+      # Pool selection for decode and verification rows (qwen4_select.comp).
+      score_op = @pool_score_grids.fetch(scores)
+      cutoff_op = @dispatches[-3]
+      score_stride = @strides.fetch(scores)
+      row_unit(score_op, @dispatches.last) do |_stride|
+        select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride)
+      end
       [selected,last,budget+pool-1]
     end
 
@@ -1129,8 +1108,8 @@ module Citron
             input = [qkvz,filter,history,conv,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,@delta_coefficients,
                      kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
             update = [conv,@delta_coefficients,delta_state,core,kh,vh,rows,@position,prefix_state(delta_state)]
-            [[prompt_kernel('qwen4_delta_input'),[kh+vh*width/256,1],input],
-             [prompt_kernel('qwen4_verify_delta'),[delta_op[1]/2,1],update]]
+            [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
+             [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]]
           end
         end
       end

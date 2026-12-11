@@ -56,7 +56,10 @@ module Citron
       @prompt_dispatches = []
       loop do
         kernel, groups, args = ops.next
-        if kernel == 1
+        if kernel == :direct
+          # A row unit's dispatch for verification rows.
+          @prompt_dispatches << args
+        elsif kernel == 1
           merge_kernel, heads, merge = ops.next
           raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
           schedule_prompt_attention(groups, args, heads, merge)
