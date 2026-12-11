@@ -235,6 +235,16 @@ WORKSPACE_SHADERS = attention_tile attention_tile_prompt attention_tile_prompt_s
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
 
+PROMPT_OPERANDS = qwen4_router_prompt qwen4_router8_prompt qwen4_half_planes_prompt
+$(addprefix build/,$(addsuffix .spv,$(PROMPT_OPERANDS))): shaders/prompt_operands.glsl shaders/private_words.glsl
+
+build/workspace/qwen4_router8_prompt.spv: ROUTER_FLAGS = -DROUTER_ROWS=8
+build/workspace/qwen4_router8_prompt.spv build/workspace/qwen4_router_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_sum64.glsl
+build/workspace/qwen4_half_planes_prompt.spv: shaders/qwen4_half_planes_prompt.comp
+$(addprefix build/workspace/,$(addsuffix .spv,$(PROMPT_OPERANDS))): shaders/prompt_operands.glsl shaders/private_words.glsl
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DSHARED_WORKSPACE $(ROUTER_FLAGS) $(filter %.comp,$^) -o $@
+
 build/workspace/%.spv: build/%.spv ext/citron/workspace-shader.rb
 	@mkdir -p $(@D)
 	ruby ext/citron/workspace-shader.rb $< $@

@@ -35,8 +35,8 @@ module Citron
     def token_fields(op) = TOKEN_ARGS.fetch(op)
     def serial_op?(op) = [1,2].include?(op)
 
-    def prompt_kernel(shader, formats = nil)
-      @prompt_kernels[[shader, formats]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
+    def prompt_kernel(shader, formats = nil, storage: nil)
+      @prompt_kernels[[shader, formats, storage]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
     end
 
     def prompt_operations = @dispatches

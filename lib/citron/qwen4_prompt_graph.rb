@@ -125,10 +125,27 @@ module Citron
       [locations,stop]
     end
 
+    # These shaders bind descriptors by tensor operand. Split a pipeline only
+    # when different dispatches place one of those operands in another buffer.
+    FIXED_BUFFER_FIELDS = {
+      'qwen4_router_prompt' => [1,2],
+      'qwen4_router8_prompt' => [1,2],
+      'qwen4_half_planes_prompt' => [0,2,6,7]
+    }.transform_values { |fields| fields.sum { |field| 1 << field } }.freeze
+
     def workspace_masks
+      kernels = @prompt_kernels.invert
+      first_layout = {}
       masks = {}
-      collect = lambda do |id,values|
+      collect = lambda do |id,values,dispatch=nil|
         shared = values.each_index.sum { |i| (values[i] >> 30 == 1 ? 1 : 0) << i }
+        shader,formats = kernels[id]
+        if dispatch && (fields = FIXED_BUFFER_FIELDS[shader])
+          layout = shared & fields
+          if (first_layout[id] ||= layout) != layout
+            dispatch[0] = id = prompt_kernel(shader, formats, storage: layout)
+          end
+        end
         entry = masks[id] ||= [0xffff,0xffff]
         entry[0] &= ~shared
         entry[1] &= shared
@@ -136,7 +153,7 @@ module Citron
       @dispatches.each { |id,_,values| collect.call(id,values) }
       schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last)]
       schedules.compact.each do |schedule|
-        schedule.each { |id,data,*_| collect.call(id,data.unpack('L16')) }
+        schedule.each { |op| collect.call(op[0],op[1].unpack('L16'),op) }
       end
       masks
     end

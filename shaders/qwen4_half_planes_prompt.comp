@@ -2,7 +2,8 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 layout(local_size_x=128) in;
-layout(binding=0,std430) buffer Arena { uint w[]; };
+#include "prompt_operands.glsl"
+#include "private_words.glsl"
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
 #define CHANNELS 4
 #define TOKENS 8
@@ -20,11 +21,11 @@ void main() {
             vec2 weight[CHANNELS];
             [[unroll]] for(uint r=0;r<CHANNELS;r++) {
                 uint at=p.a+((row+4*r)*blocks+base)*16+j*32+lane;
-                weight[r]=unpackHalf2x16(w[at]);
+                weight[r]=unpackHalf2x16(private_words[at]);
             }
             [[unroll]] for(uint t=0;t<TOKENS;t++) {
-                uint at=p.x+((first+t)*blocks+base)*32+2*j*32+lane;
-                vec2 x=uintBitsToFloat(uvec2(w[at],w[at+32]));
+                uint at=((first+t)*blocks+base)*32+2*j*32+lane;
+                vec2 x=uintBitsToFloat(uvec2(OPERAND_WORD(0,p.x,at),OPERAND_WORD(0,p.x,at+32)));
                 [[unroll]] for(uint r=0;r<CHANNELS;r++) part[r][t]+=dot(weight[r],x);
             }
         }
@@ -34,9 +35,9 @@ void main() {
         float v=subgroupClusteredAdd(sums[r][t],32);
         if(lane==0) {
             uint outpos=(first+t)*p.rows+row+r*4;
-            if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+first+t]);
-            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+outpos]);
-            w[p.outvec+outpos]=floatBitsToUint(v);
+            if(p.inv!=0) v*=uintBitsToFloat(OPERAND_WORD(7,p.inv,first+t));
+            if(p.residual!=0) v+=uintBitsToFloat(OPERAND_WORD(6,p.residual,outpos));
+            OPERAND_WORD(2,p.outvec,outpos)=floatBitsToUint(v);
         }
     }
 }
