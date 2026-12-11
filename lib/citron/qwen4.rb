@@ -40,7 +40,6 @@ module Citron
       @prefill_combine = {}
       @combined_norm = {}
       @prefill_mix = {}
-      @mixed_layout = {}
       @mixer_down_q8 = {}
       @mixer_low = {}
       @recurrent_pack = {}
@@ -162,7 +161,7 @@ module Citron
         return args + combined + @stream_prepares.fetch(args[2])[1,3]
       end
       if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
-        return args + [mix.last,@quantized.fetch(args[3])]
+        return args + [mix.last]
       end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         # Later score windows still read the queries after the first selector writes.
@@ -275,12 +274,9 @@ module Citron
           return
         end
       end
-      return if kernel==2 && first.zero? && count%128==0 && @mixed_layout.key?(args[0])
       if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
         weight,quantized = mix
-        mixed = args[3]
-        transposed = @mixed_layout[mixed] == :transposed
-        params = [args[1],quantized,mixed,256,weight,0,0,0,0,8192,@quantized.fetch(mixed),transposed ? 1 : 0]
+        params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
         @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
         return
       end
@@ -469,16 +465,11 @@ module Citron
           return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
-          projection = [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
-          if @batch%128==0 && @mixed_layout[args[0]] == :transposed
-            @prompt_dispatches << projection
-            return
-          end
           transpose = prompt_kernel('qwen4_transpose_input')
           address = [args[0]].pack('L').ljust(64,"\0")
           grid = @batch*args[3]/1024
           @prompt_dispatches << [transpose,address,grid,1]
-          @prompt_dispatches << projection
+          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
@@ -641,7 +632,6 @@ module Citron
         if @batch >= 128
           low_q = @quantized.fetch(low)
           @prefill_mix[gates] = [up.first,low_q]
-          @mixed_layout[mixed] = :rows
           tensor = weight("#{down_name}.weight")[1]
           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
             @mixer_down_q8[down] = low_q
@@ -651,21 +641,6 @@ module Citron
         @q8_mix_weights[@dispatches.last] = up.first
       end
       [mixed, view(down,rank)]
-    end
-
-    # A mixer can write the half-plane layout directly when every projection
-    # reading FP32 accepts it. Compact projections use the separate Q8 blocks.
-    def select_mixed_layout(mixed, readers)
-      formats = []
-      readers.each do |kernel,_,args|
-        next unless args.include?(mixed)
-        next if kernel==2 && args[0]==mixed
-        return unless args[0]==mixed && (pair=@variants.key(kernel)) && pair.last.zero?
-        formats << pair.first
-      end
-      if formats.include?(HALF_PLANES) && formats.all? { |f| f==HALF_PLANES || f>=32 }
-        @mixed_layout[mixed] = :transposed
-      end
     end
 
     def combine(x, branch, inject)
@@ -681,9 +656,7 @@ module Citron
       start = @dispatches.size
       x = ple(x) if meta('ple.layers').include?(layer)
       mixed, inject = mix(x, 'hc_attn')
-      first = @dispatches.size
       branch = meta('attention.recurrent_layers').fetch(layer) == 1 ? recurrent(mixed) : attention(mixed)
-      select_mixed_layout(mixed,@dispatches.drop(first)) if @mixed_layout.key?(mixed)
       x = combine(x, branch, inject)
       mixed, inject = mix(x, 'hc_ffn')
       first = @dispatches.size
