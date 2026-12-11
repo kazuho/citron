@@ -2,6 +2,10 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#ifdef FUSE_HC
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #ifdef SMALL_TILE
@@ -14,7 +18,7 @@
 layout(local_size_x=2*TILE) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
-layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,result_q,transposed;} p;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TILE*36], b_tile[TILE*36];
 #include "qwen4_matrix_half.glsl"
@@ -78,7 +82,27 @@ void main() {
             float x=uintBitsToFloat(w[p.x+(t*4+stream)*2048+c]);
             mixed+=x*(1.0/(1.0+exp(-acc[stream*2+i][e])));
         }
-        w[p.outvec+t*2048+c]=floatBitsToUint(mixed*0.25);
+        uint column=p.transposed!=0 ? (c/1024)*1024+(c%32)*32+(c%1024)/32 : c;
+        uint value=floatBitsToUint(mixed*0.25);
+        w[p.outvec+t*2048+column]=value;
+        a_tile[(t-token)*32+c%32]=value;
+    }
+    // The two waves producing each 32-channel row meet here. The same LDS
+    // storage held their projection inputs until the final matrix multiply.
+    barrier();
+    for(uint i=tid;i<TILE*32;i+=2*TILE) {
+        uint q=p.result_q+((token+i/32)*64+channel/32)*10;
+        float value=uintBitsToFloat(a_tile[i]);
+        float scale=subgroupClusteredMax(abs(value),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(value/scale));
+        int total=subgroupClusteredAdd(code,32);
+        if(i%32==0) {
+            w[q]=floatBitsToUint(scale);
+            w[q+9]=uint(total);
+        }
+        uint bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(i%4==0) w[q+1+(i%32)/4]=packed;
     }
 #else
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {

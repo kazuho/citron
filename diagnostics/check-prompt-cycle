@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-require_relative '../lib/citron/qwen4'
+require_relative '../lib/citron/qwen4_verifier'
 
 require 'optparse'
 
@@ -59,3 +59,29 @@ expected = {}
     end
   end
 end
+
+# Width 128 can change the FP32 layout for projections. DFlash2 also reads
+# this layer's mixer output directly, in its original channel order.
+features = [64,128].map do |batch|
+  graph = Citron::Qwen4VerifierGraph.new(model,20...21,4096,batch:batch,taps:[20])
+  result = []
+  graph.run(resident:true,readback:false) do |ctx,arena,_|
+    (0...128).each_slice(batch) do |positions|
+      input = vectors.slice(positions.first,batch).join
+      arena[graph.input*4,input.bytesize] = input
+      if graph.ple_input
+        rows = ple.slice(positions.first,batch).join
+        arena[graph.ple_input*4,rows.bytesize] = rows
+      end
+      arena[graph.position*4,batch*4] = positions.pack('L*')
+      Citron::Compute.check(Citron::Compute.run_chain([ctx],1,1))
+      Citron::Compute.check(Citron::Compute.run_chain([ctx],1,Citron::Qwen4VerifierGraph::PROMPT_FEATURES))
+      result.concat(arena[graph.tap*4,batch*8192].unpack('e*'))
+    end
+  end
+  result
+end
+staged, packed = features
+error = Math.sqrt(packed.zip(staged).sum { |a,b| (a-b)**2 } / staged.sum { |v| v*v })
+abort "DFlash2 feature layout mismatch, relative L2 #{error}" unless error<0.01
+puts "DFlash2 mixer feature tap matched the staged layout within relative L2 %.6g" % error

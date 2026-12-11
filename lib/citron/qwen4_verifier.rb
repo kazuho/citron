@@ -52,6 +52,11 @@ module Citron
       result
     end
 
+    # The drafter reads tapped mixer features in the original channel order.
+    def select_mixed_layout(mixed, readers)
+      super unless mixed == @tap
+    end
+
     def state(words)
       live = super
       saved = reserve(7*words)
