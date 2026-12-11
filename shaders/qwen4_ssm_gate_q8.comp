@@ -1,0 +1,45 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// DeltaNet output preparation for one 128-channel head of one token row
+// (gl_WorkGroupID.y): the per-head RMS norm (op 0), the sigmoid gate
+// (op 24) and Q8 packing for ssm_out (prepare), with the same arithmetic
+// as those three dispatches.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint core,weight,gate,gated,qx,eps,core_stride,gate_stride,gated_stride,qx_stride,dim;
+} p;
+shared float scratch[64];
+uint lane=gl_LocalInvocationID.x;
+#define QWEN4
+#include "wave_sum64.glsl"
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint head=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+    uint base=p.core+token*p.core_stride+head*128;
+    // op 0, written exactly as norm() in decode.comp (dim is 128).
+    float ss=0;
+    for(uint t=lane;t<p.dim;t+=64) { float x=uintBitsToFloat(w[base+t]); ss += x*x; }
+    float inv=inversesqrt(sum64(ss)/float(p.dim)+uintBitsToFloat(p.eps));
+    float x0=uintBitsToFloat(w[base+lane]), x1=uintBitsToFloat(w[base+lane+64]);
+    float values[2]=float[2](x0,x1);
+    [[unroll]] for(uint k=0;k<2;k++) {
+        uint c=lane+64*k, i=head*128+c;
+        float normalized=values[k]*inv*uintBitsToFloat(w[p.weight+c]);
+        // op 24
+        float v=sigmoid(uintBitsToFloat(w[p.gate+token*p.gate_stride+i]))*normalized;
+        w[p.gated+token*p.gated_stride+i]=floatBitsToUint(v);
+        // prepare: one 32-value block per 32-lane cluster.
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint dst=p.qx+token*p.qx_stride+10*(i/32), bits=uint(code)&255;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(lane%32==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+        if(lane%4==0) w[dst+1+lane%32/4]=packed;
+    }
+}

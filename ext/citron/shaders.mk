@@ -226,7 +226,9 @@ build/qwen4_attention_prompt_strided.spv: shaders/attention_tile.comp shaders/qw
 build/prepare_prompt_strided.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DSTRIDED -O $< -o $@
 
-SELECT_STAGES = qwen4_select0 qwen4_select1 qwen4_select2 qwen4_select3 qwen4_sparse_tiles
+SELECT_STAGES = qwen4_select0 qwen4_select1 qwen4_select2 qwen4_select3 qwen4_sparse_tiles qwen4_ssm_gate_q8
+build/qwen4_ssm_gate_q8.spv: shaders/qwen4_ssm_gate_q8.comp shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_sparse_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 all: $(addprefix build/,$(addsuffix .spv,$(SELECT_STAGES)))

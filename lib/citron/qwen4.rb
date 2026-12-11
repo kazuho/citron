@@ -854,6 +854,20 @@ module Citron
           end
           @short_kernels[shader] = true
           result << [shader,streams*(scalar || rows ? 4 : 16),params.fill(0,params.size...16)]
+        elsif (scalar || verify_rows?) && kernel==2 && args[1,4].all?(&:zero?) && args[6].zero? &&
+              (gate_op=result[-1]) && gate_op[0].zero? && gate_op[2][0]==24 && gate_op[2][3]==args[0] &&
+              (norm_op=result[-2]) && norm_op[0].zero? && norm_op[2][0].zero? && norm_op[2][3]==gate_op[2][2] &&
+              norm_op[2][4]==128 && norm_op[2][6].zero?
+          # DeltaNet head norm, sigmoid gate and Q8 packing in one dispatch.
+          result.pop(2)
+          _, core, weight, _, _, eps = norm_op[2]
+          gate, gated, qx = gate_op[2][1], args[0], args[5]
+          params = [core,weight,gate,gated,qx,eps]
+          params += scalar ? [0,0,0,0] : [core,gate,gated,qx].map { |a| @strides.fetch(a) }
+          params << 128
+          shader = prompt_kernel('qwen4_ssm_gate_q8')
+          @short_kernels[shader] = true
+          result << [shader,norm_op[1],params.fill(0,params.size...16)]
         elsif scalar && kernel.zero? && args.first==2 && args[10]==128
           result << [prompt_kernel('qwen4_delta_scalar'),groups/16,args]
         elsif (scalar || verify_rows?) && (weight = @q8_mix_weights[op])
