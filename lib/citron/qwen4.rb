@@ -252,9 +252,20 @@ module Citron
     def schedule_delta(args, groups)
       vh = groups / 128
       coefficients = @delta_coefficients
-      prepared = args.dup
-      prepared[0], prepared[7] = 33, coefficients
-      prompt_op(0, vh, prepared, 0, @batch)
+      if (conv = @pending_conv)
+        # Convolution and coefficients for verification rows (qwen4_delta_input).
+        @pending_conv = nil
+        raise 'unexpected convolution output' unless conv[4] == args[1]
+        _, qkvz, filter, history, _, channels = conv
+        raise 'unexpected DeltaNet geometry' unless channels == 128*(2*args[11]+vh) && @strides.fetch(args[1]) == channels
+        params = [qkvz,filter,history,args[1],conv[13],@batch,args[2],args[3],args[4],args[5],coefficients,
+                  args[11],vh,args[12],@strides.fetch(qkvz),@strides.fetch(conv[13])]
+        @prompt_dispatches << [prompt_kernel('qwen4_delta_input'),params.pack('L16'),args[11]+vh*128/256,1]
+      else
+        prepared = args.dup
+        prepared[0], prepared[7] = 33, coefficients
+        prompt_op(0, vh, prepared, 0, @batch)
+      end
       saved = delta_snapshot_address(args[6])
       if @batch >= 32 || saved
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
@@ -274,6 +285,11 @@ module Citron
     end
 
     def prompt_op(kernel, groups, args, first, count)
+      # Verification rows: the next DeltaNet update emits the convolution too.
+      if kernel.zero? && args.first == 1 && verify_rows? && args[13] != 0 && first.zero? && ENV['CITRON_DELTA_INPUT'] != '0'
+        @pending_conv = args
+        return
+      end
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
       return if kernel.zero? && [35,39,40].include?(args.first)
