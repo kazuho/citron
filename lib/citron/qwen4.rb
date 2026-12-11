@@ -53,7 +53,6 @@ module Citron
       @mixer_low = {}
       @recurrent_pack = {}
       @recurrent_gated = {}
-      @q8_mix_weights = {}.compare_by_identity
       @matrix_expert_formats = batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
       @use_langfix = langfix
       @split_ffn = split_ffn
@@ -61,9 +60,9 @@ module Citron
       @sampling = sampling
       @keep_checkpoints = checkpoints
       @select_scratch = []
+      @row_units = []
       super(*args, batch: batch, **kwargs)
       @dispatches = short_operations(scalar: true) unless @split_ffn
-      @dispatches = fuse_mix_quantization(@dispatches) unless @split_ffn
       @dispatches = substitute_selection(@dispatches)
       @dispatches = substitute_attention_tiles(@dispatches)
       mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
@@ -114,6 +113,18 @@ module Citron
         break if groups == 1
       end
       @output_size = @candidates*2
+    end
+
+    # Extend the preceding mix unit over the next op when that op packs the
+    # unit's output for a projection.
+    def record(kernel, groups, *args)
+      pack, @pack_after = @pack_after, nil
+      super
+      unit, mixed = pack
+      if unit && kernel == 2 && args[0] == mixed && args[1,4].all?(&:zero?) && args[6].to_i.zero?
+        unit.last = @dispatches.last
+        unit.state[:qx] = args[5]
+      end
     end
 
     def tile_formats = TILES
@@ -537,23 +548,41 @@ module Citron
 
     def independent_slot(op) = op[1].is_a?(String) ? 4 : 3
 
-    # Pack mixer outputs for the next projections inside qwen4_mix_q8
-    # (its workgroup covers one Q8 block of 32 channels).
-    def fuse_mix_quantization(ops, rows = false)
-      mix = prompt_kernel('qwen4_mix_q8')
+    # A row unit replaces a run of recorded generic ops (identified by the
+    # first and last op objects) in decode and in verification widths 2-8.
+    # Its emitter returns [kernel, groups, params] for `rows` token rows;
+    # `stride` gives an operand's per-row stride (zero for one row).
+    # Prefill keeps the generic ops.
+    RowUnit = Struct.new(:first, :last, :emit, :state)
+
+    def row_unit(first, last, &emit)
+      unit = RowUnit.new(first, last, emit, {})
+      @row_units << unit
+      unit
+    end
+
+    def apply_row_units(ops, rows)
+      return ops if @row_units.empty? || (rows > 1 && ENV['CITRON_VERIFY_FUSED'] == '0')
+      starts = @row_units.to_h { |u| [u.first.object_id,u] }
+      resolve = rows == 1 && @resolve ? @resolve : ->(word) { word }
+      stride = rows == 1 ? ->(_) { 0 } : ->(addr) { addr.zero? ? 0 : @strides.fetch(addr) }
       result = []
-      ops.each do |op|
-        kernel, groups, args = op
-        previous = result.last
-        if kernel == 2 && previous && previous[0] == mix && args[0] == previous[2][3] &&
-           args[1,4].all?(&:zero?) && args[6].zero? && previous[2][7].zero?
-          params = previous[2].dup
-          params[7] = args[5]
-          params[8] = rows ? @strides.fetch(args[5]) : 0
-          result[-1] = [previous[0],previous[1],params,*previous[3..]]
+      i = 0
+      while i < ops.size
+        unit = starts[ops[i].object_id]
+        unless unit
+          result << ops[i]
+          i += 1
           next
         end
-        result << op
+        j = i
+        j += 1 until j == ops.size || ops[j].equal?(unit.last)
+        raise 'row unit ops were rewritten' if j == ops.size
+        unit.emit.call(stride).each do |kernel,groups,params|
+          @short_kernels[kernel] = true
+          result << [kernel,groups,params.map { |word| resolve.call(word) }.fill(0,params.size...16)]
+        end
+        i = j+1
       end
       result
     end
@@ -790,7 +819,9 @@ module Citron
         @prefill_combine[x] = true
         @combined_norm[inverse] = previous[2][1,3]
       end
+      combine_op = @dispatches.last if prefix == 'hc_ffn' && @dispatches.last&.dig(2,0) == 23 && @dispatches.last[2][4] == x
       record(0, streams, 36, x, inverse, @emb, @eps)
+      norm_op = @dispatches.last
       normalized = alloc(input_width)
       blocks = input_width/32
       quantized = @quantized[normalized] = alloc(10*blocks)
@@ -798,11 +829,30 @@ module Citron
       @stream_prepares[inverse] = [x,norm,normalized,quantized,@eps,streams] if @emb == 2048
       record(2, blocks, x, 0, 0, norm, normalized,
              quantized, 0, inverse, @emb)
+      if @emb == 2048 && streams == 4
+        # RMS norm of the four streams and Q8 packing, after the attention
+        # branch's residual combination on the FFN side (qwen4_norm_scalar).
+        combine_args = combine_op&.at(2)
+        eps = @eps
+        row_unit(combine_op || norm_op, @dispatches.last) do |stride|
+          if combine_args
+            residual, branch, inject = combine_args[1,3]
+            shader = prompt_kernel('qwen4_norm_scalar',[1,0])
+          else
+            residual = branch = inject = 0
+            shader = prompt_kernel('qwen4_norm_scalar')
+          end
+          params = [x,norm,normalized,quantized,eps,4,residual,branch,inject]
+          params += [x,normalized,quantized,residual,branch,inject].map(&stride)
+          [[shader,16,params]]
+        end
+      end
       down_name = head ? "#{prefix}_down" : "#{prefix}_down_inject"
       down = matrix(down_name, normalized)
       rank = meta('hyper_connection.low_rank')
       low = alloc(rank)
       record(0, (rank+63)/64, 21, down, 0, low, rank, streams)
+      low_op = @dispatches.last
       up = weight("#{prefix}_up.weight")
       gates = fused_projection(low, up)
       mixed = alloc(@emb)
@@ -817,7 +867,16 @@ module Citron
             @mixer_low[low] = true
           end
         end
-        @q8_mix_weights[@dispatches.last] = up.first
+        # SiLU of the low-rank channels, Q8 packing, the up projection and
+        # the stream mix (qwen4_mix_q8); it also packs `mixed` when the next
+        # projection's quantization follows immediately.
+        up_weight = up.first
+        unit = row_unit(low_op, @dispatches.last) do |stride|
+          qx = unit.state[:qx] || 0
+          params = [down,up_weight,normalized,mixed,stride.(down),stride.(normalized),stride.(mixed),qx,stride.(qx)]
+          [[prompt_kernel('qwen4_mix_q8'),64,params]]
+        end
+        @pack_after = [unit,mixed]
       end
       [mixed, view(down,rank)]
     end
@@ -864,7 +923,7 @@ module Citron
 
     def short_operations(scalar: false)
       ops = short_operations_unpacked(scalar)
-      verify_rows? && !scalar ? fuse_mix_quantization(ops, true) : ops
+      scalar ? apply_row_units(ops, 1) : verify_rows? ? apply_row_units(ops, @batch) : ops
     end
 
     def short_operations_unpacked(scalar)
@@ -875,28 +934,14 @@ module Citron
       ops.each_with_object([]) do |op,result|
         kernel,groups,args = op
         previous = result.last
-        if kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
+        if !scalar && !verify_rows? && kernel==2 && previous && previous.first.zero? && previous[2].first==36 &&
            previous[2][1]==args[0] && previous[2][2]==args[7]
+          # Short schedules that are neither decode nor verification rows.
           _,streams,norm = result.pop
           params = [args[0],args[3],args[4],args[5],norm[4],streams]
-          combine = result.last
-          rows = verify_rows?
-          if (scalar || rows) && streams==4 && combine && combine[0].zero? && combine[2][0]==23 && combine[2][4]==args[0]
-            # The prefill arena planner already keeps these three inputs live
-            # through normalization. Each tile also stores its residual slice.
-            params.concat(result.pop[2][1,3])
-            shader = prompt_kernel('qwen4_norm_scalar',[1,0])
-          else
-            shader = prompt_kernel(scalar || rows ? 'qwen4_norm_scalar' : 'qwen4_norm_decode')
-          end
-          if rows
-            # Per-token strides: x, normalized, qx, then residual, branch, inject.
-            params.fill(0,params.size...9)
-            strides = [params[0],params[2],params[3],params[6],params[7],params[8]]
-            params.concat(strides.map { |a| a.zero? ? 0 : @strides.fetch(a) })
-          end
+          shader = prompt_kernel('qwen4_norm_decode')
           @short_kernels[shader] = true
-          result << [shader,streams*(scalar || rows ? 4 : 16),params.fill(0,params.size...16)]
+          result << [shader,streams*16,params.fill(0,params.size...16)]
         elsif (scalar || verify_rows?) && kernel==2 && args[1,4].all?(&:zero?) && args[6].zero? &&
               (gate_op=result[-1]) && gate_op[0].zero? && gate_op[2][0]==24 && gate_op[2][3]==args[0] &&
               (norm_op=result[-2]) && norm_op[0].zero? && norm_op[2][0].zero? && norm_op[2][3]==gate_op[2][2] &&
@@ -913,16 +958,6 @@ module Citron
           result << [shader,norm_op[1],params.fill(0,params.size...16)]
         elsif scalar && kernel.zero? && args.first==2 && args[10]==128
           result << [prompt_kernel('qwen4_delta_scalar'),groups/16,args]
-        elsif (scalar || verify_rows?) && (weight = @q8_mix_weights[op])
-          # Replace SiLU, Q8 packing, the up projection and stream mixing.
-          # Verification rows use the decode arithmetic for each token.
-          activation = result.pop(3).first
-          shader = prompt_kernel('qwen4_mix_q8')
-          down = activation[2][1]
-          params = [down,weight,args[1],args[3]]
-          params += [down,args[1],args[3]].map { |a| @strides.fetch(a) } unless scalar
-          @short_kernels[shader] = true
-          result << [shader,64,params.fill(0,params.size...16)]
         else
           result << op
         end

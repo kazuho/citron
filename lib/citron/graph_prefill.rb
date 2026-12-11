@@ -244,6 +244,7 @@ module Citron
         next word unless addr
         locations.fetch(addr) + word-addr
       end
+      @resolve = resolve
       @position,@input,@output = [@position,@input,@output].map(&resolve)
       relocate_extra_inputs(resolve)
       @checkpoints.transform_values!(&resolve)
