@@ -2,14 +2,14 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-On revision `da9006a`, Citron processed the full 65,024-token English and Python prompts from an empty cache in a 262,144-token window. Each cell uses the first unprofiled run of the final build on one RX 7900 XTX, with 256 tokens generated greedily. Prefill is the average rate over the entire prompt (`prompt eval`). Decode is the rate for the 255 tokens after the first. All rates are in tokens/s.
+At `e5cbe3f`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from one unprofiled greedy run per cell. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 3,664.6 | 168.17 | 3,439.7 | 179.07 |
-| Python | 3,666.1 | 166.19 | 3,438.6 | 255.01 |
+| English | 4,572.5 | 157.32 | 4,139.1 | 202.19 |
+| Python | 4,569.1 | 163.45 | 4,127.8 | 282.96 |
 
-The ordinary runs used prefill batch 768. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. A second adaptive DFlash2 run reached 179.07 emitted tokens/s on English and 252.47 on Python. All outputs matched the corresponding runs at `72423aa` byte for byte. Both Python responses returned the three requested codes and started the module. Both English responses declined to list the codes and started the guide.
+Ordinary decoding used prefill batch 4,096. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four responses returned the three requested codes. Against the previous README at `da9006a`, ordinary decode fell 6.5% on English and 1.7% on Python. DFlash2 decode rose 12.9% and 11.0%, respectively. In a separate control on the current build, replaying the same 255 input IDs at prefill widths 768 and 4,096 gave mean decode rates of 162.52 and 162.18 on English, and 166.57 and 160.41 on Python (two runs per width).
 
 ### DFlash2 verifier profile
 
@@ -28,25 +28,25 @@ The verifier shares router rows across positions and reuses decoded gate/up weig
 
 ## Returning to a cached conversation
 
-At `89c3a39`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 input tokens in a 262,144-token window. The client requested up to 20 tokens with greedy decoding. Each time is one end-to-end HTTP measurement, including the complete response. The full-prefill control kept weights resident. Within each mode, the restored and full-prefill responses matched byte for byte.
+At `e5cbe3f`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 input tokens in a 262,144-token window. The client requested up to 20 tokens with greedy decoding. Each time is one end-to-end HTTP measurement, including the complete response. The full-prefill control kept weights resident. Within each mode, the restored and full-prefill responses matched byte for byte.
 
 | Decoder | Full prefill and decode | Restore session and decode | Input tokens reused |
 | --- | ---: | ---: | ---: |
-| Ordinary | 19.378 s | 0.325 s | 65,023 |
-| Adaptive DFlash2 (Q8_0) | 19.572 s | 0.281 s | 65,023 |
+| Ordinary | 14.808 s | 0.319 s | 65,023 |
+| Adaptive DFlash2 (Q8_0) | 16.706 s | 0.294 s | 65,023 |
 
 To reproduce, start `bin/citron --listen 8080 --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
 
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
-On revision `5035124`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.
+At `e5cbe3f`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 3,370.2 | 126.27 | 3,142.6 | 142.70 |
-| Python | 3,333.4 | 127.88 | 3,128.2 | 213.70 |
+| English | 4,131.6 | 140.29 | 3,716.2 | 162.27 |
+| Python | 4,082.1 | 141.43 | 3,685.6 | 221.39 |
 
-Both prompts ask for the same three codes from inventory records, then request either an English guide or a Python module. All four responses declined to list the codes and began the requested guide or module. DFlash2 emitted 2.07 tokens per verification round on English and 3.54 on Python.
+Both prompts ask for the same three codes from inventory records, then request either an English guide or a Python module. The Python DFlash2 response returned all three codes with their correct record numbers before starting the module. The other three responses declined to list the codes. DFlash2 emitted 2.22 tokens per verification round on English and 3.64 on Python.
 
 ## Reproduce the IQ3_XXS results
 
@@ -62,14 +62,15 @@ for kind in english code; do
       print Citron::Sampling.new(reasoning: "off").format_prompt(text)
     ' "build/verifier/$kind-r0.json" > "build/verifier/strata-$kind.prompt" || exit 1
 done
+target=iq3
 context=262144
 for prompt in english python; do
-    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size "$context" --label "iq3-$context-$prompt-ordinary"
-    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size "$context" --label "iq3-$context-$prompt-dflash"
+    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size "$context" --label "$target-$context-$prompt-ordinary"
+    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size "$context" --label "$target-$context-$prompt-dflash"
 done
 ```
 
-Set `context=65536` and repeat the generation loop for the earlier 64K-window comparisons. Each label saves a response and timing log under `build/iterate/`.
+For the 64K-window comparison, set `context=65536` and repeat the generation loop. For Q4, also set `target=q4` and point `model` to the first UD-Q4_K_M shard. Both targets use the same Q8_0 drafter. Each label saves a response and timing log under `build/iterate/`.
 
 For the near-full-window runs, start with the 262,144-token fixtures. Omit records 1 through 24 to leave room for generation while preserving all three retrieval codes and the final instruction.
 
@@ -115,30 +116,30 @@ All rates are tokens/s. **Prefill** covers the first 65,023 positions and matche
 
 All 16 runs matched their saved 256-token controls byte for byte. For every model, prompt, and mode, full-prompt PP on the two revisions agreed within 0.4%. Each cell is a single measurement. The llama.cpp and upstream Strata figures in the comparison below are from earlier runs on the same card.
 
-## Q4 and IQ3 on the same RX 7900 XTX, December 10
+## Q4 and IQ3 against llama.cpp and Strata at 64K
 
 Each cell gives **PP / TG** in tokens per second. PP measures fresh prompt processing. TG measures emitted output, including accepted proposals when DFlash2 is on. Each engine read the same frozen 65,024-token trial-zero prompt at a 65,536-token context, with greedy generation, Q8 target K/V and a 256-token output limit. Q4 is UD-Q4_K_M. IQ3 is GSQ-RCO-IQ3_XXS.
 
-| Target | Prompt | DFlash2 | Citron | llama.cpp Vulkan | Upstream Strata |
-|---|---|---|---:|---:|---:|
-| Q4 | Python | Off | 4,393 / 108.99 | 2,063 / 77.46 | 4,669 / 61.80 |
-| Q4 | Python | On | 4,397 / 194.19 | 1,255 / 48.90 | 4,480 / 119.69 |
-| Q4 | English | Off | 4,386 / 105.85 | 2,055 / 77.15 | 4,702 / 62.11 |
-| Q4 | English | On | 4,387 / 141.26 | 1,294 / 37.21 | 4,383 / 103.38 |
-| IQ3 | Python | Off | 3,661 / 145.78 | 1,905 / 81.43 | 3,370 / 73.50 |
-| IQ3 | Python | On | 3,441 / 228.62 | 1,801 / 72.21 | 3,411 / 143.77 |
-| IQ3 | English | Off | 3,658 / 142.40 | 1,913 / 81.25 | 3,333 / 73.59 |
-| IQ3 | English | On | 3,441 / 155.74 | 1,801 / 51.38 | 3,341 / 104.83 |
+| Target | Prompt | DFlash2 | Citron (Dec 10) | Citron (`e5cbe3f`) | llama.cpp Vulkan | Upstream Strata |
+|---|---|---|---:|---:|---:|---:|
+| Q4 | Python | Off | 4,393 / 108.99 | 4,580 / 137.17 | 2,063 / 77.46 | 4,669 / 61.80 |
+| Q4 | Python | On | 4,397 / 194.19 | 4,611 / 209.95 | 1,255 / 48.90 | 4,480 / 119.69 |
+| Q4 | English | Off | 4,386 / 105.85 | 4,641 / 136.82 | 2,055 / 77.15 | 4,702 / 62.11 |
+| Q4 | English | On | 4,387 / 141.26 | 4,629 / 165.95 | 1,294 / 37.21 | 4,383 / 103.38 |
+| IQ3 | Python | Off | 3,661 / 145.78 | 4,512 / 159.71 | 1,905 / 81.43 | 3,370 / 73.50 |
+| IQ3 | Python | On | 3,441 / 228.62 | 4,065 / 281.28 | 1,801 / 72.21 | 3,411 / 143.77 |
+| IQ3 | English | Off | 3,658 / 142.40 | 4,537 / 161.85 | 1,913 / 81.25 | 3,333 / 73.59 |
+| IQ3 | English | On | 3,441 / 155.74 | 4,080 / 202.11 | 1,801 / 51.38 | 3,341 / 104.83 |
 
-Citron used prompt batch 4,096 on Q4 and 768 ordinary or 512 speculative on IQ3. Ordinary Citron PP divides input length by time from readiness to first output. The other PP cells use the engine's prompt timer. Each Citron DFlash2 process ran with the short-window scoring and host read-ahead changes, timed input gathering inside verification, and recorded zero storage bytes read during those gathers. The OS file cache was warm for those rows. The llama.cpp and Strata runs did not record host gather page faults. The Q4 Python DFlash2 cell for Strata is the median of three runs of the same prompt. Other cells report individual runs.
+Citron at `e5cbe3f` used prefill batch 4,096 for Q4 and ordinary IQ3, and 512 for IQ3 with DFlash2. Its PP column uses the full `prompt eval` timer. The December 10 Citron runs used batch 768 for ordinary IQ3. Their ordinary PP used time from readiness to first output on both models. The llama.cpp and Strata figures are the December 10 comparison measurements on this card. Strata’s Q4 Python DFlash2 rate is the median of three runs. Other cells are single runs.
 
 Upstream Strata used its official RX 7900 engine 0.1.76, release 0.2.28, with prompt chunks of 8,192. The target-only control used one-token verification with zero proposals. llama.cpp used revision `7258196bf` with its default 2,048 logical and 512 physical batch slots. Prior ordinary IQ3 runs with 8,192 slots reached 2,488 PP on Python and 2,483 on English. [llama.cpp batch sweep](#same-card-comparison-with-llamacpp-vulkan)
 
-For new ordinary and DFlash2 runs, compare Citron's `prefill` line against Strata's `prefill` line (65,023 positions here). Compare `prompt eval` against llama.cpp's prompt evaluation (all 65,024 positions, including the final target output head). Both Citron timers begin after model readiness and tokenization and include host input gathering. DFlash2 includes prompt feature injection. First-token latency is reported separately. The ordinary Citron entries above retain the earlier time-to-first-token convention.
+For new ordinary and DFlash2 runs, compare Citron's `prefill` line against Strata's `prefill` line (65,023 positions here). Compare `prompt eval` against llama.cpp's prompt evaluation (all 65,024 positions, including the final target output head). Both Citron timers begin after model readiness and tokenization and include host input gathering. DFlash2 includes prompt feature injection. First-token latency is reported separately.
 
-One ordinary Q4 Python check reported 4,388.3 tok/s for 65,023 prefill positions and 4,385.3 tok/s for all 65,024 prompt positions. It produced the saved 256-token answer byte for byte. The timers use existing queue completion points.
+For example, the ordinary Q4 Python run at `e5cbe3f` reported 4,582.4 tok/s for 65,023 prefill positions and 4,579.7 tok/s for all 65,024 prompt positions.
 
-All three engines returned all three requested codes on Q4 and on IQ3 Python, with drafting both on and off. On IQ3 English, all three declined to return the codes. Its TG measures generation of those responses.
+At `e5cbe3f`, Citron returned the three requested codes in all eight runs. In the December 10 comparison, all three engines returned them on Q4 and on IQ3 Python and declined on IQ3 English.
 
 ### Did speculative generation regress after the prefill changes?
 
