@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=512) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint routed_format=50;
+layout(constant_id=1) const uint shared_format=40;
+layout(push_constant) uniform Params {
+    uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits;
+} p;
+#include "tile_dot.glsl"
+shared float activation[8*32];
+void project(uint fmt,uint gate,uint up,uint row,uint local_row,uint lane,uint mask) {
+    uint idx=row*64+lane;
+    QuantBlock g0,u0,g1,u1;
+    load_quant_block(gate,fmt,idx,g0);
+    load_quant_block(up,fmt,idx,u0);
+    load_quant_block(gate,fmt,idx+32,g1);
+    load_quant_block(up,fmt,idx+32,u1);
+    // Each nibble gives this expert’s slot (plus one) at one verifier position.
+    while(mask!=0) {
+        uint t=uint(findLSB(mask))/4;
+        uint q=p.quantized+10*(64*t+lane);
+        float s0=uintBitsToFloat(w[q]), s1=uintBitsToFloat(w[q+320]);
+        vec2 sums=vec2(quant_dot(g0,fmt,q,s0),quant_dot(u0,fmt,q,s0))+
+                  vec2(quant_dot(g1,fmt,q+320,s1),quant_dot(u1,fmt,q+320,s1));
+        sums=subgroupClusteredAdd(sums,32);
+        if(lane==0) activation[32*t+local_row]=(sums.x/(1.0+exp(-sums.x)))*sums.y;
+        mask &= ~(15u<<(4*t));
+    }
+}
+void main() {
+    uint owner=gl_WorkGroupID.y, slot=gl_WorkGroupID.x/16, chunk=gl_WorkGroupID.x%16;
+    uint mask=w[p.logits+257*owner+slot];
+    if(mask==0) return;
+    uint thread=gl_LocalInvocationIndex, lane=thread%32;
+    for(uint j=thread/32;j<32;j+=16) {
+        if(slot==8) project(shared_format-32,p.shared_gate,p.shared_up,32*chunk+j,j,lane,mask);
+        else {
+            uint id=w[p.ids+8*owner+slot];
+            project(routed_format-32,p.gate+id*p.gate_stride,p.up+id*p.up_stride,32*chunk+j,j,lane,mask);
+        }
+    }
+    barrier();
+    uint t=thread/32, digit=(mask>>(4*(t%8)))&15;
+    if(thread<256 && digit!=0) {
+        float v=activation[thread], scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int q=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(q,32);
+        uint dst=p.mid+((9*t+digit-1)*16+chunk)*10, b=uint(q)&255;
+        uint pack=b|(subgroupShuffleXor(b,1)<<8)|(subgroupShuffleXor(b,2)<<16)|(subgroupShuffleXor(b,3)<<24);
+        if(lane==0) { w[dst]=floatBitsToUint(scale); w[dst+9]=uint(total); }
+        if(lane%4==0) w[dst+1+lane/4]=pack;
+    }
+}

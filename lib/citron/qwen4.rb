@@ -140,7 +140,7 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_routed_wmma tile_matvec qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -393,7 +393,8 @@ module Citron
 
     def schedule_projection(kernel, groups, args)
       if @short_kernels.key?(kernel)
-        @prompt_dispatches << [kernel,args.pack('L16'),groups,@batch]
+        grid = groups.is_a?(Array) ? groups : [groups,@batch]
+        @prompt_dispatches << [kernel,args.pack('L16'),*grid]
         return
       end
       unless groups.is_a?(Array)
@@ -704,8 +705,16 @@ module Citron
         input = [ffn.input,fetch.call('gate_inp').first,fetch.call('gate_inp_shexp').first,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         output = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,ffn.residual,ffn.injection,ffn.output,@emb,ffn.injection_stride]
-        stages = [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
-        if serial_grid
+        stages = if @saving_prefix && @batch>=2
+                   [[prompt_kernel('qwen4_ffn_verify_input',[0,0]),[257+@emb/32,(@batch+3)/4],input+[@batch]]]
+                 else
+                   [[prompt_kernel('qwen4_ffn_input'),257+@emb/64,input]]
+                 end
+        if @saving_prefix && @batch>=4
+          stages << [prompt_kernel('qwen4_ffn_plan'),[1,1],[logits,ids,routing,@batch]]
+          stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
+          stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,output]
+        elsif serial_grid
           packed = ENV['CITRON_SERIAL_PACK_HIDDEN']=='1'
           # Each expert uses the same addresses in every order. All nine
           # activation vectors and the running output fit in existing scratch.

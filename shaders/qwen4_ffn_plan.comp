@@ -1,0 +1,26 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint logits,ids,routing,width; } p;
+#define BLOCK_PLAN
+#include "qwen4_gate_select.glsl"
+shared uint slots[256];
+void main() {
+    uint thread=gl_LocalInvocationIndex, t=thread/32, lane=thread%32, width=p.width;
+    slots[thread]=0;
+    barrier();
+    uint selected=0;
+    if(t<width) {
+        selected=plan_experts(t,lane);
+        if(lane<8) atomicOr(slots[selected],(lane+1)<<(4*t));
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if(t<width && lane<9) {
+        uint mask=lane==8 ? (0x99999999u>>(4*(8-width))) : slots[selected];
+        // The routed logits have been consumed. Keep the shared logit at index 256.
+        w[p.logits+257*t+lane]=uint(findLSB(mask))/4==t ? mask : 0;
+    }
+}

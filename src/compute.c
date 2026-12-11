@@ -32,7 +32,7 @@ struct Compute {
     int invalid_transfer;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
-    VkPipeline pipelines[128];
+    VkPipeline pipelines[256];
     uint32_t pipeline_count;
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
@@ -77,7 +77,7 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
 }
 
 static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
-    if (c->pipeline_count == 128 || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
+    if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
     VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
     uint32_t data[4] = {0};
     if (count) memcpy(data, values, count*sizeof(*data));

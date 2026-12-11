@@ -14,7 +14,14 @@ layout(push_constant) uniform Params {
 // 16-lane row accumulates all router slots in order, then the shared branch.
 void main() {
     uint t=gl_WorkGroupID.y, thread=gl_LocalInvocationIndex;
-    uint row=gl_WorkGroupID.x*8+thread/16, block=thread%16;
+    uint tile=gl_WorkGroupID.x;
+#ifdef VERIFY_POSITIONS
+    // Sweep one range of expert rows for every position before advancing.
+    uint job=t*gl_NumWorkGroups.x+tile;
+    t=job%gl_NumWorkGroups.y;
+    tile=job/gl_NumWorkGroups.y;
+#endif
+    uint row=tile*8+thread/16, block=thread%16;
     uint index=row*16+block;
     uint first=0,limit=8;
 #ifdef EXPERT_GROUP

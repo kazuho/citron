@@ -42,9 +42,10 @@ fields = case name
          when /half_planes/ then [0,1,2,4,5,6,7,8]
          when /transpose_input/ then [0]
          when /delta_wave|delta_prompt|verify_delta/ then [0,1,2,3,7,8]
-         when /ffn_gate/ then [0,1,2,3,4,7,8,10,11,12]
-         when /ffn_down/ then [0,1,2,3,4,6,8,9,10,11]
-         when /ffn_input/ then [0,1,2,3,4]
+         when /ffn_plan/ then [0,1,2]
+         when /ffn_(?:reuse_)?gate/ then [0,1,2,3,4,7,8,10,11,12]
+         when /ffn_(?:verify_)?down/ then [0,1,2,3,4,6,8,9,10,11]
+         when /ffn_(?:verify_)?input/ then [0,1,2,3,4]
          else []
          end
 defs = shader.scan(/^\s*(%\d+) = (Op\w+)([^\n]*)/).to_h { |id,op,args| [id,[op,*args.split]] }
