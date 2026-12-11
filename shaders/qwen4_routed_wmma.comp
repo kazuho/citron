@@ -21,6 +21,12 @@ shared uint jobs[64];
 #include "qwen4_matrix_half.glsl"
 
 uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
+    if(fmt==G_IQ3S || fmt==G_IQ3XXS) {
+        float scale=block.d*block.factors.x*(fmt==G_IQ3S ? 1.0 : 0.5);
+        return scaled_bytes(block.codes[j],true,scale,0);
+    }
+    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
+        return scaled_bytes(block.codes[j],true,block.d*0.25*block.factors[j/4],0);
     if(fmt==G_Q4 || fmt==G_Q5) return scaled_bytes(block.codes[j],false,block.factors.x,block.factors.y);
     return scaled_bytes(block.codes[j],true,fmt==G_Q6 ? block.factors[j/4] : block.d,0);
 }

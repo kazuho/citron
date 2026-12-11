@@ -11,21 +11,27 @@ module Citron
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
-    WMMA_EXPERT_TYPES = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].freeze
-    WMMA_EXPERT_FORMATS = WMMA_EXPERT_TYPES.map { |type| TILES.fetch(type).first }.freeze
+    WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
+    WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     FeedForward = Struct.new(:layer,:first,:limit,:input,:residual,:injection,:output,:injection_stride,keyword_init:true)
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil)
-      default = verifier ? 512 : 768
+      return 32 if tokens < 4096
+      if !verifier && tokens >= 32_768 && model &&
+         model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
+         model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
+         model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
+        return 4096
+      end
       if model && capacity && capacity <= 65_536 && tokens >= 32_768 &&
          model.metadata['general.file_type'] == 15 && model.metadata['general.name'] == 'Qwen4-35B-A3B' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ4_XS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'Q5_K'
-        default = 4096
+        return 4096
       end
-      tokens < 4096 ? 32 : default
+      verifier ? 512 : 768
     end
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
@@ -46,6 +52,7 @@ module Citron
       @recurrent_pack = {}
       @recurrent_gated = {}
       @q8_mix_weights = {}.compare_by_identity
+      @matrix_expert_formats = batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
       @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates
@@ -532,7 +539,7 @@ module Citron
         if segmented
           args = args.dup
           args[15] = @expert_order
-          if WMMA_EXPERT_FORMATS.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+          if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
@@ -920,7 +927,8 @@ module Citron
       key = grouped_norm(matrix('ple_key', @ple_input), 'ple_norm_key')
       query = grouped_norm(x, 'ple_norm_query')
       value = matrix('ple_value', @ple_input)
-      gated = alloc(input_width)
+      # A stream consumes its entire key before writing the gated value.
+      gated = key
       record(0, streams, 27, key, query, value, gated, @emb)
       normalized = grouped_norm(gated, 'ple_norm_conv')
       y = alloc(input_width)
@@ -979,7 +987,7 @@ module Citron
       if @batch>=512 && @emb==2048 && used==8 && meta('expert_count')==256
         gate = @model.tensors.fetch("blk.#{@layer}.ffn_gate_exps.weight")
         up = @model.tensors.fetch("blk.#{@layer}.ffn_up_exps.weight")
-        if gate.dims.first(2)==[2048,512] && gate.type==up.type && WMMA_EXPERT_TYPES.include?(gate.type)
+        if gate.dims.first(2)==[2048,512] && gate.type==up.type && @matrix_expert_formats.include?(TILES[gate.type]&.first)
           @routed_quant[hidden] = @quantized.fetch(hidden)
         end
       end
