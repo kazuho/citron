@@ -89,4 +89,4 @@ echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 
 No. But you can fork the repository and have an AI agent adjust the code.
 
-Citron is designed minimally so that it would be easy for the agents to vibe code GLSL shaders optimized for each deployment.
+Citron takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
