@@ -141,6 +141,7 @@ module Citron
           @verify[width] = main
         else
           super
+          mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
           @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
         end
       end

@@ -65,6 +65,7 @@ module Citron
       @dispatches = short_operations(scalar: true) unless @split_ffn
       @dispatches = substitute_selection(@dispatches)
       @dispatches = substitute_attention_tiles(@dispatches)
+      mark_independent_projections(@dispatches) { |op| [op[0],op[2]] }
       if ENV['CITRON_PROFILE_GATE_REPLAY']=='1'
         # The immediate replay overwrites the same gate output. Give it a
         # separate timing label so each layer is its own cache-reuse control.
@@ -495,6 +496,29 @@ module Citron
       end
       result
     end
+
+    # Consecutive projections of the same input (attention Q/K/V, the
+    # indexer's Q/K, recurrent QKV/gate and beta/alpha) only read that input
+    # and its Q8 form, which stay live until the last of them. Let all but
+    # the last run without a barrier. The block yields [kernel, words].
+    def mark_independent_projections(ops)
+      return if ENV['CITRON_JOIN_ALL'] == '1'
+      shaders = %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial]
+      projection = lambda do |kernel|
+        name = @prompt_kernels.key(kernel)&.first
+        name ? shaders.include?(name) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
+      end
+      ops.each_cons(2) do |a,b|
+        ka,wa = yield(a)
+        kb,wb = yield(b)
+        next unless projection.call(ka) && projection.call(kb)
+        next unless wa[0] == wb[0] && wa[1] == wb[1] && wa[2] != wb[2] && wa[6].zero? && wb[6].zero?
+        next if [wb[0],wb[1],wb[6],wb[7]].include?(wa[2])
+        a[independent_slot(a)] = :independent
+      end
+    end
+
+    def independent_slot(op) = op[1].is_a?(String) ? 4 : 3
 
     # Replace op30, op35, op31, op39 and op40 of each attention layer.
     def substitute_selection(ops)

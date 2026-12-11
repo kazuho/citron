@@ -220,12 +220,18 @@ module Citron
       Compute.input(ctx, @position*4, width*4)
       extra_inputs.each { |addr,words| Compute.input(ctx, addr*4, width*words*4) }
       record_input_transform(ctx,width)
-      dispatches.each { |kernel,params,groups,n| record_grid(ctx,kernel,params,groups,n) }
+      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
     end
 
-    def record_grid(ctx, kernel, params, groups, batch)
+    # An independent dispatch has no barrier of its own: the next dispatch
+    # does not read its output, and that dispatch's barrier covers both.
+    def record_grid(ctx, kernel, params, groups, batch, independent = false)
       x, depth = groups
-      Compute.record_grid(ctx, kernel, params, x, batch, depth || 1)
+      if independent
+        Compute.record_grid_unjoined(ctx, kernel, params, x, batch, depth || 1)
+      else
+        Compute.record_grid(ctx, kernel, params, x, batch, depth || 1)
+      end
     end
 
     def select_output(greedy)
