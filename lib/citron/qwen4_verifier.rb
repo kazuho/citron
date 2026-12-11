@@ -161,6 +161,15 @@ module Citron
       super
       @verify.each do |width,(_,_,dispatches)|
         mode = WIDTH_MODES.fetch(width)
+        if (replay = ENV['CITRON_REPLAY'])
+          # Timing diagnostic: run one category of dispatches twice.
+          names = replay.split(',')
+          kernels = @prompt_kernels.invert
+          dispatches = dispatches.flat_map do |d|
+            name = kernels[d[0]]&.first.to_s
+            names.any? { |n| name == n || (n.end_with?('*') && name.start_with?(n.chomp('*'))) } ? [d,d] : [d]
+          end
+        end
         Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
