@@ -292,7 +292,15 @@ module Citron
       end
       if first.zero? && count >= 64
         if kernel.zero? && args.first == 36 && (params = @stream_prepares[args[2]])
-          @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
+          if streams == 4 && @emb == 2048
+            # Same normalization as qwen4_combine_norm, so a layer's result
+            # does not depend on where the graph groups begin.
+            residual,norm,normalized,qx,eps = params
+            combined = [residual,0,0,0,norm,normalized,qx,eps,0]
+            @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),combined.pack('L*').ljust(64,"\0"),4,count]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
+          end
           return
         end
         return if kernel == 2 && @stream_prepares.key?(args[7])

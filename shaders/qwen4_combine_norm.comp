@@ -12,13 +12,19 @@ shared float scratch[64];
 #include "wave_sum64.glsl"
 void main() {
     uint token=gl_WorkGroupID.y,stream=gl_WorkGroupID.x,first=(token*4+stream)*2048;
-    float gate=2.0/(1.0+exp(-uintBitsToFloat(w[p.inject+token*p.inject_stride+stream])*0.25));
+    // Without a branch (the first layer of a graph group) this only
+    // normalizes, with the same arithmetic as the fused combination.
+    bool combine=p.branch!=0;
+    float gate=combine ? 2.0/(1.0+exp(-uintBitsToFloat(w[p.inject+token*p.inject_stride+stream])*0.25)) : 0;
     float residual[32],ss=0;
     [[unroll]] for(uint j=0;j<32;j++) {
         uint i=lane+j*64;
-        float y=uintBitsToFloat(w[p.x+first+i])+gate*uintBitsToFloat(w[p.branch+token*2048+i]);
+        float y=uintBitsToFloat(w[p.x+first+i]);
+        if(combine) {
+            y+=gate*uintBitsToFloat(w[p.branch+token*2048+i]);
+            w[p.result+first+i]=floatBitsToUint(y);
+        }
         residual[j]=y;
-        w[p.result+first+i]=floatBitsToUint(y);
         ss+=y*y;
     }
     float inv=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
