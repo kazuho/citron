@@ -201,6 +201,11 @@ module Citron
         op("#{kernel}_#{v.type.downcase}",(rows+63)/64,@weights.fetch(key),x,dest,cols,rows,rows:@n/(wide ? 64 : 32))
       elsif !ids && @n%4==0 && v.type=='F32' && cols==2048 && rows==256
         op('mm_router',rows/2,@weights.fetch(key),x,dest,cols,rows,rows:@n/4)
+      elsif (kernel = small_batch_kernel(v.type,cols,rows,ids))
+        # Fewer than 32 tokens on Metal. The count is SIMD groups, eight per
+        # threadgroup; grid rows are token panels.
+        name, groups, panels = kernel
+        op(name,groups,@weights.fetch(key),x,dest,cols,rows,@n,rows:panels)
       elsif !ids && @n==2 && !v.type.start_with?('IQ')
         # One packed weight stream for the anchor and its proposed successor.
         op("mm_pair_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,@n,rows:1)
@@ -210,6 +215,23 @@ module Citron
         op("mv_#{v.type.downcase}",rows*slots,@weights.fetch(key),x,dest,cols,rows,slots,ids||0,down ? 8 : 1)
       end
       dest
+    end
+
+    # Kernels that beat the mv_* and mm_* paths for this shape. A threadgroup
+    # covers 8*NR/SPLIT rows: streaming matrices keep whole rows per SIMD
+    # group, shorter ones split columns across the group. One or two tokens
+    # share each weight decode; per-token arithmetic is the same either way.
+    def small_batch_kernel(type,cols,rows,ids)
+      return if @cpu || @n>=32
+      return if ids
+      width = @n==1 ? 1 : 2
+      sets = ->(nr,split) { (rows+8*nr/split-1)/(8*nr/split)*8 }
+      kernel, nr, split = case type
+        when 'Q4_K' then rows>=8192 ? ['q4_k_4_1',4,1] : (['q4_k_4_8',4,8] if cols>=2048)
+        when 'Q5_K' then rows>=8192 ? ['q5_k_4_1',4,1] : (['q5_k_4_8',4,8] if cols>=4096)
+        when 'Q8_0' then cols>=8192 ? ['q8_0_1_8',1,8] : (['q8_0_2_8',2,8] if cols>=2048)
+        end
+      ["dv#{width}_#{kernel}",sets.(nr,split),(@n+width-1)/width] if kernel
     end
 
     def norm(x,name,width=2048,heads=4,gate:0,dest:nil)
@@ -317,7 +339,37 @@ module Citron
       matrix('attn_output',attended,4096,2048)
     end
 
+    # Fewer than 32 tokens on Metal: three dispatches. Routing happens inside
+    # moe_gate, and the shared expert shares each dispatch with the routed one.
+    def fused_experts(x)
+      tensor = ->(name) { @model.tensors.fetch(@prefix+name+'.weight') }
+      gate_type, down_type = tensor.('ffn_gate_exps').type, tensor.('ffn_down_exps').type
+      return unless tensor.('ffn_up_exps').type==gate_type && %w[IQ1_S IQ1_M IQ2_XXS].include?(gate_type) &&
+        %w[IQ2_XXS IQ2_XS].include?(down_type) && %w[gate up down].all? { |m| tensor.("ffn_#{m}_shexp").type=='Q5_K' }
+      logits = matrix('ffn_gate_inp',x,2048,256)
+      ids, probabilities = tmp(8),tmp(8)
+      w = ->(name,dims,format) { weight(name+'.weight',dims,format) }
+      routed_gate, routed_up, shared_gate, shared_up = tmp(4096),tmp(4096),tmp(512),tmp(512)
+      coeff, routed, shared = tmp(1),tmp(8*2048),tmp(2048)
+      # IQ1_S: 128 routed threadgroups; the others use a SIMD group per routed row.
+      routed_groups = gate_type=='IQ1_S' ? 128 : 1024
+      op("moe_gate_#{gate_type.downcase}",(routed_groups+128+1)*8,
+         w.('ffn_gate_exps',[2048,512,256],gate_type),w.('ffn_up_exps',[2048,512,256],gate_type),x,
+         routed_gate,routed_up,logits,ids,probabilities,
+         w.('ffn_gate_shexp',[2048,512],'Q5_K'),w.('ffn_up_shexp',[2048,512],'Q5_K'),shared_gate,shared_up,
+         w.('ffn_gate_inp_shexp',[2048],'F32'),coeff)
+      op('moe_swiglu',(4608+255)/256*8,routed_gate,routed_up,shared_gate,shared_up)
+      groups = down_type=='IQ2_XXS' ? (256+64)*8 : (256+2048)*8
+      op("moe_down_#{down_type.downcase}",groups,w.('ffn_down_exps',[512,2048,256],down_type),routed_gate,routed,ids,
+         w.('ffn_down_shexp',[512,2048],'Q5_K'),shared_gate,shared)
+      op('experts',64,routed,probabilities,shared,coeff)
+      shared
+    end
+
     def experts(x)
+      if !@cpu && @n<32 && (fused = fused_experts(x))
+        return fused
+      end
       logits = matrix('ffn_gate_inp',x,2048,256)
       ids, probabilities = tmp(8),tmp(8)
       @groups = (@n*8+256*31)/32
