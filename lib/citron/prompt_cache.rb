@@ -98,6 +98,7 @@ module Citron
           @drafter.rewind(nil)
         end
         @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+          timings&.advance_prompt(n)
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max
