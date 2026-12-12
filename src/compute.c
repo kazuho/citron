@@ -172,14 +172,21 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                if (props->vendorID == 0x1002 && (
+                    strstr(props->deviceName, "NAVI3") ||
+                    strstr(props->deviceName, "PHOENIX") ||
+                    strstr(props->deviceName, "STRIX") ||
+                    strstr(props->deviceName, "KRACKAN") ||
+                    strstr(props->deviceName, "GFX11") ||
+                    strstr(props->deviceName, "GFX12")
+                    )) {
                     *gpu = devices[i];
                     free(devices);
                     return VK_SUCCESS;
                 }
                 if (index >= 0) {
                     snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
+                             "Vulkan GPU %d is %s. Citron requires a RDNA3+ card.", index, props->deviceName);
                 }
             }
         }
@@ -190,7 +197,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No RDNA3+ card is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
