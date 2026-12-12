@@ -16,60 +16,65 @@ static void iq2_table(int8x8_t *table) {
         table[sign] = vreinterpret_s8_u64(vcreate_u64(ksigns64[sign])) | 1;
 }
 
-static inline int32x4_t signed_dot(const uint64_t *grid, const int8x8_t *signs, int bits, unsigned a, unsigned b,
-                                   const int8_t *x) {
-    unsigned mask = (1u << bits) - 1;
-    int8x16_t q = vreinterpretq_s8_u64((uint64x2_t){grid[a & mask], grid[b & mask]});
-    int8x16_t s = vcombine_s8(signs[a >> bits], signs[b >> bits]);
-    return vdotq_s32(vdupq_n_s32(0), vmulq_s8(q, s), vld1q_s8(x));
+// A lane of the result is one complete dot product. Apply four
+// independent sub-block scales with a single vector multiply-add.
+static inline int32x4_t iq_reduce4(const int32x4_t d[4]) {
+    return vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
+}
+
+// Load the eight coefficients as a D register, including the upper
+// half of each pair. Scalar grid loads can turn into lane loads here.
+static inline int32x4_t signed_dot(const uint64_t *grid, const int8x8_t *signs, unsigned m0, unsigned m1, unsigned s0,
+                                   unsigned s1, const int8_t *x) {
+    int8x16_t q = vcombine_s8(vld1_s8((const int8_t *)(grid + m0)), vld1_s8((const int8_t *)(grid + m1)));
+    int8x16_t sign = vcombine_s8(signs[s0], signs[s1]);
+    return vdotq_s32(vdupq_n_s32(0), vmulq_s8(q, sign), vld1q_s8(x));
 }
 
 static inline float iq2_xs_block(const block_iq2_xs *w, const block_q8_K *x, float acc, const int8x8_t *table) {
     int32x4_t sum = vdupq_n_s32(0);
     uint8x8_t sc = vld1_u8(w->scales);
     uint8x8x2_t zip = vzip_u8(sc & 15, sc >> 4);
-#pragma clang loop unroll_count(1)
-    for (int g = 0; g < 2; g++) {
-        const uint16_t *q = w->qs + 16 * g;
-        int16x8_t scale = widen8(1 + 2 * zip.val[g]);
+#pragma clang loop unroll_count(2)
+    for (int t = 0; t < 4; t++) {
+        int32x4_t dots[4];
+        int16x8_t sub = widen8(1 + 2 * zip.val[t / 2]);
+        int32x4_t scale = widen4(t % 2 ? vget_high_s16(sub) : vget_low_s16(sub));
 #pragma clang loop unroll(full)
-        for (int k = 0; k < 2; k++) {
-            int32x4_t d[4];
-#pragma clang loop unroll(full)
-            for (int j = 0; j < 4; j++) {
-                int idx = k * 8 + j * 2;
-                d[j] = signed_dot(iq2xs_grid, table, 9, q[idx], q[idx + 1], x->qs + g * 128 + idx * 8);
-            }
-            int32x4_t v = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
-            sum = vmlaq_s32(sum, v, widen4(k ? vget_high_s16(scale) : vget_low_s16(scale)));
+        for (int i = 0; i < 2; i++) {
+            int g = 2 * t + i;
+            uint64_t v = load64(w->qs + 4 * g);
+            dots[i * 2] = signed_dot(iq2xs_grid, table, v & 511, (v >> 16) & 511, (v >> 9) & 127, (v >> 25) & 127,
+                                     x->qs + 32 * g);
+            dots[i * 2 + 1] = signed_dot(iq2xs_grid, table, (v >> 32) & 511, (v >> 48) & 511, (v >> 41) & 127, v >> 57,
+                                         x->qs + 32 * g + 16);
         }
+        sum = vmlaq_s32(sum, iq_reduce4(dots), scale);
     }
     return fmaf(half_value(w->d) * x->d, vaddvq_s32(sum) * 0.125f, acc);
 }
 
-// Join each eight-bit magnitude index and seven-bit sign index once.
-// The high nibble of each word retains the sub-block scale.
-static void iq2_xxs_pack(block_iq2_xxs *w, size_t n) {
-    for (size_t i = 0; i < n; i++)
-        for (int j = 0; j < 8; j++) {
-            uint16_t *dst = w[i].qs + 4 * j;
-            uint64_t old = load64(dst), packed = old & (UINT64_C(15) << 60);
-            for (int k = 0; k < 4; k++) {
-                uint64_t code = ((old >> (k * 8)) & 255) | (((old >> (32 + 7 * k)) & 127) << 8);
-                packed |= code << (15 * k);
-            }
-            memcpy(dst, &packed, 8);
-        }
-}
-
+// The native GGUF group holds four magnitude bytes, four 7-bit sign
+// indices, and a shared scale. Reuse one load for all nine fields.
 static inline float iq2_xxs_block(const block_iq2_xxs *w, const block_q8_K *x, float acc, const int8x8_t *table) {
     int32x4_t sum = vdupq_n_s32(0);
-#pragma clang loop unroll_count(2)
-    for (int j = 0; j < 8; j++) {
-        uint64_t v = load64(w->qs + 4 * j);
-        int32x4_t lo = signed_dot(iq2xxs_grid, table, 8, v & 32767, (v >> 15) & 32767, x->qs + 32 * j);
-        int32x4_t hi = signed_dot(iq2xxs_grid, table, 8, (v >> 30) & 32767, (v >> 45) & 32767, x->qs + 32 * j + 16);
-        sum = vmlaq_n_s32(sum, vaddq_s32(lo, hi), 1 + 2 * (v >> 60));
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 8; t += 4) {
+        int32x4_t dots[4];
+        int32_t scales[4];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+            int g = t + i;
+            uint64_t v = load64(w->qs + 4 * g);
+            const int8_t *in = x->qs + 32 * g;
+            int32x4_t lo =
+                signed_dot(iq2xxs_grid, table, v & 255, (v >> 8) & 255, (v >> 32) & 127, (v >> 39) & 127, in);
+            int32x4_t hi = signed_dot(iq2xxs_grid, table, (v >> 16) & 255, (v >> 24) & 255, (v >> 46) & 127,
+                                      (v >> 53) & 127, in + 16);
+            dots[i] = lo + hi;
+            scales[i] = 1 + 2 * (v >> 60);
+        }
+        sum = vmlaq_s32(sum, iq_reduce4(dots), vld1q_s32(scales));
     }
     return fmaf(half_value(w->d) * x->d, vaddvq_s32(sum) * 0.125f, acc);
 }
@@ -101,31 +106,56 @@ static inline int32x4_t lookup_dot(const int8x8_t *table, unsigned lo, unsigned 
     return vdotq_s32(vdupq_n_s32(0), vcombine_s8(table[lo], table[hi]), vld1q_s8(x));
 }
 
-// Repack into 48-bit groups, with the first 16 bits of a load belonging
-// to the previous group or the block scale. No cross-block loads.
+// Each pair of IQ1_S groups packs into 11 bytes. Store the scale
+// and correction nibbles for groups i and i+4 in the same byte.
 static void iq1_s_pack(block_iq1_s *weights, size_t n) {
     for (size_t i = 0; i < n; i++) {
         block_iq1_s old = weights[i];
-        for (int g = 0; g < 8; g++) {
-            uint64_t h = old.qh[g], word = (h >> 12) << 44;
-            for (int j = 0; j < 4; j++) {
-                uint64_t code = old.qs[4 * g + j] | (((h >> (3 * j)) & 7) << 8);
-                word |= code << (j * 11);
+        uint8_t *p = (uint8_t *)(weights + i) + 2;
+        for (int j = 0; j < 4; j++)
+            p[j] = (old.qh[j] >> 12) | ((old.qh[j + 4] >> 8) & 240);
+        for (int j = 0; j < 4; j++) {
+            uint64_t code[2] = {0};
+            for (int k = 0; k < 2; k++) {
+                int g = 2 * j + k;
+                for (int m = 0; m < 4; m++) {
+                    uint64_t idx = old.qs[4 * g + m] | (((old.qh[g] >> (3 * m)) & 7) << 8);
+                    code[k] |= idx << (11 * m);
+                }
             }
-            memcpy((char *)(weights + i) + 2 + 6 * g, &word, 6);
+            uint8_t *pair = p + 4 + j * 11;
+            memcpy(pair, code, 5);
+            uint64_t high = (code[0] >> 40) | (code[1] << 4);
+            memcpy(pair + 5, &high, 6);
         }
     }
 }
 
 static inline float iq1_s_block(const block_iq1_s *w, const block_q8_K *x, float acc, const int8x8_t *table) {
-    int32x4_t sum = vdupq_n_s32(0);
-#pragma clang loop unroll_count(4)
-    for (int g = 0; g < 8; g++) {
-        uint64_t v = load64((const char *)w + 6 * g);
-        const int8x8_t *base = table + ((v >> 52) & 2048);
-        int32x4_t lo = lookup_dot(base, ((v >> 16) & 2047), ((v >> 27) & 2047), x->qs + 32 * g);
-        int32x4_t hi = lookup_dot(base, ((v >> 38) & 2047), ((v >> 49) & 2047), x->qs + 32 * g + 16);
-        sum = vmlaq_n_s32(sum, vaddq_s32(lo, hi), 1 + 2 * ((v >> 60) & 7));
+    // Use the +1 grid throughout. For the -1 case correct the sum
+    // once per group using the existing 16-element activation sums.
+    uint32_t meta;
+    memcpy(&meta, (const char *)w + 2, 4);
+    uint8x8_t nibble = vreinterpret_u8_u64(vcreate_u64((uint64_t)meta | ((uint64_t)(meta >> 4) << 32)));
+    int16x8_t scale = widen8(1 + 2 * (nibble & 7));
+    int16x8_t bias = vpaddq_s16(vld1q_s16(x->bsums), vld1q_s16(x->bsums + 8));
+    // The correction fits in int16 (32 * 128 * 2). Widen before scaling.
+    bias *= -widen8((nibble & 8) >> 2);
+    int32x4_t sum = vmull_s16(vget_low_s16(bias), vget_low_s16(scale));
+    sum = vmlal_high_s16(sum, bias, scale);
+#pragma clang loop unroll_count(1)
+    for (int t = 0; t < 2; t++) {
+        int32x4_t dots[4];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+            // Overlap the previous two bytes, staying inside the block.
+            uint64_t v = load64((const char *)w + 4 + 22 * t + 11 * i / 2) >> (16 + 4 * (i & 1));
+            const int8_t *in = x->qs + t * 128 + i * 32;
+            int32x4_t lo = lookup_dot(table, v & 2047, (v >> 11) & 2047, in);
+            int32x4_t hi = lookup_dot(table, (v >> 22) & 2047, (v >> 33) & 2047, in + 16);
+            dots[i] = lo + hi;
+        }
+        sum = vmlaq_s32(sum, iq_reduce4(dots), widen4(t ? vget_high_s16(scale) : vget_low_s16(scale)));
     }
     return fmaf(half_value(w->d) * x->d, vaddvq_s32(sum) * 0.125f, acc);
 }
@@ -164,12 +194,19 @@ static inline float iq1_m_block(const block_iq1_m *w, const block_q8_K *x, float
     uint64_t header = load64(w);
     int32x4_t sum = vdupq_n_s32(0);
 #pragma clang loop unroll_count(2)
-    for (int g = 0; g < 8; g++) {
-        uint64_t v = load64((const char *)w + 6 + 6 * g);
-        int32x4_t lo = lookup_dot(table, (v >> 16) & 4095, (v >> 28) & 4095, x->qs + 32 * g);
-        int32x4_t hi = lookup_dot(table, (v >> 40) & 4095, v >> 52, x->qs + 32 * g + 16);
-        sum = vmlaq_n_s32(sum, lo, 1 + 2 * ((header >> (16 + 6 * g)) & 7));
-        sum = vmlaq_n_s32(sum, hi, 1 + 2 * ((header >> (19 + 6 * g)) & 7));
+    for (int t = 0; t < 4; t++) {
+        int32x4_t dots[4];
+        int32_t scales[4];
+        for (int k = 0; k < 4; k++)
+            scales[k] = 1 + 2 * ((header >> (16 + 12 * t + 3 * k)) & 7);
+        int32x4_t scale = vld1q_s32(scales);
+        for (int i = 0; i < 2; i++) {
+            int g = 2 * t + i;
+            uint64_t v = load64((const char *)w + 6 + 6 * g);
+            dots[i * 2] = lookup_dot(table, (v >> 16) & 4095, (v >> 28) & 4095, x->qs + 32 * g);
+            dots[i * 2 + 1] = lookup_dot(table, (v >> 40) & 4095, v >> 52, x->qs + 32 * g + 16);
+        }
+        sum = vmlaq_s32(sum, iq_reduce4(dots), scale);
     }
     return fmaf(half_value((uint16_t)header) * x->d, vaddvq_s32(sum) * 0.125f, acc);
 }

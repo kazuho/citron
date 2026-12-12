@@ -188,7 +188,7 @@ For the short case, pass a prompt file instead of `code` with 32 steps. The file
 
 Run `rake cpu_bench` and then `build/bench-cpu "$model"` with the first Qwen4-35B-A3B-UD-IQ1_S shard. Both shards must be in the same directory. Append a format such as `iq1_s` to run just that format. The NEON kernels use ARM dot product and BF16 instructions. The test runs one high-priority thread and lets macOS choose the core.
 
-Each value is the median of three runs, each with 11 timed passes after warmup. The projection tests use real weights, synthetic prepacked activations and eight experts per layer without MTP. For IQ projections the test cycles through disjoint expert sets to scan at least 128 MiB per pass and divides elapsed time by the number of sets. GB/s counts packed weight bytes only. The scan reads the same data without computing projections. F32 covers routing projections.
+The following table predates the [IQ kernel update](#iq-dot-products-on-m4-pro). Each value is the median of three runs, each with 11 timed passes after warmup. The projection tests use real weights, synthetic prepacked activations and eight experts per layer without MTP. For IQ projections the test cycles through disjoint expert sets to scan at least 128 MiB per pass and divides elapsed time by the number of sets. GB/s counts packed weight bytes only. The scan reads the same data without computing projections. F32 covers routing projections.
 
 | Format | MB/token | Scan GB/s | ggml GB/s | NEON GB/s | Speedup | NEON ms/token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -214,6 +214,33 @@ The remaining tests use resident, consecutive embedding rows and four-tap filter
 | IQ4_NL n-grams, 16 × 128 | 0.506 | 0.129 | 8.96 |
 
 Both paths check every sampled output against a scalar reference. Q4_K, Q5_K and all IQ formats matched exactly. The other formats allow for floating-point reduction order.
+
+### IQ dot products on M4 Pro
+
+The following comparison reran the IQ benchmarks against `3079848` on the same machine with the same compiler flags. Run `rake cpu_bench` and then `build/bench-cpu "$model" iq2_xxs`, substituting the other format names as needed. Each result is the median of three launches, with 11 timed passes per launch and the same disjoint expert sets used above. All 3,145,728 output rows matched the scalar calculation on the original GGUF bytes exactly.
+
+| Format | Before GB/s | After GB/s | Before ms/token | After ms/token |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XXS | 7.81 | 8.37 | 13.299 | 12.410 |
+| IQ1_S | 8.35 | 8.49 | 9.421 | 9.261 |
+| IQ2_XS | 7.31 | 9.11 | 2.654 | 2.129 |
+| IQ1_M | 7.55 | 9.36 | 3.890 | 3.136 |
+
+Short diagnostic runs on IQ2_XXS measured 7.93 GB/s for the original kernel. Keeping the magnitude lookup and omitting signs gave 11.78 GB/s. Keeping only the sign lookup gave 11.85 GB/s. Keeping both lookups and replacing SDOT with a reinterpretation of the signed bytes gave 8.68 GB/s. These controls change the computation and instruction schedule. They indicate that retrieving and combining codebook entries is expensive, without assigning additive costs to individual instructions. A full 256 KiB signed table gave 5.95–6.36 GB/s.
+
+The tuned kernels retain 16 SDOT instructions per 256 coefficients. In the optimized ARM64 assembly, IQ2_XS reads four packed indices per 64-bit load in place of individual halfword loads. IQ2_XXS reads the original GGUF groups directly, saving a startup repack. Four independent sums share a vector multiply-add for their scales. This reduces the scale multiply-add count per block from 16 to four on IQ1_M and from eight to two on IQ2_XXS. IQ1_S uses one half of the existing ternary table and corrects the sign of the offset with the activation sums. The packed block sizes and table allocations are unchanged.
+
+Eight-worker replay used the same 45-token prime prompt and 128 greedy decode steps. Two launches per build ran in baseline, tuned, tuned, baseline order. Each launch warmed the row cache once, then ran three overlapping passes and two passes with the routed and shared branches in sequence. The hash of the top-20 IDs and scores matched across launches. The routed projections alone went from 4.671 to 3.957 ms/token (49.50 to 58.43 GB/s). The overlapping expert stage went from 5.180 to 4.578 ms/token (61.39 to 69.47 GB/s). Warm decode including candidate selection went from 69.58 to 71.46 tokens/s.
+
+The warm comparison preceded a final change to startup. Eliminating the IQ2_XXS repack also eliminated a pass over 3.09 GiB of weights. On fresh CLI launches we compared the tuned kernels with and without a one-byte read per weight page after loading. The table reports two runs per build, using the same prompt and 128 generated tokens. Page reclaims are the change in `getrusage(RUSAGE_SELF).ru_minflt` during decode. Peak RSS is the process high-water mark at completion. All six outputs matched byte for byte.
+
+| Build | Startup s | Decode tokens/s | Page reclaims during decode | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 3079848 | 5.683 / 5.698 | 69.97 / 67.94 | 9,524 / 10,360 | 8,509 / 8,497 |
+| Tuned, no page pass | 4.875 / 4.792 | 58.41 / 55.32 | 61,885 / 61,934 | 7,325 / 7,321 |
+| Tuned, read each page | 5.242 / 5.265 | 71.53 / 68.52 | 1,305 / 1,221 | 8,660 / 8,660 |
+
+The final implementation reads each page. This moves work to startup and increases residency without allocating another buffer or locking pages. Major page fault counts were unchanged across the decode interval in all six runs. The counters do not distinguish decompression from other causes of page reclaims. Variation across launches is larger than the small difference in mean CLI decode throughput between the original and final builds.
 
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 

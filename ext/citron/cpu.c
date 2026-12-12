@@ -131,9 +131,6 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         case OP_mv_iq1_m:
             iq1_m_pack(w, size / sizeof(block_iq1_m));
             break;
-        case OP_mv_iq2_xxs:
-            iq2_xxs_pack(w, size / sizeof(block_iq2_xxs));
-            break;
         default:
             break;
         }
@@ -993,6 +990,11 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     for (int i = 0; i < d->total; i++)
         compile(d, d->cmd + i, rb_ary_entry(commands, i), RSTRING_PTR(scratch));
     RB_GC_GUARD(scratch);
+    // IQ2 no longer gets a repacking pass. Read one byte per weight
+    // page now to reduce page reclaims during sparse expert access.
+    size_t page = getpagesize();
+    for (size_t i = 0; i < d->bytes; i += page)
+        (void)((volatile const uint8_t *)d->w)[i];
     for (int i = 0; i < d->total; i++)
         if (d->cmd[i].op == OP_qk) {
             // The short sequence path writes a complete result directly.

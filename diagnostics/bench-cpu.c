@@ -406,13 +406,10 @@ static void benchmark(struct gguf_context *ctx, FILE *file, enum ggml_type type)
         else
             iq1_s_pack((void *)base, bytes / sizeof(block_iq1_s));
     } else if (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS) {
-        int xs = type == GGML_TYPE_IQ2_XS;
         c.table = malloc(128 * sizeof(*c.table));
         if (!c.table)
             exit(1);
         iq2_table(c.table);
-        if (!xs)
-            iq2_xxs_pack((void *)base, bytes / sizeof(block_iq2_xxs));
     }
     printf("  setup %.2f ms\n", (now() - start) * 1e-6);
     verify(&c, NEON);
