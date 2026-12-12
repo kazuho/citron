@@ -20,7 +20,7 @@ module Citron
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
-      if !verifier && tokens >= 32_768 && model &&
+      if tokens >= 32_768 && model &&
          model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
          model.tensors['blk.0.ffn_down_exps.weight']&.type == 'IQ3_S'
