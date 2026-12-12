@@ -50,7 +50,18 @@ To reproduce, start `bin/citron --listen 8080 --model "$model"`, adding `--draft
 
 ## Apple silicon Metal backend
 
-On a 24 GB M4 Pro, the UD-IQ1_S target processed the 65,024-token Python prompt at **441.10 tokens/s** and generated at **47.44 tokens/s**. This single fresh greedy run used batch 256, a 65,536-token context and no MTP. It returned all three codes in order. The peak memory footprint reported by macOS was **9.54 GiB**. The earlier implementation measured 346.91 and 42.05 tokens/s before parallel residual normalization and the new attention and indexer matrix kernels. The Radeon measurements use a different quantization and batch size.
+On a 24 GB M4 Pro, the UD-IQ1_S target processed the 65,024-token Python prompt at **568.70 tokens/s**. This reduced prompt time from 147.3 to 114.3 seconds. Both runs returned all three codes in order and produced byte-identical output over 256 generated tokens. Each row is one fresh greedy CLI launch with a 65,536-token context and MTP disabled. The Radeon measurements use a different quantization and batch size.
+
+| Metal graph and shaders | Batch | Prefill tokens/s | Decode tokens/s | Arena MiB | Peak footprint GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b5a2f48 | 256 | 441.57 | 48.32 | 896.4 | 9.539 |
+| Wider tiles and windowed scratch | 768 | 568.70 | 48.66 | 896.7 | 9.542 |
+
+Both runs used the same native extension with support for window offsets. The baseline loaded the previous graph and shaders. The macOS peak memory footprint rose by 3.2 MiB. The separate maximum resident set size counter rose by 239 MiB. An earlier batch-256 launch measured 441.10 prefill and 47.44 decode tokens/s.
+
+As in the Radeon prefill path, jobs are grouped by expert before the matrix multiplies. Metal assigns up to 32 jobs per segment and picks an 8-, 16- or 32-job kernel for each segment. Large dense projections use 64 output rows by 64 positions. The intermediates for pool selection, attention logits and value reduction cover at most 128 queries. The scheduler reuses scratch as soon as each producer's final consumer finishes. For a 1,024-token batch, this reduced the arena from 1,233.3 to 926.1 MiB.
+
+An isolated mixer experiment used the first layer's 260 × 8,192 Q8_0 projection, 768 synthetic input rows and seven timed GPU samples per path. The production half-precision matrix path took 1.030 ms. Packing each 32-element activation block into signed bytes took 0.118 ms and expanding those bytes back to half in the matrix kernel took another 0.939 ms including multiplication. A separate integer implementation processed four output rows and four positions per SIMD group, with widened byte products and integer accumulation. It took 2.381 ms plus 0.124 ms for activation packing. Compared with the float vector kernel on the first 16 rows, relative L2 errors were 0.029%, 0.385% and 0.382% respectively. These measurements cover only this projection.
 
 Use the same frozen Python fixture from [the reproduction instructions](#reproduce-the-iq3_xxs-results) and set `model` to the first UD-IQ1_S shard. Run each command separately.
 
@@ -58,7 +69,7 @@ Use the same frozen Python fixture from [the reproduction instructions](#reprodu
 /usr/bin/time -l bin/citron --raw-prompt --model "$model" --context-size 65536 \
     --max-output-tokens 256 --seed 42 --temperature 0 --top-p 0.95 --top-k 20 \
     --min-p 0 --presence-penalty 0 --repetition-penalty 1 < build/verifier/strata-code.prompt
-ruby diagnostics/bench-metal "$model" 256 quick 65024
+ruby diagnostics/bench-metal "$model" 768 quick 64768
 ruby diagnostics/bench-metal "$model" 256 decode 65024
 ```
 

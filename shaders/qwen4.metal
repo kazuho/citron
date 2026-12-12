@@ -37,20 +37,22 @@ PROJECTION(name) { \
 }
 // Reuse a dequantized tile across four adjacent prompt rows. The
 // per-token accumulation order is the same as in the scalar kernel.
+// A partial final panel repeats the last input and stores only live rows.
 #define PROMPT(name, type, block, decode, width, acc) \
 PROJECTION(name) { \
     uint r0=group.x/32; if(r0>=p[4]) return; \
     uint cols=p[3], rows=p[4]; \
     device const type *src=(device const type *)W(0)+r0*(cols/block); \
     device const float4 *x=(device const float4 *)(a+p[1]+t*width*cols); \
+    uint valid=min(uint(width),p[5]-t*width); \
     acc sum=0; \
     for(uint i=lane;i<cols/16;i+=32) { \
         float4x4 v; \
         decode(src+i/(block/16),short(i%(block/16)),v); \
-        for(uint k=0;k<width;k++) for(uint j=0;j<4;j++) sum[k]+=dot(v[j],x[k*(cols/4)+i*4+j]); \
+        for(uint k=0;k<width;k++) for(uint j=0;j<4;j++) sum[k]+=dot(v[j],x[min(k,valid-1)*(cols/4)+i*4+j]); \
     } \
     sum=simd_sum(sum); \
-    if(!lane) for(uint k=0;k<width;k++) a[p[2]+(t*width+k)*rows+r0]=sum[k]; \
+    if(!lane) for(uint k=0;k<valid;k++) a[p[2]+(t*width+k)*rows+r0]=sum[k]; \
 }
 PROMPT(mm_q4_k, block_q4_K, 256, dequantize_q4_K, 4, float4)
 PROMPT(mm_pair_q4_k, block_q4_K, 256, dequantize_q4_K, 2, float2)
@@ -451,7 +453,7 @@ OP(join_mtp) {
 }
 
 // One SIMD group per expert. Slots are in token order and padded to
-// eight entries. At most seven empty slots per expert need storage.
+// 32 entries. Gate, up and down reuse the same segments.
 OP(plan_experts) {
     device uint *plan=(device uint *)(a+p[1]);
     device atomic_uint *cursor=(device atomic_uint *)plan;
@@ -460,9 +462,9 @@ OP(plan_experts) {
     count=simd_sum(count);
     if(!count) return;
     uint start=0;
-    if(!lane) start=atomic_fetch_add_explicit(cursor,(count+7)/8,memory_order_relaxed);
+    if(!lane) start=atomic_fetch_add_explicit(cursor,(count+31)/32,memory_order_relaxed);
     start=simd_broadcast_first(start);
-    device uint *dst=plan+1+start*8;
+    device uint *dst=plan+1+start*32;
     uint found=0;
     for(uint j=0;j<b.count*8 && found<count;j+=32) {
         uint hit=j+lane<b.count*8 && uint(a[p[0]+j+lane])==row;
@@ -470,96 +472,108 @@ OP(plan_experts) {
         if(hit) dst[slot]=j+lane;
         found+=simd_sum(hit);
     }
-    if(lane<((-count)&7)) dst[count+lane]=~0u;
+    if(lane<((-count)&31)) dst[count+lane]=~0u;
 }
 
-// A group of four SIMD groups computes a 32-token x 64-output tile. Keep
-// the partial sums in float, staging only 32 columns in threadgroup memory.
+// Each threadgroup owns one expert segment (or one contiguous dense
+// panel) and 64 output rows. Only the current K slice lives in SRAM.
 #undef row
 #define row group.x
-#define TILE(name, type, block, decode) \
-kernel void name(device const float *w [[buffer(0)]], device float *a [[buffer(1)]], \
-    constant uint *p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
-    ushort tid [[thread_index_in_threadgroup]], ushort wave [[simdgroup_index_in_threadgroup]]) { \
-    uint cols=p[3], rows=p[4], r0=row*64, t0=t*32; \
-    threadgroup half sa[64][40], sb[32][40]; \
-    device const type *src=(device const type *)W(0)+min(r0+tid/2,rows-1)*(cols/block); \
-    device const float *x=a+p[1]+(t0+tid/4)*cols+8*(tid%4); \
-    simdgroup_float8x8 sums[8]; \
-    for(short j=0;j<8;j++) sums[j]=make_filled_simdgroup_matrix<float,8>(0.f); \
-    for(uint k=0;k<cols;k+=32) { \
-        float4x4 tile; \
-        uint i=k/16+tid%2; \
-        decode(src+i/(block/16),short(i%(block/16)),tile); \
-        float2x4 v=*(device const float2x4 *)(x+k); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for(short j=0;j<4;j++) *(threadgroup half4 *)&sa[tid/2][16*(tid%2)+4*j]=half4(tile[j]); \
-        for(short j=0;j<2;j++) *(threadgroup half4 *)&sb[tid/4][8*(tid%4)+4*j]=half4(v[j]); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for(short j=0;j<32;j+=8) { \
-            simdgroup_half8x8 weights[4], inp[2]; \
-            for(short h=0;h<4;h++) simdgroup_load(weights[h],&sa[(wave%2)*32+h*8][j],40,0,true); \
-            for(short h=0;h<2;h++) simdgroup_load(inp[h],&sb[(wave/2)*16+h*8][j],40); \
-            for(short h=0;h<8;h++) simdgroup_multiply_accumulate(sums[h],inp[h/4],weights[h%4],sums[h]); \
-        } \
-    } \
-    if(r0+64>rows) { \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        threadgroup float *tail=(threadgroup float *)sa; \
-        if(!(wave%2)) for(short j=0;j<2;j++) simdgroup_store(sums[j*4],tail+128*(wave/2)+64*j,8); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        a[p[2]+(t0+tid/4)*rows+r0+tid%4]=tail[(tid/4)*8+tid%4]; \
-        return; \
-    } \
-    for(short j=0;j<8;j++) { \
-        uint dst=p[2]+(t0+(wave/2)*16+8*(j/4))*rows+r0+(wave%2)*32+8*(j%4); \
-        simdgroup_store(sums[j],a+dst,rows); \
-    } \
+
+#define READER(type, fn) \
+inline void unpack_tile(device const type *src, short i, thread float4x4 &v) { fn(src,i,v); }
+READER(block_q4_K, dequantize_q4_K)
+READER(block_q5_K, dequantize_q5_K)
+READER(block_q8_0, dequantize_q8_0)
+READER(BFBlock, read_bf_block)
+READER(block_iq1_s, dequantize_iq1_s)
+READER(block_iq1_m, dequantize_iq1_m)
+READER(block_iq2_xxs, dequantize_iq2_xxs)
+READER(block_iq2_xs, dequantize_iq2_xs)
+#undef READER
+
+template <ushort tokens, bool routed, ushort block, typename T>
+inline void project_tile(device const T *weights, device float *a, constant uint *p,
+                         uint2 group, ushort tid, ushort wave, device const uint *slots,
+                         threadgroup half *scratch) {
+    // Dense groups split both axes. Expert groups split only the output
+    // rows so every SIMD group can use the whole list of routed tokens.
+    constexpr ushort m=routed ? 2 : 4, n=tokens/(routed ? 8 : 16);
+    constexpr ushort reads=tokens/8, stride=40;
+    ushort first_r=routed ? wave*16 : (wave%2)*32;
+    ushort first_t=routed ? 0 : (wave/2)*(tokens/2);
+    uint cols=p[3], rows=p[4], r0=row*64;
+    uint expert=routed ? uint(a[p[5]+slots[0]]) : 0;
+    uint input=tid/(128/tokens);
+    uint slot=routed ? slots[input] : 0;
+    uint token=routed ? ((slot==~0u ? 0 : slot)>>p[7]) : t*tokens+input;
+    ushort col=(tid%(128/tokens))*2*reads;
+    device const float *x=a+p[1]+token*cols+col;
+    device const T *src=weights+(expert*rows+min(r0+tid/2,rows-1))*(cols/block);
+    threadgroup half *sa=scratch, *sb=scratch+64*stride;
+    simdgroup_float8x8 sums[m*n];
+    for(ushort j=0;j<m*n;j++) sums[j]=make_filled_simdgroup_matrix<float,8>(0.f);
+    for(uint k=0;k<cols;k+=32) {
+        float4x4 tile;
+        uint i=k/16+tid%2;
+        unpack_tile(src+i/(block/16),short(i%(block/16)),tile);
+        half2 v[reads];
+        for(ushort j=0;j<reads;j++) v[j]=half2(*(device const float2 *)(x+k+2*j));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(ushort j=0;j<4;j++) *(threadgroup half4 *)(sa+stride*(tid/2)+16*(tid%2)+4*j)=half4(tile[j]);
+        for(ushort j=0;j<reads;j++) *(threadgroup half2 *)(sb+stride*input+col+2*j)=v[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(ushort j=0;j<32;j+=8) {
+            simdgroup_half8x8 wt[m], inp[n];
+            for(ushort h=0;h<m;h++) simdgroup_load(wt[h],sa+(first_r+8*h)*stride+j,stride,0,true);
+            for(ushort h=0;h<n;h++) simdgroup_load(inp[h],sb+(first_t+8*h)*stride+j,stride);
+            for(ushort h=0;h<m*n;h++) simdgroup_multiply_accumulate(sums[h],inp[h/m],wt[h%m],sums[h]);
+        }
+    }
+    for(ushort u=0;u<n;u++) {
+        uint out=routed ? slots[8*u+frag_m(tid%32)] : t*tokens+first_t+8*u;
+        if(out==~0u) break;
+        for(ushort h=0;h<m;h++) {
+            uint r=r0+first_r+8*h;
+            device float *dst=a+p[2]+out*rows+r;
+            if(!routed && r0+64<=rows) simdgroup_store(sums[u*m+h],dst,rows);
+            else if(r+frag_n(tid%32)<rows) {
+                uint at=(routed ? 0 : frag_m(tid%32)*rows)+frag_n(tid%32);
+                for(ushort f=0;f<2;f++) dst[at+f]=sums[u*m+h].thread_elements()[f];
+            }
+        }
+    }
 }
-TILE(tile_q4_k,block_q4_K,256,dequantize_q4_K)
-TILE(tile_q5_k,block_q5_K,256,dequantize_q5_K)
-TILE(tile_q8_0,block_q8_0,32,dequantize_q8_0)
-TILE(tile_bf16,BFBlock,16,read_bf_block)
 
-
-
-#define ROUTED(name,type,decode) \
-kernel void name(device const float *w [[buffer(0)]], device float *a [[buffer(1)]], \
+#define TILE_KERNEL(name) kernel void name(device const float *w [[buffer(0)]], device float *a [[buffer(1)]], \
     constant uint *p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
-    ushort tid [[thread_index_in_threadgroup]], ushort wave [[simdgroup_index_in_threadgroup]]) { \
-    device uint *slots=(device uint *)(a+p[6])+1+8*t; \
+    ushort tid [[thread_index_in_threadgroup]], ushort wave [[simdgroup_index_in_threadgroup]])
+#define DENSE(name,type,block,width) \
+TILE_KERNEL(name) { \
+    threadgroup half scratch[(64+width)*40]; \
+    device const type *src=(device const type *)W(0); \
+    project_tile<width,false,block>(src,a,p,group,tid,wave,nullptr,scratch); \
+}
+DENSE(tile_q4_k,block_q4_K,256,32)
+DENSE(tile_q5_k,block_q5_K,256,32)
+DENSE(tile_q8_0,block_q8_0,32,32)
+DENSE(tile_bf16,BFBlock,16,32)
+DENSE(tile_wide_q4_k,block_q4_K,256,64)
+DENSE(tile_wide_q5_k,block_q5_K,256,64)
+DENSE(tile_wide_q8_0,block_q8_0,32,64)
+DENSE(tile_wide_bf16,BFBlock,16,64)
+
+#define EXPERT(name,type) \
+TILE_KERNEL(name) { \
+    threadgroup half scratch[96*40]; \
     if(t>=as_type<uint>(a[p[6]])) return; \
-    uint cols=p[3], rows=p[4], expert=uint(a[p[5]+slots[0]]), r0=row*64; \
-    uint input=slots[tid/16]; \
-    device const float *x=a+p[1]+((input==~0u?0:input)>>p[7])*cols+(tid%16)*2; \
-    device const type *src=(device const type *)W(0)+(expert*rows+r0+tid/2)*(cols/256); \
-    threadgroup half sa[64][40], sb[8][40]; \
-    simdgroup_float8x8 sums[2]; \
-    for(short h=0;h<2;h++) sums[h]=make_filled_simdgroup_matrix<float,8>(0.f); \
-    for(uint k=0;k<cols;k+=32) { \
-        float4x4 tile; \
-        decode(src+k/256,(k/16+tid%2)%16,tile); \
-        float2 v=*(device const float2 *)(x+k); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for(short j=0;j<4;j++) *(threadgroup half4 *)&sa[tid/2][16*(tid%2)+4*j]=half4(tile[j]); \
-        *(threadgroup half2 *)&sb[tid/16][(tid%16)*2]=half2(v); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for(short j=0;j<32;j+=8) { \
-            simdgroup_half8x8 weights, inp; \
-            simdgroup_load(inp,&sb[0][j],40); \
-            for(short h=0;h<2;h++) { \
-                simdgroup_load(weights,&sa[wave*16+h*8][j],40,0,true); \
-                simdgroup_multiply_accumulate(sums[h],inp,weights,sums[h]); \
-            } \
-        } \
-    } \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    threadgroup float *temp=(threadgroup float *)sa; \
-    for(short h=0;h<2;h++) simdgroup_store(sums[h],temp+wave*16+h*8,64); \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    for(uint j=tid/64;j<8;j+=2) if(slots[j]!=~0u) a[p[2]+slots[j]*rows+r0+tid%64]=temp[j*64+tid%64]; \
+    device const uint *slots=(device const uint *)(a+p[6])+1+32*t; \
+    device const type *src=(device const type *)W(0); \
+    if(slots[8]==~0u) project_tile<8,true,256>(src,a,p,group,tid,wave,slots,scratch); \
+    else if(slots[16]==~0u) project_tile<16,true,256>(src,a,p,group,tid,wave,slots,scratch); \
+    else project_tile<32,true,256>(src,a,p,group,tid,wave,slots,scratch); \
 }
-ROUTED(tile_group_iq1_s,block_iq1_s,dequantize_iq1_s)
-ROUTED(tile_group_iq1_m,block_iq1_m,dequantize_iq1_m)
-ROUTED(tile_group_iq2_xxs,block_iq2_xxs,dequantize_iq2_xxs)
-ROUTED(tile_group_iq2_xs,block_iq2_xs,dequantize_iq2_xs)
+EXPERT(tile_group_iq1_s,block_iq1_s)
+EXPERT(tile_group_iq1_m,block_iq1_m)
+EXPERT(tile_group_iq2_xxs,block_iq2_xxs)
+EXPERT(tile_group_iq2_xs,block_iq2_xs)

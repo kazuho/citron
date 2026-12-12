@@ -71,7 +71,7 @@ class MetalTest < Minitest::Test
           [fmt,n,offset,data]
         end
         file.flush
-        dev = MetalDevice.open(MetalGraph.source,file.fileno,[0,file.size],2*1024**2)
+        dev = MetalDevice.open(MetalGraph.source,file.fileno,[0,file.size],4*1024**2)
         rng = Random.new(1234)
         samples.each do |fmt,n,offset,data|
           input = Array.new(n) { rng.rand-0.5 }.pack('e*')
@@ -87,23 +87,42 @@ class MetalTest < Minitest::Test
           got.each_with_index { |v,i| assert_in_delta reference[i],v,0.0001,fmt }
           next if fmt=='F32'
           # Feed distinct rows and check both ends of every SIMD tile.
-          scales = Array.new(32) { |i| ((i%8)+1)/8.0 }
+          scales = Array.new(64) { |i| (i+1)/64.0 }
           dev.write(0,scales.flat_map { |s| x.map { |v| v*s } }.pack('e*'))
-          dst = 32*n
+          dst = 64*n
           commands = if fmt.start_with?('IQ')
-                       # One expert, four groups, each group covers eight slots.
-                       ids,plan = dst+2048,dst+2080
+                       # One full segment of 32 jobs for the same expert.
+                       ids,plan = dst+4096,dst+4128
                        dev.write(ids*4,"\0"*132)
                        [['plan_experts',256,1,[ids,plan].pack('L*')],
-                        ["tile_group_#{fmt.downcase}",1,32,[offset/4,0,dst,n,64,ids,plan,0].pack('L*')]]
+                        ["tile_group_#{fmt.downcase}",1,2,[offset/4,0,dst,n,64,ids,plan,0].pack('L*')]]
                      else
-                       [["tile_#{fmt.downcase}",1,1,[offset/4,0,dst,n,64].pack('L*')]]
+                       [["tile_#{fmt.downcase}",1,2,[offset/4,0,dst,n,64].pack('L*')]]
                      end
           dev.submit(commands,0,4,false)
           dev.wait
-          tiled = dev.read(dst*4,32*64*4).unpack('e*')
-          error = tiled.each_with_index.map { |v,i| (reference[i%64]*scales[i/64]-v).abs }.max
+          count = fmt.start_with?('IQ') ? 32 : 64
+          tiled = dev.read(dst*4,count*64*4)
+          error = tiled.unpack('e*').each_with_index.map { |v,i| (reference[i%64]*scales[i/64]-v).abs }.max
           assert_operator error,:<,0.002*reference.map(&:abs).max,fmt
+          if fmt.start_with?('IQ')
+            # Test scattered slot order and partially occupied 8, 16 and
+            # 32 job panels. Padded lanes must leave other rows untouched.
+            [5,13,23].each do |jobs|
+              slots = (0...32).to_a.shuffle(random:rng).take(jobs)
+              dev.write(plan*4,[1,*slots,*([-1]*(32-jobs))].pack('L*'))
+              dev.write(dst*4,"\0"*tiled.bytesize)
+              dev.submit([commands.last],0,4,false)
+              dev.wait
+              expected = Array.new(32) { |i| slots.include?(i) ? tiled.byteslice(i*256,256) : "\0"*256 }.join
+              assert_equal expected,dev.read(dst*4,tiled.bytesize),fmt
+            end
+          else
+            dev.write(dst*4,"\0"*tiled.bytesize)
+            dev.submit([["tile_wide_#{fmt.downcase}",1,1,commands.first.last]],0,64,false)
+            dev.wait
+            assert_equal tiled,dev.read(dst*4,tiled.bytesize),fmt
+          end
         end
       ensure
         dev&.close
@@ -140,7 +159,7 @@ class MetalGenerationTest < Minitest::Test
     require_relative '../lib/citron/metal'
     sampling = Sampling.new(temperature:0)
     model = GGUF.new(path)
-    target = MetalTarget.new(model,65536,32,sampling)
+    target = MetalTarget.new(model,65536,MetalGraph::DEFAULT_BATCH,sampling)
     ids = Array.new(37) { |i| i*117+1 }
     target.prefill(ids.first(7))
     saved = target.snapshot
@@ -168,6 +187,15 @@ class MetalGenerationTest < Minitest::Test
     target.rewind(2046,prefix)
     tail.each { |i| target.prefill([i]) }
     assert_equal sparse,target.step(88)
+    # Cross the sparse cutoff at a nonzero offset. A single large batch
+    # uses several attention windows and the wide matrix kernels.
+    prompt = Array.new(MetalGraph::DEFAULT_BATCH) { |i| (i*117)%4096+1 }
+    target.rewind(2046,prefix)
+    target.prefill(prompt)
+    wide = target.step(88)
+    target.rewind(2046,prefix)
+    prompt.each_slice(32) { |chunk| target.prefill(chunk) }
+    assert_equal wide,target.step(88)
   ensure
     target&.close
   end

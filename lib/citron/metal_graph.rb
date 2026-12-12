@@ -17,13 +17,14 @@ module Citron
     end
 
     VOCAB = 248320
-    DEFAULT_BATCH = 256
+    DEFAULT_BATCH = 768
+    ATTENTION_BATCH = 128
     attr_reader :ranges, :weight_bytes, :arena_bytes, :state_bytes, :input, :ple, :logits, :hidden, :previous, :rollback, :rollback_bytes
 
     def initialize(model, capacity, batch, mtp:false, cpu:false)
       @cpu = cpu
       raise ArgumentError, 'Metal context must be 1..65536' unless capacity.between?(1,65536)
-      raise ArgumentError, 'Metal batch must be 1..512' unless batch.between?(1,512)
+      raise ArgumentError, 'Metal batch must be 1..1024' unless batch.between?(1,1024)
       batch = [2,batch].max if mtp
       @model, @capacity, @batch, @mtp = model, capacity, batch, mtp
       @recurrent = model.metadata.fetch('qwen4exp.attention.recurrent_layers')
@@ -63,14 +64,12 @@ module Citron
       @cache = @state.size.times.map { |i| [alloc(capacity*272),alloc(@pools*64)] if @recurrent[i]==0 }
       @input, @ple = alloc(batch*288), alloc(batch*288)
       @logits = alloc(VOCAB*(mtp ? 2 : 1))
-      # Decode parallelizes attention over 32 partial sums per query.
-      # Reserve the largest reduction once, shared across all layers.
-      @partial = alloc(4096*[32*[batch,31].min,4*batch].max)
       @base = @cursor
       @peak = @base
       @schedules = {}
       schedule(batch,false)
       schedule(1,true)
+      schedule(31,false) if batch>=32 # last width using 32 attention splits
       if mtp
         schedule(2,true)
         schedule(batch,false,draft:true)
@@ -137,7 +136,10 @@ module Citron
     def layer(i,cache_only:false)
       @prefix = "blk.#{i}."
       @cursor = @base
-      ple_layer if i==1
+      if i==1
+        ple_layer
+        @cursor = @base
+      end
       x, inject = mix('hc_attn')
       branch = @recurrent[i]==1 ? recurrent(x,@state[i]) : attention(x,i,cache_only)
       return if cache_only
@@ -179,20 +181,22 @@ module Citron
       if ids && @plan && v.type.start_with?('IQ')
         op("tile_group_#{v.type.downcase}",rows/64,@weights.fetch(key),x,dest,cols,rows,ids,@plan,down ? 0 : 3,rows:@groups)
       elsif !ids && @n%32==0 && (rows%64==0 || rows==260) && %w[Q4_K Q5_K Q8_0 BF16].include?(v.type)
-        op("tile_#{v.type.downcase}",(rows+63)/64,@weights.fetch(key),x,dest,cols,rows,rows:@n/32)
+        wide = @n%64==0 && rows>=256
+        kernel = wide ? 'tile_wide' : 'tile'
+        op("#{kernel}_#{v.type.downcase}",(rows+63)/64,@weights.fetch(key),x,dest,cols,rows,rows:@n/(wide ? 64 : 32))
       elsif !ids && @n==2 && !v.type.start_with?('IQ')
         # One packed weight stream for the anchor and its proposed successor.
-        op("mm_pair_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,rows:1)
-      elsif !ids && @n%4==0 && !v.type.start_with?('IQ')
-        op("mm_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,rows:@n/4)
+        op("mm_pair_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,@n,rows:1)
+      elsif !ids && @n>=3 && !v.type.start_with?('IQ')
+        op("mm_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,@n,rows:(@n+3)/4)
       else
         op("mv_#{v.type.downcase}",rows*slots,@weights.fetch(key),x,dest,cols,rows,slots,ids||0,down ? 8 : 1)
       end
       dest
     end
 
-    def norm(x,name,width=2048,heads=4,gate:0)
-      y = tmp(width*heads)
+    def norm(x,name,width=2048,heads=4,gate:0,dest:nil)
+      y = dest || tmp(width*heads)
       if width==2048 && gate.zero?
         op('rms',heads,x,weight(name+'.weight',[width*heads]),y,heads)
       else
@@ -203,28 +207,32 @@ module Citron
     end
 
     def mix(name,head:false)
+      # Only the injection gates and mixed vector survive the mixer.
+      down, x = tmp(head ? 256 : 260),tmp(2048)
+      saved = @cursor
       normalized = norm(@residual,name+'_norm')
-      down = matrix(name+(head ? '_down' : '_down_inject'),normalized,8192,head ? 256 : 260)
+      matrix(name+(head ? '_down' : '_down_inject'),normalized,8192,head ? 256 : 260,dest:down)
       low = tmp(256)
       op('low_rank',8,down,low,head ? 256 : 260)
-      x = tmp(2048)
       if !@cpu && !head && @n<32 && @model.tensors.fetch(@prefix+name+'_up.weight').type=='Q4_K'
         op('mix_q4',2048,weight(name+'_up.weight',[256,8192],'Q4_K'),low,normalized,x)
       else
         gates = matrix(name+'_up',low,256,8192)
         op('mix_streams',64,normalized,gates,x)
       end
+      @cursor = saved
       [x,down]
     end
 
     def ple_layer
       emb = tmp(2048)
       op('embedding',1,@ple,emb,2048)
-      key = norm(matrix('ple_key',emb,2048,8192),'ple_norm_key')
-      query = norm(@hidden,'ple_norm_query')
+      raw = matrix('ple_key',emb,2048,8192)
+      key = norm(raw,'ple_norm_key')
+      query = norm(@hidden,'ple_norm_query',dest:raw)
       value = matrix('ple_value',emb,2048,2048)
       op('ple_gate',4,key,query,value)
-      normalized = norm(key,'ple_norm_conv')
+      normalized = norm(key,'ple_norm_conv',dest:query)
       op('ple_conv',256,@hidden,key,normalized,weight('ple_conv1d.weight',[4,8192],'F16'),@history,@rollback,rows:1)
     end
 
@@ -235,7 +243,8 @@ module Citron
       op('conv',256,qkv,weight('ssm_conv1d.weight',[4,8192]),state,conv,@rollback,rows:1)
       op('delta_prepare',32,conv,coefficients,weight('ssm_dt.bias',[32]),weight('ssm_a',[32]))
       op('delta_net',4096,conv,coefficients,state+8192*3,core,@rollback,rows:1)
-      matrix('ssm_out',norm(core,'ssm_norm',128,32,gate:qkv),4096,2048)
+      normalized = norm(core,'ssm_norm',128,32,gate:qkv,dest:conv)
+      matrix('ssm_out',normalized,4096,2048,dest:core)
     end
 
     def rope(x,name,dim,heads,stride)
@@ -255,27 +264,42 @@ module Citron
       qg = matrix('attn_q',x,2048,8192)
       q = rope(qg,'attn_q_norm',256,16,512)
       index_q = rope(matrix('indexer.q_proj',x,2048,512),'indexer.q_norm',128,4,128)
-      scores, selected = tmp(@pools),tmp(513)
-      if @n%16==0
-        op('pool_matrix',(@pools+15)/16,index_q,keys,scores,@pools,rows:@n/16)
-      else
-        op('pool_scores',@pools,index_q,keys,scores,@pools)
+      # Q, K and V projections span the entire batch. Reuse one bounded
+      # score, logit and reduction workspace for successive query windows.
+      attended = tmp(4096)
+      saved = @cursor
+      (0...@n).step(ATTENTION_BATCH) do |first|
+        @cursor = saved
+        count = [ATTENTION_BATCH,@n-first].min
+        start = @ops.size
+        selected = alloc(count*513)
+        scratch = @cursor
+        scores = alloc(count*@pools)
+        if @n%16==0
+          op('pool_matrix',(@pools+15)/16,index_q+first*512,keys,scores,@pools,rows:count/16)
+        else
+          op('pool_scores',@pools,index_q+first*512,keys,scores,@pools,rows:count)
+        end
+        op('select_pools',1,scores,selected,@pools,rows:count)
+        @cursor = scratch
+        logits = alloc(count*2056*16)
+        op('qk',2*257,q+first*4096,selected,kv,logits,rows:count)
+        op('softmax',16,logits,rows:count)
+        parts = @n<32 ? 32 : 4
+        partial = alloc(4096*parts*count)
+        op('attend',16*parts,logits,selected,kv,partial,parts,rows:count)
+        op('attention_gate',128,partial,qg+first*8192,attended+first*4096,parts,rows:count)
+        (start...@ops.size).each { |i| @ops[i] << first } if first>0
       end
-      op('select_pools',1,scores,selected,@pools)
-      logits,attended = tmp(2056*16),tmp(4096)
-      op('qk',2*257,q,selected,kv,logits)
-      op('softmax',16,logits)
-      parts = @n<32 ? 32 : 4
-      op('attend',16*parts,logits,selected,kv,@partial,parts)
-      op('attention_gate',128,@partial,qg,attended,parts)
+      @cursor = saved
       matrix('attn_output',attended,4096,2048)
     end
 
     def experts(x)
       logits = matrix('ffn_gate_inp',x,2048,256)
       ids, probabilities = tmp(8),tmp(8)
-      @groups = @n+224
-      @plan = @n>=32 ? alloc(1+8*@groups) : nil
+      @groups = (@n*8+256*31)/32
+      @plan = @n>=32 ? alloc(1+32*@groups) : nil
       op('route',1,logits,ids,probabilities,@plan||0)
       op('plan_experts',256,ids,@plan,rows:1) if @plan
       routed,shared = ['exps','shexp'].map do |suffix|
@@ -283,6 +307,8 @@ module Citron
         gate, up = %w[gate up].map { |part| matrix("ffn_#{part}_#{suffix}",x,2048,512,ids:selection) }
         width = selection ? 4096 : 512
         op('swiglu',width/32,gate,up,width)
+        # SwiGLU has consumed the up projection. Reuse it for down.
+        @cursor = up unless @cpu
         matrix("ffn_down_#{suffix}",gate,512,2048,ids:selection,down:!!selection)
       end
       coeff = matrix('ffn_gate_inp_shexp',x,2048,1)

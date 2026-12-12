@@ -142,10 +142,17 @@ static VALUE submit(VALUE self, VALUE commands, VALUE position, VALUE count, VAL
         [enc setBuffer:d.weights offset:0 atIndex:0];
         [enc setBuffer:d.arena offset:0 atIndex:1];
         uint32_t batch[] = {NUM2UINT(position), NUM2UINT(count), RTEST(save)};
+        uint32_t origin = batch[0];
         [enc setBytes:batch length:sizeof(batch) atIndex:3];
         for (long i = 0; i < RARRAY_LEN(commands); i++) {
             VALUE cmd = rb_ary_entry(commands, i);
             Check_Type(cmd, T_ARRAY);
+            // Attention windows share scratch and use local row indices.
+            uint32_t pos = origin + (RARRAY_LEN(cmd) > 4 ? NUM2UINT(rb_ary_entry(cmd, 4)) : 0);
+            if (batch[0] != pos) {
+                batch[0] = pos;
+                [enc setBytes:batch length:sizeof(batch) atIndex:3];
+            }
             VALUE name = rb_ary_entry(cmd, 0), args = rb_ary_entry(cmd, 3);
             NSString *key = [NSString stringWithUTF8String:StringValueCStr(name)];
             id<MTLComputePipelineState> ps = d.pipelines[key];
