@@ -175,11 +175,18 @@ module Citron
       @verify.each do |width,(_,_,dispatches)|
         mode = WIDTH_MODES.fetch(width)
         if (replay = ENV['CITRON_REPLAY'])
-          # Timing diagnostic: run one category of dispatches twice.
+          # Timing diagnostic: run one category of dispatches twice. Generic
+          # per-token ops are named by opcode, e.g. op29.
           names = replay.split(',')
           kernels = @prompt_kernels.invert
           dispatches = dispatches.flat_map do |d|
             name = kernels[d[0]]&.first.to_s
+            if name.start_with?('decode_qwen4_prompt')
+              # Verification widths may share another width's parameter rows.
+              word = d[1].unpack1('L')*16
+              b,ps, = @verify.values.find { |b,ps,_| word >= b && word < b+ps.bytesize/4 }
+              name = "op#{ps.byteslice((word-b)*4,4).unpack1('L')}" if b
+            end
             names.any? { |n| name == n || (n.end_with?('*') && name.start_with?(n.chomp('*'))) } ? [d,d] : [d]
           end
         end

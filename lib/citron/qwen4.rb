@@ -221,7 +221,7 @@ module Citron
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
       29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
-      43=>[1,3,4], 44=>[1,3,4]
+      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
@@ -734,8 +734,16 @@ module Citron
              meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
       pooled = reserve(blocks*width/2)
       @kv_layout << [pooled,width/2,pool]
-      record(0, 1, 29, k, state(pool*width), pooled, @position, weight('indexer.k_norm.weight').first,
+      ring = state(pool*width)
+      record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
              @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
+      key_op = @dispatches.last
+      # Verification rows build their rings in parallel (op 45).
+      row_unit(key_op, key_op) do |stride, rows|
+        args = key_op[2].dup
+        args[0], args[9], args[13] = 45, stride.(k), prefix_state(ring) if rows > 1
+        [[0, 1, args]]
+      end
       slots = [64,@batch].min
       scores = alloc(blocks,rows:slots)
       @partial_slots[scores] = slots

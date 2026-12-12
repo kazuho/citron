@@ -21,6 +21,27 @@ void pool_index_key() {
     write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
 }
 
+#ifdef PROMPT
+// Verification rows in parallel (op 45). Positions are consecutive, so each
+// row rebuilds the four-slot ring as it stands after its own key from the
+// batch's keys (row stride p.i) and the ring before the batch, which
+// verification leaves unchanged; commit copies the accepted row's ring.
+void pool_index_key_rows() {
+    uint pos=w[p.d], slot=pos%4;
+    for(uint s=0;s<4;s++) {
+        uint back=(pos-s)&3u, src=back<=token ? p.a-back*p.i : p.b+s*128;
+        for(uint i=lane;i<128;i+=64) w[p.m+s*128+i]=w[src+i];
+    }
+    if(slot!=3) return;
+    float ss=0;
+    for(uint i=lane;i<128;i+=64) {
+        float v=0.25*(readf(p.m+i)+readf(p.m+128+i)+readf(p.m+256+i)+readf(p.a+i));
+        pooled_dims[i]=v; ss+=v*v;
+    }
+    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
+}
+#endif
+
 void score_pools() {
     uint n=(w[p.d]+1)/4;
     if(n<=p.e) return;
@@ -420,6 +441,9 @@ void qwen4_op() {
     }
     if(p.op==32) { top_candidates(); return; }
     if(p.op==29) { pool_index_key(); return; }
+#ifdef PROMPT
+    if(p.op==45) { pool_index_key_rows(); return; }
+#endif
     if(p.op==30) { score_pools(); return; }
     if(p.op==31) { select_pools(); return; }
     if(p.op==21 && idx<p.d) {
