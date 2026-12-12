@@ -44,10 +44,9 @@ void main() {
         float val=x*f3;
         val+=h0*f0; val+=h1*f1; val+=h2*f2;
         h0=h1; h1=h2; h2=x;
-        if(r+1<p.rows) {
-            uint s=p.saved+r*p.saved_stride+3*idx;
-            w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
-        }
+        // History after each row, for commit of any accepted prefix.
+        uint s=p.saved+r*p.saved_stride+3*idx;
+        w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
         float y=silu(val);
         w[p.conv+r*channels+idx]=floatBitsToUint(y);
         if(g<p.kh) qk[r][t]=y;

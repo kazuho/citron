@@ -251,9 +251,12 @@ module Citron
       @strides[@delta_coefficients] = stride
     end
 
-    def delta_snapshot_address(_state) = nil
     # Per-row snapshots of a recurrent state during verification.
     def prefix_state(_state) = 0
+    # The DeltaNet state; verification graphs recompute it at commit.
+    def recurrent_state(words) = state(words)
+    # Verification graphs keep each layer's per-row DeltaNet inputs.
+    def recurrent_inputs(_words) = nil
 
     # Hard expert routing amplifies small recurrent errors. Keep the scalar
     # multiplication and summation order while reusing state across the batch.
@@ -263,16 +266,9 @@ module Citron
       prepared = args.dup
       prepared[0], prepared[7] = 33, coefficients
       prompt_op(0, vh, prepared, 0, @batch)
-      saved = delta_snapshot_address(args[6])
-      if @batch >= 32 || saved
-        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position,saved || 0]
-        shader = if saved
-                   'qwen4_verify_delta'
-                 elsif @batch >= 128
-                   'qwen4_delta_wave'
-                 else
-                   'qwen4_delta_prompt'
-                 end
+      if @batch >= 32
+        params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
+        shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
         @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
         return
       end
@@ -531,7 +527,7 @@ module Citron
     end
 
     def apply_row_units(ops, rows, tails: false)
-      return ops if @row_units.empty? || (rows > 1 && !tails && ENV['CITRON_VERIFY_FUSED'] == '0')
+      return ops if @row_units.empty?
       starts = @row_units.select { |u| !tails || u.tails }.to_h { |u| [u.first.object_id,u] }
       resolve = rows == 1 && @resolve ? @resolve : ->(word) { word }
       stride = rows == 1 ? ->(_) { 0 } : ->(addr) { addr.zero? ? 0 : @strides.fetch(addr) }
@@ -879,7 +875,7 @@ module Citron
     end
 
     # Target verification widths reuse the fused decode kernels row by row.
-    def verify_rows? = @saving_prefix && @batch.between?(2,8) && ENV['CITRON_VERIFY_FUSED'] != '0'
+    def verify_rows? = @saving_prefix && @batch.between?(2,8)
 
     def short_operations(scalar: false)
       return apply_row_units(@dispatches, 1) if scalar
@@ -949,23 +945,27 @@ module Citron
       record(0, (channels+63)/64, 1, qkvz, filter, history, conv, channels)
       conv_op = @dispatches.last
       core = alloc(width*vh)
-      alpha, dt_bias, ssm_a, delta_state = view(beta_alpha,vh), weight('ssm_dt.bias').first, weight('ssm_a').first, state(width*width*vh)
+      alpha, dt_bias, ssm_a = view(beta_alpha,vh), weight('ssm_dt.bias').first, weight('ssm_a').first
+      delta_state = recurrent_state(width*width*vh)
       record(0, width*vh, 2, conv, alpha, beta_alpha, dt_bias, ssm_a, delta_state, core, 0, 0, width, kh, @eps)
       delta_op = @dispatches.last
       if width == 128
         # Convolution and recurrent update. Decode: the generic convolution
         # and qwen4_delta_scalar. Verification rows: qwen4_delta_input
         # (convolution, coefficients and history snapshots) and
-        # qwen4_verify_delta (update with state snapshots).
+        # qwen4_verify_delta, which leaves the state unchanged. Both keep
+        # their per-row inputs, from which commit applies the accepted rows.
         eps = @eps
+        inputs, coefficients = recurrent_inputs(SELECT_ROWS*channels), recurrent_inputs(SELECT_ROWS*4*vh)
+        recurrent_commit(inputs, coefficients, delta_state, kh, vh) if inputs
         row_unit(conv_op, delta_op) do |stride, rows|
           if rows == 1
             [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
           else
             conv_saved = prefix_state(history)
-            input = [qkvz,filter,history,conv,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,@delta_coefficients,
+            input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
                      kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
-            update = [conv,@delta_coefficients,delta_state,core,kh,vh,rows,@position,prefix_state(delta_state)]
+            update = [inputs,coefficients,delta_state,core,kh,vh,rows,@position]
             [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
              [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]]
           end

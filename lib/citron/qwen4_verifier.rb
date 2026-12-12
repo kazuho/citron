@@ -6,14 +6,16 @@ module Citron
     WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
-    PREFIX_BASE = 6
+    # Commit of 1 to 8 accepted verification rows.
+    COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.freeze
     PROMPT_FEATURES = 15
     TAIL_WIDTH = 32
-    STATE_OPERANDS = {1=>3,2=>6,34=>6,28=>5,29=>2}.freeze
+    STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
     def initialize(*args, taps: [], device_features: false, **kwargs)
       @prefix_states = {}
+      @recurrent_commits = []
       @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
@@ -52,24 +54,32 @@ module Citron
       result
     end
 
-    def state(words)
-      live = super
-      saved = reserve(7*words)
+    # Small states keep a snapshot after each verification row.
+    def state(words, rows: true)
+      live = super(words)
+      return live unless rows
+      saved = reserve(8*words)
       @prefix_states[live] = saved
       @strides[saved] = words
       live
+    end
+
+    def recurrent_state(words) = state(words, rows: false)
+    def recurrent_inputs(words) = reserve(words)
+
+    def recurrent_commit(inputs, coefficients, state, kh, vh)
+      @recurrent_commits << [inputs, coefficients, state, kh, vh]
     end
 
     def prompt_op(kernel,groups,args,first,count)
       if @saving_prefix && kernel.zero? && (operand=STATE_OPERANDS[args.first])
         args = args.dup
         args[13] = @prefix_states.fetch(args[operand])
-        args[14] = @batch-1
+        args[14] = @batch
       end
       super
     end
 
-    def delta_snapshot_address(state) = @saving_prefix ? @prefix_states.fetch(state) : nil
     def prefix_state(state) = @prefix_states.fetch(state)
 
     def token_fields(op)
@@ -147,6 +157,8 @@ module Citron
         end
       end
       @param_prefixes = nil
+      # Kernel ids are final once the layers have registered their weights.
+      @commit_kernel = prompt_kernel('qwen4_delta_commit') unless @recurrent_commits.empty?
       @saving_prefix = false
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
@@ -182,19 +194,26 @@ module Citron
         Compute.output(ctx,@tap*4,@batch*@emb*4) if @tap
         Compute.check(Compute.finish(ctx))
       end
-      (SAVE..PREFIX_BASE+7).each do |mode|
+      [[SAVE,nil],[RESTORE,nil],*COMMIT_MODES.map(&:reverse)].each do |mode,rows|
         Compute.check(Compute.begin_extra(ctx,mode-2))
-        regions = @copies.flat_map do |live,saved,words|
-          src,dst = if mode == SAVE
-                      [live,saved]
-                    elsif mode == RESTORE
-                      [saved,live]
-                    else
-                      [@prefix_states.fetch(live)+(mode-PREFIX_BASE-1)*words,live]
-                    end
-          [src*4,dst*4,words*4]
+        regions = @copies.filter_map do |live,saved,words|
+          if mode == SAVE
+            [live,saved,words]
+          elsif mode == RESTORE
+            [saved,live,words]
+          elsif (snapshots = @prefix_states[live])
+            [snapshots+(rows-1)*words,live,words]
+          end
         end
-        Compute.local_copies(ctx,regions.pack('Q*'),@copies.size)
+        Compute.local_copies(ctx,regions.flatten.map { |v| v*4 }.pack('Q*'),regions.size) unless regions.empty?
+        if rows
+          # Apply the accepted rows to each DeltaNet state. The layers are
+          # independent; the last dispatch's barrier covers them all.
+          @recurrent_commits.each_with_index do |(inputs,coefficients,state,kh,vh),i|
+            params = [inputs,coefficients,state,0,kh,vh,rows,0].fill(0,8...16).pack('L16')
+            record_grid(ctx,@commit_kernel,params,128*vh/2,1,i+1 < @recurrent_commits.size)
+          end
+        end
         # Only the explicit logits audit submits SAVE on the output head.
         Compute.output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
         Compute.check(Compute.finish(ctx))
@@ -343,8 +362,9 @@ module Citron
       raise 'no pending verification' unless @pending
       pos, history, ids, minimum_keep = @pending
       raise RangeError, 'invalid accepted prefix' unless count.between?(minimum_keep,ids.size)
-      if count < ids.size
-        restore = Qwen4VerifierGraph::PREFIX_BASE+count
+      # Width-1 verification is a decode step, which updates the state itself.
+      if count < ids.size || ids.size > 1
+        restore = count.zero? ? Qwen4VerifierGraph::RESTORE : Qwen4VerifierGraph::COMMIT_MODES.fetch(count)
         if defer
           @deferred_restore = restore
         else
