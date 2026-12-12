@@ -92,11 +92,11 @@ static void rotary(float *x, const float *cs) {
     }
 }
 
-static void delta(float *state, const float *qkv, const float *coef, float *out, int first, int last) {
+static void delta(const float *state, float *next, const float *qkv, const float *coef, float *out, int first, int last) {
     for (int r = first; r < last; r++) {
         int h = r / 128;
         const float *q = qkv + (h % 16) * 128, *k = q + 2048;
-        float *s = state + r * 128;
+        const float *s = state + r * 128;
         float decay = coef[32 + h];
         float update = (qkv[4096 + r] - dot(s, k, 128) * decay) * coef[h];
         float32x4_t sum[4] = {0};
@@ -104,7 +104,7 @@ static void delta(float *state, const float *qkv, const float *coef, float *out,
             for (int j = 0; j < 4; j++) {
                 int z = i + j * 4;
                 float32x4_t v = vfmaq_n_f32(vld1q_f32(s + z) * decay, vld1q_f32(k + z), update);
-                vst1q_f32(s + z, v);
+                vst1q_f32(next + r * 128 + z, v);
                 sum[j] = vfmaq_f32(sum[j], v, vld1q_f32(q + z));
             }
         out[r] = vaddvq_f32((sum[0] + sum[1]) + (sum[2] + sum[3]));

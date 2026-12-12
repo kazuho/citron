@@ -43,13 +43,13 @@ module Citron
     def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil)
       if cpu_threads
         raise ArgumentError, 'CPU backend requires ARM dot product and BF16' unless defined?(CPUDevice)
-        raise ArgumentError, 'CPU backend supports batch 1 without MTP' if mtp || batch != 1
+        raise ArgumentError, 'CPU backend requires batch 1' if batch != 1
         qk = ENV.fetch('CITRON_CPU_QK','group')
         raise ArgumentError, 'expected group or sdot for CITRON_CPU_QK' unless %w[group sdot].include?(qk)
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
       end
-      @mtp = mtp
+      @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
       @tokens = []
       @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu:!!cpu_threads)
@@ -61,6 +61,7 @@ module Citron
           @device = CPUDevice.open(io.fileno,@graph.ranges,@graph.arena_bytes,capacity,cpu_threads,
                                    @graph.commands(0,1,true),@graph.commands(0,1,false).size)
           @device.attention_mode = qk.to_sym
+          @graph.cpu_mtp(@device) if mtp
         else
           @device = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
         end
@@ -172,6 +173,14 @@ module Citron
     end
 
     def draft(pos,n,head,skip:0)
+      if @cpu
+        # Cache an accepted draft against the anchor's target residual.
+        if skip==1
+          remember(0)
+          @device.copy(@graph.input*4,(@graph.input+288)*4,288*4)
+        end
+        return @device.draft(pos,head)
+      end
       @device.submit(@graph.commands(pos,n,head,draft:true,skip:skip),pos,n,false)
       @device.wait
     end
@@ -184,8 +193,8 @@ module Citron
       raise RangeError, 'context exceeded' if position+ids.size>@capacity
       @device.write(@graph.input*4,data.first)
       @device.write(@graph.ple*4,data.last)
-      if defined?(CPUDevice) && @device.is_a?(CPUDevice)
-        @device.run(position,head)
+      if @cpu
+        verify ? @device.verify(position) : @device.run(position,head)
       else
         @device.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
       end

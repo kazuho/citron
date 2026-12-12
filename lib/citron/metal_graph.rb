@@ -67,10 +67,16 @@ module Citron
       @base = @cursor
       @peak = @base
       @schedules = {}
-      schedule(batch,false)
+      schedule(cpu ? 1 : batch,false)
       schedule(1,true)
       schedule(31,false) if batch>=32 # last width using 32 attention splits
-      if mtp
+      if mtp && cpu
+        # Share weights, recurrent history and KV across the verifier rows.
+        # Only activations need a second scratch region.
+        @second_base = @peak
+        schedule(1,true,row:1)
+        schedule(1,true,draft:true)
+      elsif mtp
         schedule(2,true)
         schedule(batch,false,draft:true)
         schedule(1,true,draft:true)
@@ -78,36 +84,45 @@ module Citron
       @arena_bytes = @peak*4
     end
 
-    private def schedule(n, head, draft:false, skip:0)
-      @schedules[[n,head,draft,skip]] ||= begin
+    def cpu_mtp(device)
+      device.enable_mtp(schedule(1,true,row:1),schedule(1,true,draft:true),schedule(1,false,draft:true).size)
+    end
+
+    private def schedule(n, head, draft:false, skip:0, row:0)
+      @schedules[[n,head,draft,skip,row]] ||= begin
         # Long-running servers see many different tail lengths. Bound the
         # number of recorded graphs, including their packed argument strings.
         @schedules.shift if @schedules.size >= 12
         @n, @ops = n, []
-        @residual = draft ? @draft_hidden : @hidden
+        @scratch = row.zero? ? @base : @second_base
+        @residual = draft ? @draft_hidden : @hidden+row*8192
         if draft
           @prefix = 'blk.40.'
-          @cursor = @base
+          @cursor = @scratch
           emb = tmp(2048)
           op('embedding',1,@input+skip*288,emb,2048)
           e = norm(emb,'nextn.enorm',2048,1)
           h = norm(@previous+skip*8192,'nextn.hnorm',8192,1)
           joined = tmp(16384)
           op('join_mtp',512,e,h,joined)
-          @n *= 4
-          matrix('nextn.eh_proj',joined,4096,2048,dest:@residual)
-          @n = n
+          if @cpu
+            4.times { |i| matrix('nextn.eh_proj',joined+i*4096,4096,2048,dest:@residual+i*2048) }
+          else
+            @n *= 4
+            matrix('nextn.eh_proj',joined,4096,2048,dest:@residual)
+            @n = n
+          end
           layer(40,cache_only:!head)
         else
-          op('embedding',4,@input,@residual,8192)
-          40.times { |i| layer(i) }
+          op('embedding',4,@input+row*288,@residual,8192)
+          40.times { |i| layer(i,row:row) }
         end
         if head
           @prefix = draft ? 'blk.40.' : ''
-          @cursor = @base
+          @cursor = @scratch
           x, = mix(draft ? 'nextn.hc_head' : 'output_hc',head:true)
           @prefix = ''
-          matrix('output',x,2048,VOCAB,dest:@logits)
+          matrix('output',x,2048,VOCAB,dest:@logits+row*VOCAB)
         end
         raise RangeError, 'Metal scratch exceeded' if @arena_bytes && @peak*4>@arena_bytes
         @ops
@@ -133,18 +148,18 @@ module Citron
 
     private
 
-    def layer(i,cache_only:false)
+    def layer(i,cache_only:false,row:0)
       @prefix = "blk.#{i}."
-      @cursor = @base
+      @cursor = @scratch
       if i==1
-        ple_layer
-        @cursor = @base
+        ple_layer(row)
+        @cursor = @scratch
       end
       x, inject = mix('hc_attn')
       branch = @recurrent[i]==1 ? recurrent(x,@state[i]) : attention(x,i,cache_only)
       return if cache_only
       op('combine',256,@residual,branch,inject)
-      @cursor = @base
+      @cursor = @scratch
       x, inject = mix('hc_ffn')
       op('combine',256,@residual,experts(x),inject)
     end
@@ -226,16 +241,16 @@ module Citron
       [x,down]
     end
 
-    def ple_layer
+    def ple_layer(row)
       emb = tmp(2048)
-      op('embedding',1,@ple,emb,2048)
+      op('embedding',1,@ple+row*288,emb,2048)
       raw = matrix('ple_key',emb,2048,8192)
       key = norm(raw,'ple_norm_key')
-      query = norm(@hidden,'ple_norm_query',dest:raw)
+      query = norm(@residual,'ple_norm_query',dest:raw)
       value = matrix('ple_value',emb,2048,2048)
       op('ple_gate',4,key,query,value)
       normalized = norm(key,'ple_norm_conv',dest:query)
-      op('ple_conv',256,@hidden,key,normalized,weight('ple_conv1d.weight',[4,8192],'F16'),@history,@rollback,rows:1)
+      op('ple_conv',256,@residual,key,normalized,weight('ple_conv1d.weight',[4,8192],'F16'),@history,@rollback,rows:1)
     end
 
     def recurrent(x,state)

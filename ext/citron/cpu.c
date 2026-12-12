@@ -24,7 +24,7 @@
     X(mv_iq2_xxs)                                                                                                      \
     X(embedding) X(rms) X(norm) X(low_rank) X(mix_streams) X(combine) X(route) X(swiglu) X(experts) X(ple_gate)        \
         X(ple_conv) X(conv) X(delta_prepare) X(delta_net) X(rope) X(cache_kv) X(pool_keys) X(pool_scores)              \
-            X(select_pools) X(qk) X(softmax) X(attend) X(attention_gate)
+            X(select_pools) X(qk) X(softmax) X(attend) X(attention_gate) X(join_mtp)
 #define TAG(x) OP_##x,
 #define NAME(x) #x,
 enum Op { OPS(TAG) OP_COUNT };
@@ -34,6 +34,7 @@ typedef struct {
     uint32_t p[8];
     size_t stride;
     int split; // Start of a validated, independent pair of expert branches.
+    unsigned char second, paired, save, independent;
     int mix_q8; // Adjacent RMS and Q8 projection sharing the packed input.
 } Command;
 typedef struct {
@@ -55,11 +56,12 @@ struct CPU {
     pthread_cond_t start, finish;
     Worker *workers;
     int primary;
-    Command *cmd;
+    Command *cmd, *active, *draft, *verify;
+    int draft_prompt, draft_total;
     int prompt, total, end, pos;
-    float cs[2][64];
+    float cs[2][2][64];
     int8x8_t iq1[4096], iq2[128];
-    block_q8_0 mix_input[256];
+    block_q8_0 mix_input[2][256];
     atomic_uint arrived;
     atomic_uint routed, next, shared;
     pthread_cond_t branch;
@@ -82,6 +84,34 @@ static void extent(size_t bytes, uint32_t offset, size_t size) {
     check((size_t)offset * 4 <= bytes && size <= bytes - (size_t)offset * 4);
 }
 
+static void pack_matrix(CPU *d, const Command *c, void *tmp) {
+    const uint32_t *p = c->p;
+    int op = c->op, rows = p[4], cols = p[3], routed = p[5] == 8;
+    size_t size = c->stride * rows * (routed ? 256 : 1);
+    void *w = d->w + p[0];
+    switch (op) {
+    case OP_mv_q4_k:
+    case OP_mv_q5_k:
+        k_pack(w, routed ? 256 * rows : rows, cols / 256, tmp, op == OP_mv_q5_k);
+        break;
+    case OP_mv_q8_0:
+        q8_pack(w, rows, cols / 32, tmp);
+        break;
+    case OP_mv_f32:
+    case OP_mv_bf16:
+        interleave(w, rows, c->stride, tmp);
+        break;
+    case OP_mv_iq1_s:
+        iq1_s_pack(w, size / sizeof(block_iq1_s));
+        break;
+    case OP_mv_iq1_m:
+        iq1_m_pack(w, size / sizeof(block_iq1_m));
+        break;
+    default:
+        break;
+    }
+}
+
 static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
     VALUE tag = rb_ary_entry(cmd, 0), args = rb_ary_entry(cmd, 3);
     const char *name = StringValueCStr(tag);
@@ -98,9 +128,10 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
 #define A(i, n) extent(d->arena, p[i], (size_t)(n) * 4)
 #define W(i, n) extent(d->bytes, p[i], (size_t)(n) * 4)
     if (op <= OP_mv_iq2_xxs) {
-        int cols = p[3], rows = p[4], slots = p[5], routed = op >= OP_mv_iq1_s;
+        int cols = p[3], rows = p[4], slots = p[5], routed = slots == 8;
         check(cols >= 256 && cols <= 8192 && cols % 256 == 0 && rows > 0 && rows <= 248320 &&
-              (rows % 4 == 0 || (rows == 1 && op == OP_mv_f32)) && slots == (routed ? 8 : 1) &&
+              (rows % 4 == 0 || (rows == 1 && op == OP_mv_f32)) &&
+              (routed ? op >= OP_mv_iq1_s || op == OP_mv_q4_k : slots == 1 && op < OP_mv_iq1_s) &&
               (p[7] == 1 || (routed && p[7] == 8)));
         if (routed) {
             check((cols == 2048 && rows == 512 && p[7] == 1) || (cols == 512 && rows == 2048 && p[7] == 8));
@@ -114,28 +145,8 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         c->stride = cols / 256 * block[op];
         size_t size = c->stride * rows * (routed ? 256 : 1);
         extent(d->bytes, p[0], size);
-        void *w = d->w + p[0];
-        switch (op) {
-        case OP_mv_q4_k:
-        case OP_mv_q5_k:
-            k_pack(w, rows, cols / 256, tmp, op == OP_mv_q5_k);
-            break;
-        case OP_mv_q8_0:
-            q8_pack(w, rows, cols / 32, tmp);
-            break;
-        case OP_mv_f32:
-        case OP_mv_bf16:
-            interleave(w, rows, c->stride, tmp);
-            break;
-        case OP_mv_iq1_s:
-            iq1_s_pack(w, size / sizeof(block_iq1_s));
-            break;
-        case OP_mv_iq1_m:
-            iq1_m_pack(w, size / sizeof(block_iq1_m));
-            break;
-        default:
-            break;
-        }
+        if (tmp)
+            pack_matrix(d, c, tmp);
         return;
     }
     int pools = (d->cap + 3) / 4;
@@ -146,12 +157,23 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         A(1, p[2]);
         break;
     case OP_rms:
-        check(p[3] == 4);
-        A(0, 8192);
-        W(1, 8192);
-        A(2, 8192);
+        check(p[3] == 4 || p[3] == 1);
+        A(0, 2048 * p[3]);
+        W(1, 2048 * p[3]);
+        A(2, 2048 * p[3]);
+        break;
+    case OP_join_mtp:
+        A(0, 2048);
+        A(1, 8192);
+        A(2, 16384);
         break;
     case OP_norm:
+        if (p[3] == 8192 && p[4] == 1 && p[5] == 8192 && !p[6]) {
+            A(0, 8192);
+            W(1, 8192);
+            A(2, 8192);
+            break;
+        }
         check(p[3] == 128 && p[4] == 32 && p[5] == 0);
         A(0, 4096);
         W(1, 128);
@@ -304,6 +326,9 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
             if (p[7] == 8)
                 pack_k(x + slot * cols, input.k, nb);
             switch (c->op) {
+            case OP_mv_q4_k:
+                q4_matvec(n, nb, src, input.k, y + r);
+                break;
             case OP_mv_iq1_s:
                 iq1_s_matvec(n, nb, src, input.k, y + r, d->iq1);
                 break;
@@ -342,7 +367,7 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         break;
     case OP_mv_q8_0:
         if (c->mix_q8)
-            q8_matvec(n, 256, src, d->mix_input, y);
+            q8_matvec(n, 256, src, d->mix_input[c->second], y);
         else {
             pack_q8(x, input.q, cols / 32);
             q8_matvec(n, cols / 32, src, input.q, y);
@@ -358,6 +383,58 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         break;
     default:
         break;
+    }
+}
+
+// Consume a packed four-row panel for both tokens before advancing.
+// Keep each row's accumulation order identical to ordinary decoding.
+static void verify_projection(CPU *d, const Command *c, int id, int nt) {
+    const uint32_t *p = c->p;
+    int cols = p[3], rows = p[4], nb = cols / 256;
+    int first = rows / 4 * id / nt * 4, last = rows / 4 * (id + 1) / nt * 4;
+    const char *src = (const char *)(d->w + p[0]) + first * c->stride;
+    const float *x = d->a + p[1], *z = d->a + c[1].p[1];
+    float *y = d->a + p[2], *v = d->a + c[1].p[2];
+    if (first == last)
+        return;
+    if (c->op == OP_mv_f32) {
+        for (int r = first; r < last; r += 4, src += 4 * c->stride) {
+            f32_matvec(4, cols, (const float *)src, x, y + r);
+            f32_matvec(4, cols, (const float *)src, z, v + r);
+        }
+    } else if (c->op == OP_mv_q8_0) {
+        const Q8Panel *w = (const Q8Panel *)src;
+        for (int r = first; r < last; r += 4, w += 256) {
+            q8_matvec(4, 256, w, d->mix_input[0], y + r);
+            q8_matvec(4, 256, w, d->mix_input[1], v + r);
+        }
+    } else {
+        block_q8_K a[32], b[32];
+        pack_k(x, a, nb);
+        pack_k(z, b, nb);
+        if (c->op == OP_mv_q4_k) {
+            const Q4Panel *w = (const Q4Panel *)src;
+            for (int r = first; r < last; r += 4) {
+                float32x4_t u0 = {0}, u1 = {0};
+                for (int k = 0; k < nb; k++, w++) {
+                    u0 = k_block(w, NULL, a + k, u0);
+                    u1 = k_block(w, NULL, b + k, u1);
+                }
+                vst1q_f32(y + r, u0);
+                vst1q_f32(v + r, u1);
+            }
+        } else {
+            const Q5Panel *w = (const Q5Panel *)src;
+            for (int r = first; r < last; r += 4) {
+                float32x4_t u0 = {0}, u1 = {0};
+                for (int k = 0; k < nb; k++, w++) {
+                    u0 = k_block(&w->low, w->high, a + k, u0);
+                    u1 = k_block(&w->low, w->high, b + k, u1);
+                }
+                vst1q_f32(y + r, u0);
+                vst1q_f32(v + r, u1);
+            }
+        }
     }
 }
 
@@ -427,7 +504,7 @@ static void wait_routed(CPU *d, unsigned target) {
 static void shared_workers(CPU *d, int id, int count) {
     unsigned base = 0, ready = 1;
     for (int step = 0; step < d->end; step++) {
-        const Command *c = d->cmd + step;
+        const Command *c = d->active + step;
         if (!c->split)
             continue;
         pthread_mutex_lock(&d->lock);
@@ -503,7 +580,7 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
 }
 
 static void execute(CPU *d, int id) {
-    int nt = d->nt, pos = d->pos, pools = (pos + 1) / 4;
+    int nt = d->nt;
     if (d->probe == STREAM) {
         size_t bytes = (512UL << 20) / nt / 64 * 64;
         stream_bytes((const char *)d->w + bytes * id, bytes);
@@ -535,14 +612,12 @@ static void execute(CPU *d, int id) {
         }
     }
     unsigned target = 0, layer = 0;
-    int visible = pos < 2051 ? pos + 1 : 2048 + (pos + 1) % 4;
-    int pairs = d->attention == PAIR_QK || visible < 64;
-    int profile = d->profile && !d->probe && !id && d->end == d->total;
+    int profile = d->profile && !d->probe && !id && d->active == d->cmd && d->end == d->total;
     if (profile)
         d->steps++;
     uint64_t begin = 0;
     // Charge late worker wakeup to dispatch instead of the first kernel.
-    if (d->trace && d->end == d->total) {
+    if (d->trace && d->active == d->cmd && d->end == d->total) {
         target = nt;
         atomic_fetch_add_explicit(&d->arrived, 1, memory_order_acq_rel);
         while (atomic_load_explicit(&d->arrived, memory_order_acquire) < target)
@@ -551,10 +626,13 @@ static void execute(CPU *d, int id) {
     int measure = d->measure && !id && !d->trace;
     if (measure)
         d->ffn_ns = 0;
-    Trace *trace = !id && d->end == d->total ? d->trace : NULL;
+    Trace *trace = !id && d->active == d->cmd && d->end == d->total ? d->trace : NULL;
     uint64_t t = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     for (int step = 0; step < d->end; step++) {
-        Command *c = d->cmd + step;
+        Command *c = d->active + step;
+        int pos = d->pos + c->second, pools = (pos + 1) / 4;
+        int visible = pos < 2051 ? pos + 1 : 2048 + (pos + 1) % 4;
+        int pairs = d->attention == PAIR_QK || visible < 64;
         const uint32_t *p = c->p;
 #define A(i) (d->a + p[i])
 #define W(i) (d->w + p[i])
@@ -569,6 +647,9 @@ static void execute(CPU *d, int id) {
         if (c->split && d->schedule != SERIAL) {
             split_experts(d, c, id, nt, layer++);
             step += MERGE - 1;
+        } else if (c->paired) {
+            verify_projection(d, c, id, nt);
+            step++;
         } else if (c->op <= OP_mv_iq2_xxs)
             projection(d, c, id, nt);
         else if (d->probe)
@@ -578,15 +659,23 @@ static void execute(CPU *d, int id) {
             case OP_embedding:
                 EACH(j, p[2] / 2048) iq4_row((const void *)A(0), A(1) + j * 2048, 2048);
                 break;
+            case OP_join_mtp:
+                EACH(j, 8) memcpy(A(2) + 2048 * j, j % 2 ? A(1) + 2048 * (j / 2) : A(0), 2048 * sizeof(float));
+                break;
             case OP_rms:
-                EACH(h, 4) {
+                EACH(h, p[3]) {
                     normalize(A(0) + 2048 * h, W(1) + 2048 * h, A(2) + 2048 * h, 2048, NULL);
                     // The RMS barrier publishes all four packed streams.
                     if (c->mix_q8)
-                        pack_q8(A(2) + 2048 * h, d->mix_input + 64 * h, 64);
+                        pack_q8(A(2) + 2048 * h, d->mix_input[c->second] + 64 * h, 64);
                 }
                 break;
             case OP_norm:
+                if (p[3] == 8192) {
+                    if (!id)
+                        normalize(A(0), W(1), A(2), 8192, NULL);
+                    break;
+                }
                 EACH(h, 32) normalize(A(0) + 128 * h, W(1), A(2) + 128 * h, 128, A(6) + 8192 + 128 * h);
                 break;
             case OP_low_rank:
@@ -643,6 +732,8 @@ static void execute(CPU *d, int id) {
                     A(0)[i] += A(1)[i] + v * sigmoid(v);
                     memmove(h, h + 1, 8 * sizeof(float));
                     h[8] = x;
+                    if (c->save)
+                        memcpy(h + p[5], h, 9 * sizeof(float));
                 }
                 break;
             case OP_conv:
@@ -654,6 +745,8 @@ static void execute(CPU *d, int id) {
                     for (int j = 0; j < 3; j++)
                         v = vfmaq_f32(v, prev.val[j], w.val[j]);
                     vst3q_f32(h, ((float32x4x3_t){{prev.val[1], prev.val[2], x}}));
+                    if (c->save)
+                        memcpy(h + p[4], h, 12 * sizeof(float));
                     vst1q_f32(A(3) + i, v * sigmoid4(v));
                 }
                 break;
@@ -668,14 +761,28 @@ static void execute(CPU *d, int id) {
                     A(1)[32 + j] = expf(W(3)[j] * (fmaxf(alpha, 0) + log1pf(expf(-fabsf(alpha)))));
                 }
                 break;
-            case OP_delta_net:
-                delta(A(2), A(0), A(1), A(3), 4096 * id / nt, 4096 * (id + 1) / nt);
+            case OP_delta_net: {
+                int first = 4096 * id / nt, last = 4096 * (id + 1) / nt;
+                if (c->save) {
+                    // Write the anchor directly to rollback storage. The same
+                    // worker consumes it for the proposal while it is hot.
+                    const uint32_t *b = c[1].p;
+                    float *saved = A(2) + p[4];
+                    for (int r = first; r < last; r += 32) {
+                        int end = r + 32 < last ? r + 32 : last;
+                        delta(A(2), saved, A(0), A(1), A(3), r, end);
+                        delta(saved, A(2), d->a + b[0], d->a + b[1], d->a + b[3], r, end);
+                    }
+                    step++;
+                } else
+                    delta(A(2), A(2), A(0), A(1), A(3), first, last);
                 break;
+            }
             case OP_rope:
                 EACH(h, p[4]) {
                     float *dst = A(2) + h * p[3];
                     normalize(A(0) + h * p[5], W(1), dst, p[3], NULL);
-                    rotary(dst, d->cs[0]);
+                    rotary(dst, d->cs[c->second][0]);
                 }
                 break;
             case OP_cache_kv:
@@ -685,12 +792,14 @@ static void execute(CPU *d, int id) {
                 if (!id) {
                     float *hist = A(2);
                     memcpy(hist + (pos % 4) * 128, A(0), 512);
+                    if (c->save)
+                        memcpy(hist + p[4], hist, 512 * sizeof(float));
                     if (pos % 4 == 3) {
                         float x[128];
                         for (int i = 0; i < 128; i++)
                             x[i] = (hist[i] + hist[128 + i] + hist[256 + i] + hist[384 + i]) * 0.25f;
                         normalize(x, W(1), x, 128, NULL);
-                        rotary(x, d->cs[1]);
+                        rotary(x, d->cs[c->second][1]);
                         __fp16 *dst = (__fp16 *)A(3) + pos / 4 * 128;
                         for (int i = 0; i < 128; i++)
                             dst[i] = x[i];
@@ -749,6 +858,8 @@ static void execute(CPU *d, int id) {
 #undef W
 #undef EACH
 #undef VECTORS
+        if (c->independent)
+            continue;
         if (trace && c->split && !d->probe) {
             // Preserve the actual IDs before the next layer reuses scratch.
             for (int i = 0; i < 8; i++) {
@@ -812,11 +923,12 @@ static void *forward(void *arg) {
     CPU *d = arg;
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
-        for (int j = 0; j < 2; j++) {
-            float theta = (d->pos - 3 * j) * freq;
-            d->cs[j][i] = cosf(theta);
-            d->cs[j][32 + i] = sinf(theta);
-        }
+        for (int row = 0; row <= (d->verify && d->active == d->verify); row++)
+            for (int j = 0; j < 2; j++) {
+                float theta = (d->pos + row - 3 * j) * freq;
+                d->cs[row][j][i] = cosf(theta);
+                d->cs[row][j][32 + i] = sinf(theta);
+            }
     }
     pthread_mutex_lock(&d->lock);
     atomic_store(&d->arrived, 0);
@@ -851,6 +963,8 @@ static void release(void *ptr) {
                         d->elapsed[i] / 1e3 / d->steps, d->waited[i] / 1e3 / d->steps);
     free(d->trace);
     free(d->workers);
+    free(d->verify);
+    free(d->draft);
     free(d->cmd);
     free(d->w);
     free(d->a);
@@ -925,6 +1039,17 @@ static VALUE attention_mode_cpu(VALUE self, VALUE value) {
 
 static VALUE ffn_ns_cpu(VALUE self) { return ULL2NUM(device(self)->ffn_ns); }
 
+static void link_attention(Command *cmd, int total) {
+    for (int i = 0; i < total; i++)
+        if (cmd[i].op == OP_qk) {
+            // The short sequence path writes a complete result directly.
+            check(i + 2 < total && cmd[i + 1].op == OP_softmax && cmd[i + 2].op == OP_attend);
+            Command *q = cmd + i;
+            check(q[1].p[0] == q->p[3] && q[2].p[0] == q->p[3] && q[2].p[1] == q->p[1] && q[2].p[2] == q->p[2]);
+            q->p[4] = q[2].p[3];
+        }
+}
+
 static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE cap, VALUE threads, VALUE commands,
                       VALUE prefix) {
     Check_Type(ranges, T_ARRAY);
@@ -971,7 +1096,7 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     d->w = malloc(d->bytes);
     check(d->arena > 0 && d->arena <= UINT32_MAX);
     d->a = calloc(1, d->arena);
-    d->cmd = calloc(d->total, sizeof(Command));
+    d->active = d->cmd = calloc(d->total, sizeof(Command));
     if (!d->w || !d->a || !d->cmd)
         rb_memerror();
     if (fcntl(fd, F_NOCACHE, 1) < 0)
@@ -1003,7 +1128,7 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     RB_GC_GUARD(scratch);
     for (int i = 0; i + 1 < d->total; i++) {
         Command *c = d->cmd + i;
-        if (c->op == OP_rms && c[1].op == OP_mv_q8_0 && c[1].p[3] == 8192 && c[1].p[1] == c->p[2])
+        if (c->op == OP_rms && c->p[3] == 4 && c[1].op == OP_mv_q8_0 && c[1].p[3] == 8192 && c[1].p[1] == c->p[2])
             c->mix_q8 = c[1].mix_q8 = 1;
     }
     // IQ2 no longer gets a repacking pass. Read one byte per weight
@@ -1011,14 +1136,7 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     size_t page = getpagesize();
     for (size_t i = 0; i < d->bytes; i += page)
         (void)((volatile const uint8_t *)d->w)[i];
-    for (int i = 0; i < d->total; i++)
-        if (d->cmd[i].op == OP_qk) {
-            // The short sequence path writes a complete result directly.
-            check(i + 2 < d->total && d->cmd[i + 1].op == OP_softmax && d->cmd[i + 2].op == OP_attend);
-            Command *q = d->cmd + i;
-            check(q[1].p[0] == q->p[3] && q[2].p[0] == q->p[3] && q[2].p[1] == q->p[1] && q[2].p[2] == q->p[2]);
-            q->p[4] = q[2].p[3];
-        }
+    link_attention(d->cmd, d->total);
     for (int i = 0; i + MERGE < d->prompt; i++) {
         d->cmd[i].split = split_candidate(d->cmd + i);
         d->split_layers += d->cmd[i].split;
@@ -1037,6 +1155,91 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     return self;
 }
 
+// Save the anchor's live history in the graph's rollback region. KV entries
+// are indexed by position so a rejected entry is overwritten on the next step.
+static void checkpoint_extent(CPU *d, Command *c, int arg, size_t words) {
+    size_t start = (size_t)c->p[arg] + c->p[arg == 4 ? 5 : 4];
+    check(start <= UINT32_MAX);
+    extent(d->arena, start, words * sizeof(float));
+    c->save = 1;
+}
+
+static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
+    CPU *d = device(self);
+    Check_Type(second, T_ARRAY);
+    Check_Type(draft, T_ARRAY);
+    check(!d->verify && !d->draft && RARRAY_LEN(second) == d->total && RARRAY_LEN(draft) <= 256);
+    int total = RARRAY_LEN(draft), prompt = NUM2INT(prefix);
+    check(prompt > 0 && prompt < total);
+    d->draft = calloc(total, sizeof(Command));
+    d->verify = calloc(2 * d->total, sizeof(Command));
+    if (!d->draft || !d->verify)
+        rb_memerror();
+
+    // Four slices of the joined input share eh_proj. The vocabulary
+    // projection has already been packed in the target graph.
+    VALUE scratch = rb_str_new(NULL, 4 * 8192 * 4);
+    for (int i = 0; i < total; i++) {
+        Command *c = d->draft + i;
+        compile(d, c, rb_ary_entry(draft, i), NULL);
+        if (c->op > OP_mv_iq2_xxs)
+            continue;
+        Command *previous = i == total - 1 ? d->cmd + d->total - 1 : i ? c - 1 : NULL;
+        if (previous && previous->op == c->op && previous->p[0] == c->p[0]) {
+            check(previous->p[3] == c->p[3] && previous->p[4] == c->p[4] && previous->p[5] == c->p[5]);
+            continue;
+        }
+        check(i != total - 1);
+        pack_matrix(d, c, RSTRING_PTR(scratch));
+    }
+    RB_GC_GUARD(scratch);
+    link_attention(d->draft, total);
+
+    // Interleave the two rows at command boundaries, keeping fused
+    // expert branches and the short-context attention path contiguous.
+    for (int i = 0; i < d->total;) {
+        Command *a = d->verify + 2 * i;
+        int count = d->cmd[i].split ? MERGE + 1 : d->cmd[i].op == OP_qk ? 3 : 1;
+        check(i + count <= d->total);
+        memcpy(a, d->cmd + i, count * sizeof(Command));
+        for (int j = 0; j < count; j++) {
+            Command *b = a + count + j;
+            compile(d, b, rb_ary_entry(second, i + j), NULL);
+            check(a[j].op == b->op);
+            if (b->op <= OP_mv_iq2_xxs)
+                check(a[j].p[0] == b->p[0] && a[j].p[3] == b->p[3] && a[j].p[4] == b->p[4] && a[j].p[5] == b->p[5]);
+            b->second = 1;
+            b->mix_q8 = a[j].mix_q8;
+            if (b->mix_q8 && b->op == OP_rms)
+                check(b->p[3] == 4);
+        }
+        a->paired = count == 1 && a->p[5] == 1 && a->p[4] >= 4 &&
+                    (a->op == OP_mv_q4_k || a->op == OP_mv_q5_k || a->op == OP_mv_f32 ||
+                     (a->op == OP_mv_q8_0 && a->mix_q8));
+        if (a->split) {
+            check(split_candidate(a + count));
+            a[count].split = 1;
+        }
+        switch (a->op) {
+        case OP_ple_conv: checkpoint_extent(d, a, 4, 8192 * 9); break;
+        case OP_conv: checkpoint_extent(d, a, 2, 8192 * 3); break;
+        case OP_delta_net:
+            check(a->p[2] == a[1].p[2]);
+            checkpoint_extent(d, a, 2, 4096 * 128);
+            break;
+        case OP_pool_keys: checkpoint_extent(d, a, 2, 512); break;
+        default: break;
+        }
+        // Independent rows publish together at the second row's barrier.
+        a->independent = count == 1 && !a->paired && !a->save;
+        i += count;
+    }
+    link_attention(d->verify, 2 * d->total);
+    d->draft_prompt = prompt;
+    d->draft_total = total;
+    return Qnil;
+}
+
 static VALUE run_unlocked(VALUE self) {
     rb_thread_call_without_gvl(forward, RTYPEDDATA_DATA(self), NULL, NULL);
     return Qnil;
@@ -1044,18 +1247,34 @@ static VALUE run_unlocked(VALUE self) {
 static VALUE clear_busy(VALUE self) {
     CPU *d = RTYPEDDATA_DATA(self);
     d->probe = LIVE;
+    d->active = d->cmd;
     d->busy = 0;
     return Qnil;
 }
-static VALUE run_cpu(VALUE self, VALUE position, VALUE head) {
+static VALUE launch(VALUE self, VALUE position, Command *program, int count, int width) {
     CPU *d = device(self);
     int pos = NUM2INT(position);
-    check(pos >= 0 && pos < d->cap);
+    check(count > 0 && pos >= 0 && pos <= d->cap - width);
+    d->active = program;
     d->pos = pos;
-    d->end = RTEST(head) ? d->total : d->prompt;
+    d->end = count;
     d->busy = 1;
     rb_ensure(run_unlocked, self, clear_busy, self);
     return Qnil;
+}
+
+static VALUE run_cpu(VALUE self, VALUE position, VALUE head) {
+    CPU *d = device(self);
+    return launch(self, position, d->cmd, RTEST(head) ? d->total : d->prompt, 1);
+}
+static VALUE draft_cpu(VALUE self, VALUE position, VALUE head) {
+    CPU *d = device(self);
+    return launch(self, position, d->draft, RTEST(head) ? d->draft_total : d->draft_prompt, 1);
+}
+static VALUE verify_cpu(VALUE self, VALUE position) {
+    CPU *d = device(self);
+    check(d->draft_total > 0);
+    return launch(self, position, d->verify, 2 * d->total, 2);
 }
 
 // Opt-in instrumentation. Only control runs bypass graph operations.
@@ -1127,6 +1346,11 @@ static VALUE write_cpu(VALUE self, VALUE offset, VALUE data) {
     memcpy(region(self, offset, n), RSTRING_PTR(data), n);
     return Qnil;
 }
+static VALUE copy_cpu(VALUE self, VALUE dest, VALUE src, VALUE size) {
+    size_t n = NUM2SIZET(size);
+    memmove(region(self, dest, n), region(self, src, n), n);
+    return Qnil;
+}
 static VALUE candidates_cpu(VALUE self, VALUE offset, VALUE count, VALUE width, VALUE history, VALUE presence,
                             VALUE repetition) {
     unsigned n = NUM2UINT(count), k = NUM2UINT(width);
@@ -1150,6 +1374,10 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "trace_reset", trace_reset, 0);
     rb_define_method(klass, "trace_data", trace_data, 0);
     rb_define_method(klass, "probe", probe_cpu, 1);
+    rb_define_method(klass, "enable_mtp", enable_mtp, 3);
+    rb_define_method(klass, "draft", draft_cpu, 2);
+    rb_define_method(klass, "verify", verify_cpu, 1);
+    rb_define_method(klass, "copy", copy_cpu, 3);
     rb_define_method(klass, "run", run_cpu, 2);
     rb_define_method(klass, "wait", wait_cpu, 0);
 }

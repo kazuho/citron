@@ -171,6 +171,56 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_cpu_mtp
+    path = ENV['CITRON_METAL_MODEL']
+    skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path
+    require_relative '../lib/citron'
+    require 'digest'
+    vocab = Vocab.open(path)
+    sampling = Sampling.new(temperature:0,reasoning:'off')
+    target = MetalTarget.new(GGUF.new(path),76,1,sampling,cpu_threads:8,mtp:true)
+    dev = target.instance_variable_get(:@device)
+    assert_raises(ArgumentError) { dev.verify(75) }
+    # Cross the 64-position attention threshold and several pool boundaries.
+    prompt = Vocab.tokens(vocab,sampling.format_prompt('Write a Ruby function that computes the first 100 prime numbers.'))
+    prompt = ([123]*62+prompt).last(62)
+    target.prefill(prompt[0...-1])
+    anchor = target.step(prompt.last).unpack1('L')
+    initial = target.snapshot
+    fingerprint = lambda do
+      state,history = target.snapshot
+      [Digest::SHA256.digest(state),history,target.tokens.dup]
+    end
+    proposal = nil
+    target.define_singleton_method(:propose) do |id,params|
+      actual = super(id,params)
+      proposal ? {proposal.call(position)=>1.0} : actual
+    end
+    [:group,:sdot].each do |mode|
+      dev.attention_mode = mode
+      target.rewind(prompt.size,initial)
+      expected = [anchor]
+      13.times { expected << target.step(expected.last).unpack1('L') }
+      expected_state = fingerprint.call
+      following = target.step(expected.last)
+      [:accept,:reject,:natural].each do |trial|
+        target.rewind(prompt.size,initial)
+        proposal = case trial
+                   when :accept then ->(pos) { expected[pos-prompt.size+1] }
+                   when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
+                   end
+        result = []
+        target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
+        assert_equal expected,result
+        assert_equal expected_state,fingerprint.call
+        assert_equal following,target.step(result.last)
+      end
+    end
+  ensure
+    target&.close
+    Vocab.close(vocab) if vocab
+  end
+
   def test_checkpoint_and_rewind
     path = ENV['CITRON_METAL_MODEL']
     skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path

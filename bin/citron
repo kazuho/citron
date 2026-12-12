@@ -37,7 +37,7 @@ parser = OptionParser.new do |opts|
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, "Context capacity in tokens (default #{context_size})") { |n| context_size = n }
   if metal
-    opts.on('--mtp', 'Use the embedded Metal drafter (one proposal)') { request_defaults[:mtp] = true }
+    opts.on('--mtp', 'Use the embedded drafter on Metal or CPU (one proposal)') { request_defaults[:mtp] = true }
   else
     opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
       raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?

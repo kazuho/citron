@@ -1,0 +1,48 @@
+#!/usr/bin/env ruby
+# Alternate both decoders from the same prefix, with all weights resident.
+require_relative '../lib/citron'
+require_relative '../lib/citron/metal'
+include Citron
+$stdout.sync = true
+
+abort 'usage: bench-cpu-mtp FIRST.gguf [OUTPUT_TOKENS] [PROMPT]' unless (1..3).cover?(ARGV.size)
+path = ARGV.first
+limit = Integer(ARGV.fetch(1,'128'))
+prompt = ARGV[2] ? File.binread(ARGV[2]) :
+  "Write a Python function that returns the first n primes. Explain why it works, then write three tests.\n"
+begin
+  sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
+  vocab = Vocab.open(path)
+  ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
+  abort 'expected at least 3 output tokens within the context' unless limit.between?(3,65536-ids.size)
+  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads: :auto,mtp:true)
+  target.prefill(ids[0...-1])
+  anchor = target.step(ids.last).unpack1('L')
+  state = target.snapshot
+  puts "prompt #{ids.size} tokens"
+  reference = nil
+  times = {false=>[],true=>[]}
+  ([false,true]+[false,true,true,false]*2).each_with_index do |mtp,i|
+    target.rewind(ids.size,state)
+    # The ordinary pass ignores the draft KV. Both passes leave the
+    # prefix KV intact and overwrite any stale continuation by position.
+    target.instance_variable_set(:@mtp,mtp)
+    tokens = []
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)
+    target.decode(vocab,anchor,limit,sampling,Random.new(1),1) { |id| tokens << id }
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW)-start
+    abort 'continuation too short' if tokens.size<3
+    reference ||= tokens
+    abort 'different greedy output' unless tokens==reference
+    next if i<2
+    times[mtp] << elapsed
+    puts '%s %.2f tokens/s' % [mtp ? 'MTP' : 'ordinary',(tokens.size-1)/elapsed]
+  end
+  times.each do |mtp,runs|
+    puts '%s mean %.2f tokens/s (%d identical tokens)' %
+         [mtp ? 'MTP' : 'ordinary',(reference.size-1)*runs.size/runs.sum,reference.size]
+  end
+ensure
+  target&.close
+  Vocab.close(vocab) if vocab
+end

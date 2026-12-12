@@ -175,6 +175,36 @@ These are individual cold launches with 65,536 tokens of capacity. Short prompts
 
 Run `diagnostics/active-weights "$model"` to break down active parameters and packed bytes per token by encoding. The non-routed portion includes the router, shared experts, norms, convolutions and vocabulary projection. It uses 2,316,792,960 weights (1,569,460,736 bytes). The eight selected experts per layer use 1,006,632,960 weights (231,211,008 bytes). These counts exclude MTP, embedding lookups, KV and recurrent state. That version partitioned dense output rows across workers and assigned one expert per worker at eight threads. Set `CITRON_CPU_PROFILE=1` to report per-operation time including synchronization and the portion worker zero spent waiting.
 
+### CPU MTP on M4 Pro
+
+Use `--cpu --mtp` for the embedded single-token drafter. CPU prefill still uses batch one and populates the draft cache. During decode the CPU verifies the anchor and proposal together. Both use the same dense weight panels. The routed experts follow each token's selected IDs separately. An intermediate DeltaNet state preserves the anchor on rejection. The drafter shares the target's packed vocabulary projection. At 65,536 tokens, enabling MTP adds 0.454 GiB of packed weights and 136.9 MiB of arena capacity.
+
+Each entry below is a fresh greedy CLI run on eight performance cores using the UD-IQ1_S model and default FP32 query-key scoring. Both modes produced byte-identical output for each prompt. Prefill includes the first emitted token. Decode times the next 127 tokens.
+
+| Prompt | Mode | Prompt tokens/s | Decode tokens/s | Accepted drafts | Peak footprint GiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Primes, 45 tokens | Ordinary | 81.08 | 71.11 | — | 8.512 |
+| Primes, 45 tokens | MTP | 80.96 | 86.05 | 60/67 | 9.040 |
+| Sampling code, 1,367 tokens | Ordinary | 78.41 | 69.57 | — | 8.539 |
+| Sampling code, 1,367 tokens | MTP | 70.39 | 69.60 | 58/69 | 9.066 |
+
+To reproduce the CLI runs, use the primes command above with and without `--mtp`. For the code prompt, replace the input with the file created below. The diagnostic loads one model with MTP enabled, saves the prefix, warms up each mode once, then alternates the decoders in two rounds of ordinary, MTP, MTP, ordinary. It compares token IDs after every pass and reports aggregate throughput across four timed passes per decoder. The ordinary passes skip the drafter while keeping its weights resident.
+
+```sh
+{ echo 'Explain this code. Give a detailed walkthrough of how the sampling logic works, including an example.'
+  cat lib/citron/sampling.rb
+} > build/cpu-sampling.prompt
+diagnostics/bench-cpu-mtp "$model"
+diagnostics/bench-cpu-mtp "$model" 128 build/cpu-sampling.prompt
+```
+
+| Warm decode | Ordinary tokens/s | MTP tokens/s | Change |
+| --- | ---: | ---: | ---: |
+| Primes | 74.01 | 78.84 | +6.5% |
+| Sampling code | 68.05 | 71.29 | +4.8% |
+
+The warm results isolate decode after model loading, prefill and row cache warmup. With only one draft per round, low acceptance can erase the gain. MTP remains opt-in.
+
 ### Overlapping the shared and routed experts
 
 Use `diagnostics/bench-cpu-ffn "$model" 192` after `rake native`. The diagnostic loads one model, saves the prompt state, generates a greedy reference and replays it with a warm row cache. Each schedule runs at each position twice, rotating between tokens in forward and reverse order. The test compares the top 20 token IDs and their float scores byte for byte after every step. The expert timer starts at top-eight selection and stops before the branch outputs are combined. Decode timing includes the rest of the graph, embedding fetches and candidate selection.
