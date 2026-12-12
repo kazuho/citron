@@ -2,25 +2,27 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-At `8ecd8fb`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from one unprofiled greedy run per cell. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first.
+At `96819db`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 4,521.0 | 168.26 | 4,039.3 | 206.37 |
-| Python | 4,528.3 | 181.19 | 4,045.9 | 300.10 |
+| English | 4,556.2 | 180.27 | 4,558.2 | 234.54 |
+| Python | 4,554.2 | 176.85 | 4,542.9 | 303.25 |
 
-Ordinary decoding used prefill batch 4,096. Adaptive DFlash2 used batch 512 and the Q8_0 drafter. All four responses returned the three requested codes. The previous README figures were measured at `e5cbe3f`. As a same-session control on the same card, `main` at `267d4b3` gave 4,511.0, 154.58, 4,020.6 and 200.97 on English, and 4,524.4, 163.77, 4,052.2 and 281.97 on Python. Against that control, ordinary decode rose 8.8% on English and 10.6% on Python, and DFlash2 decode rose 2.7% and 6.4%. Prefill is unchanged.
+Both modes used prefill batch 4,096; DFlash2 used the Q8_0 drafter with adaptive verification. All four responses returned the three requested codes. The previous README figures were measured at `8ecd8fb`. As a same-session control on the same card, `8ecd8fb` gave 4,564.3, 176.31, 4,080.2 and 207.36 on English, and 4,557.7, 171.19, 4,094.8 and 301.38 on Python (ordinary cells again medians of four runs).
 
-The greedy DFlash2 rates understate the change. Sparse attention now rounds differently, which changed both continuations, and the new texts accept fewer draft tokens per round: 2.30 against 2.63 on English and 3.70 against 4.11 on Python. Sampling averages over continuations. With temperature 1, top-k 20, top-p 0.95 and seeds 1 through 4, both builds gave the following emitted rates.
+Single ordinary decode runs fell into two groups near 168 and 185 tokens/s on both builds: 167.9–184.6 on English and 168.1–179.3 on Python for `8ecd8fb`, and 168.8–185.0 and 167.4–185.1 for `96819db`. The ordinary decode path is unchanged; the medians differ within that spread.
 
-| Workload | `267d4b3`, seeds 1–4 | Mean (tokens/round) | `8ecd8fb`, seeds 1–4 | Mean (tokens/round) |
+DFlash2 prefill rose 11.7% on English and 10.9% on Python. The verifier now prefills at the ordinary width of 4,096 instead of 512, for 0.1 GiB more peak VRAM (17.06 GiB). This also changed the DFlash2 continuations: DFlash2 output now equals ordinary decode output on both prompts, as it does at any shared prefill width. Greedy DFlash2 decode therefore ran on different texts, with 2.58 instead of 2.30 tokens per round on English and 3.75 instead of 3.70 on Python. With temperature 1, top-k 20, top-p 0.95 and seeds 1 through 4, both builds gave the following emitted rates.
+
+| Workload | `8ecd8fb`, seeds 1–4 | Mean (tokens/round) | `96819db`, seeds 1–4 | Mean (tokens/round) |
 | --- | --- | ---: | --- | ---: |
-| English | 144.7, 188.3, 161.5, 185.3 | 170.0 (2.23) | 187.1, 221.4, 163.5, 193.9 | 191.5 (2.24) |
-| Python | 217.7, 216.3, 220.9, 197.7 | 213.1 (3.19) | 313.4, 280.3, 274.0, 187.7 | 263.8 (3.45) |
+| English | 191.4, 226.4, 167.4, 191.0 | 194.0 (2.24) | 201.9, 201.8, 173.8, 211.8 | 197.3 (2.25) |
+| Python | 317.6, 284.6, 278.5, 193.4 | 268.5 (3.45) | 327.6, 279.1, 304.4, 331.1 | 310.6 (4.15) |
 
-The sampled runs add `--temperature 1 --seed N` to the `dflash` command in the reproduction section below.
+The sampled runs add `--temperature 1 --seed N` to the `dflash` command in the reproduction section below. Python's samples accepted more tokens per round on the changed continuations.
 
-At equal English acceptance, the mean rose 12.6% because each round took 11.7 ms instead of 13.1 ms. Python rose 23.8%, partly from higher acceptance in these samples. Width-8 verification on the English prompt fell from 13.1 to 11.2 ms. The changes are selection and sparse attention kernels shared by decode and verification, fused decode kernels for verification rows, barrier-free independent projections, and fused DeltaNet and mixer epilogues. DFlash2 output equals ordinary decode at the same prefill width, and all 29 accepted-prefix cases of `diagnostics/bench-qwen4-verifier` match sequential decoding.
+To isolate the verifier changes, a control kept both builds at prefill width 512, where they produce identical outputs. Alternating `8ecd8fb` with `b424caa` over two rounds, greedy DFlash2 rose 5.7% on English and 3.4% on Python, and sampled DFlash2 with seeds 1 through 6 rose 4.9–5.5% on English and 2.2–7.3% on Python. On the 2,019-token prompt of `diagnostics/bench-qwen4-verifier`, width-8 verification fell from 10.86 ms at `8ecd8fb` to 9.82 ms at `96819db`. The changes: the DeltaNet state is recomputed for the accepted rows at commit instead of snapshotting every verification row, which also frees 420 MiB of snapshot buffers; DeltaNet coefficients, pooled index-key rings and DeltaNet output reductions are computed for all verification rows at once; and decode and verification kernels are declared as row units where the graph records them. DFlash2 output equals ordinary decode at the same prefill width, and all 29 accepted-prefix cases of `diagnostics/bench-qwen4-verifier` match sequential decoding.
 
 ### DFlash2 verifier profile
 
