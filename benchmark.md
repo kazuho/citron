@@ -188,7 +188,7 @@ Each entry below is a fresh greedy CLI run on eight performance cores using the 
 | Sampling code, 1,367 tokens | Ordinary | 78.41 | 69.57 | — | 8.539 |
 | Sampling code, 1,367 tokens | MTP | 70.39 | 69.60 | 58/69 | 9.066 |
 
-To reproduce the CLI runs, use the primes command above with and without `--mtp`. For the code prompt, replace the input with the file created below. The diagnostic keeps the draft weights resident, saves the prefix, warms up each mode once and compares token IDs after every pass. At `f51c9b3` it timed four passes per decoder in two rounds of ordinary, MTP, MTP, ordinary. The current diagnostic runs all six permutations of ordinary, one proposal and two proposals.
+To reproduce the CLI runs, use the primes command above with and without `--mtp`. For the code prompt, replace the input with the file created below. The diagnostic loads one model with MTP enabled, saves the prefix, warms up each mode once, then alternates the decoders in two rounds of ordinary, MTP, MTP, ordinary. It compares token IDs after every pass and reports aggregate throughput across four timed passes per decoder. The ordinary passes skip the drafter while keeping its weights resident.
 
 ```sh
 { echo 'Explain this code. Give a detailed walkthrough of how the sampling logic works, including an example.'
@@ -204,19 +204,6 @@ diagnostics/bench-cpu-mtp "$model" 128 build/cpu-sampling.prompt
 | Sampling code | 68.05 | 71.29 | +4.8% |
 
 The warm results isolate decode after model loading, prefill and row cache warmup. With only one draft per round, low acceptance can erase the gain. MTP remains opt-in.
-
-#### Two CPU proposals
-
-`--cpu --mtp=2` reuses the embedded MTP layer recursively. Its first hidden output and first proposal feed the second pass. The verifier processes the anchor and both proposals together. It saves the recurrent state at each possible rejection boundary and refreshes the draft cache from the committed target residuals. The CPU arena grows from 921.7 to 986.5 MiB at 65,536 positions. Packed weights remain 8.806 GiB.
-
-On the same prompts with eight workers, each mode ran once in each of six possible orders after warmup. Rates divide all 762 timed tokens per mode by the sum of the six times. All 128 token IDs matched on every pass. Acceptance counts below cover a single two-proposal run. A second draft only counts as accepted if both survived verification.
-
-| Prompt | Ordinary tokens/s | One draft tokens/s | Two drafts tokens/s | Rounds, one → two | First accepted | Both accepted |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Primes | 73.26 | 69.51 | 65.28 | 67 → 47 | 43/47 | 36/47 |
-| Sampling code | 69.93 | 68.65 | 65.28 | 69 → 49 | 41/49 | 36/49 |
-
-The primes runs varied widely, with two drafts ranging from 46.81 to 84.93 tokens/s. Repeating the six orders with wall timers around the native calls gave 74.53 tokens/s for ordinary decode, 78.09 for one draft and 75.55 for two. Verification grew from 21.71 to 30.38 ms per round. With fewer rounds, its cost per emitted token dropped from 11.46 to 11.24 ms. Drafting including cache updates rose from 1.22 to 1.73 ms per token. One draft remained faster in both trials.
 
 ### Overlapping the shared and routed experts
 

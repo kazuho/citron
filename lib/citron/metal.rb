@@ -113,12 +113,11 @@ module Citron
       candidates(0,@tokens)
     end
 
-    # The anchor is already sampled. Keep it and the accepted draft prefix.
+    # The anchor is already sampled. On rejection the first target row
+    # survives, including its recurrent state and embedding hash history.
     def decode(vocab,anchor,limit,sampling,rng,seed)
       draft_rng = Random.new(seed ^ 0x85ebca6b)
-      rounds = emitted = 0
-      proposed = [0,0]
-      accepted = [0,0]
+      rounds = accepted = emitted = 0
       loop do
         break if Vocab.eog?(vocab,anchor)
         yield anchor
@@ -131,67 +130,35 @@ module Citron
         end
 
         q = propose(anchor,sampling)
-        first = Sampling.draw(q,draft_rng)
-        proposals = [[first,q]]
-        if @mtp==2 && position+3<=@capacity && emitted+2<limit && !Vocab.eog?(vocab,first)
-          q2 = propose_second(anchor,first,sampling.after_token(first))
-          proposals << [Sampling.draw(q2,draft_rng),q2]
-        end
-        ids = [anchor]+proposals.map(&:first)
+        proposal = Sampling.draw(q,draft_rng)
+        ids = [anchor,proposal]
         history = @embedding.checkpoint
         submit(ids,@embedding.tokens(ids),true,verify:true)
         @device.wait
-        rows = ids.each_index.map do |i|
-          stop = position-ids.size+i+1
-          candidates(i,@tokens[[0,stop-Sampling::HISTORY].max...stop])
-        end
-        good,following,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+        rows = [candidates(0,@tokens.last(Sampling::HISTORY+1)[0...-1]), candidates(1,@tokens)]
+        good,following,sampling = DFlash2.accept([[proposal,q]],rows,sampling,rng)
         rounds += 1
-        proposals.size.times { |i| proposed[i]+=1 }
-        good.times { |i| accepted[i]+=1 }
-        if good<proposals.size
-          @device.copy(0,@graph.rollback*4+good*@graph.rollback_bytes,@graph.rollback_bytes)
-          @tokens.pop(proposals.size-good)
-          @embedding.restore(history)
-          ids.take(good+1).each { |id| @embedding.advance_history(id) }
-        end
-        # Replace speculative draft KV with projections of the verified
-        # target residuals. Uncommitted positions are overwritten on reuse.
-        good.times { |i| draft(position-good-1+i,1,false,skip:i+1) }
-        remember(good)
-        ended = false
-        good.times do |i|
-          id = proposals[i].first
-          if Vocab.eog?(vocab,id)
-            ended = true
-            break
-          end
-          yield id
+        if good==1
+          # Add the accepted proposal to MTP's KV using the anchor's target residual.
+          draft(position-2,1,false,skip:1)
+          remember(1)
+          break if Vocab.eog?(vocab,proposal)
+          yield proposal
           emitted += 1
+          accepted += 1
+        else
+          @device.copy(0,@graph.rollback*4,@graph.rollback_bytes)
+          @tokens.pop
+          @embedding.restore(history)
+          @embedding.advance_history(anchor)
+          remember(0)
         end
-        break if ended
         anchor = following
       end
-      if rounds>0
-        stats = "MTP accepted #{accepted[0]}/#{proposed[0]}"
-        stats += " first, #{accepted[1]}/#{proposed[1]} second, #{rounds} rounds" if @mtp==2
-        warn stats
-      end
+      warn "MTP accepted #{accepted}/#{rounds}" if rounds>0
     end
 
     private
-
-    def propose_second(anchor,first,sampling)
-      # Reuse the single MTP layer recursively. Its pooled key history is
-      # live state even if the first proposal is rejected at a pool boundary.
-      offset = @graph.draft_history*4
-      history = @device.read(offset,512*4)
-      @device.copy(@graph.previous*4,@graph.draft_hidden*4,8192*4)
-      @device.write(@graph.input*4,@embedding.main(first))
-      draft(position,1,true)
-      @device.write(offset,history)
-      sampling.target(candidates(0,@tokens.last(Sampling::HISTORY-2)+[anchor,first]))
-    end
 
     def propose(anchor,sampling)
       @device.write(@graph.input*4,@embedding.main(anchor))
@@ -208,9 +175,9 @@ module Citron
     def draft(pos,n,head,skip:0)
       if @cpu
         # Cache an accepted draft against the anchor's target residual.
-        if skip>0
-          remember(skip-1)
-          @device.copy(@graph.input*4,(@graph.input+skip*288)*4,288*4)
+        if skip==1
+          remember(0)
+          @device.copy(@graph.input*4,(@graph.input+288)*4,288*4)
         end
         return @device.draft(pos,head)
       end
@@ -227,7 +194,7 @@ module Citron
       @device.write(@graph.input*4,data.first)
       @device.write(@graph.ple*4,data.last)
       if @cpu
-        verify ? @device.verify(position,ids.size) : @device.run(position,head)
+        verify ? @device.verify(position) : @device.run(position,head)
       else
         @device.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
       end

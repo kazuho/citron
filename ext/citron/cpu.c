@@ -34,7 +34,7 @@ typedef struct {
     uint32_t p[8];
     size_t stride;
     int split; // Start of a validated, independent pair of expert branches.
-    unsigned char row, fused, save, independent;
+    unsigned char second, paired, save, independent;
     int mix_q8; // Adjacent RMS and Q8 projection sharing the packed input.
 } Command;
 typedef struct {
@@ -56,13 +56,12 @@ struct CPU {
     pthread_cond_t start, finish;
     Worker *workers;
     int primary;
-    Command *cmd, *active, *draft, *verify[2];
-    int width;
+    Command *cmd, *active, *draft, *verify;
     int draft_prompt, draft_total;
     int prompt, total, end, pos;
-    float cs[3][2][64];
+    float cs[2][2][64];
     int8x8_t iq1[4096], iq2[128];
-    block_q8_0 mix_input[3][256];
+    block_q8_0 mix_input[2][256];
     atomic_uint arrived;
     atomic_uint routed, next, shared;
     pthread_cond_t branch;
@@ -368,7 +367,7 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         break;
     case OP_mv_q8_0:
         if (c->mix_q8)
-            q8_matvec(n, 256, src, d->mix_input[c->row], y);
+            q8_matvec(n, 256, src, d->mix_input[c->second], y);
         else {
             pack_q8(x, input.q, cols / 32);
             q8_matvec(n, cols / 32, src, input.q, y);
@@ -387,45 +386,55 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
     }
 }
 
-// Consume one packed weight panel across the whole verification window.
-// Specialize both widths to keep the per-token sums in registers.
-static inline __attribute__((always_inline)) void verify_projection(CPU *d, const Command *c, int id, int nt, int width) {
+// Consume a packed four-row panel for both tokens before advancing.
+// Keep each row's accumulation order identical to ordinary decoding.
+static void verify_projection(CPU *d, const Command *c, int id, int nt) {
     const uint32_t *p = c->p;
     int cols = p[3], rows = p[4], nb = cols / 256;
     int first = rows / 4 * id / nt * 4, last = rows / 4 * (id + 1) / nt * 4;
     const char *src = (const char *)(d->w + p[0]) + first * c->stride;
+    const float *x = d->a + p[1], *z = d->a + c[1].p[1];
+    float *y = d->a + p[2], *v = d->a + c[1].p[2];
     if (first == last)
         return;
-    if (c->op == OP_mv_f32 || c->op == OP_mv_q8_0) {
-        for (int r = first; r < last; r += 4, src += 4 * c->stride)
-            for (int t = 0; t < width; t++) {
-                float *y = d->a + c[t].p[2] + r;
-                if (c->op == OP_mv_f32)
-                    f32_matvec(4, cols, (const float *)src, d->a + c[t].p[1], y);
-                else
-                    q8_matvec(4, 256, (const Q8Panel *)src, d->mix_input[t], y);
-            }
-        return;
-    }
-    block_q8_K inputs[3][32];
-    for (int t = 0; t < width; t++)
-        pack_k(d->a + c[t].p[1], inputs[t], nb);
-    for (int r = first; r < last; r += 4) {
-        float32x4_t sums[3] = {0};
+    if (c->op == OP_mv_f32) {
+        for (int r = first; r < last; r += 4, src += 4 * c->stride) {
+            f32_matvec(4, cols, (const float *)src, x, y + r);
+            f32_matvec(4, cols, (const float *)src, z, v + r);
+        }
+    } else if (c->op == OP_mv_q8_0) {
+        const Q8Panel *w = (const Q8Panel *)src;
+        for (int r = first; r < last; r += 4, w += 256) {
+            q8_matvec(4, 256, w, d->mix_input[0], y + r);
+            q8_matvec(4, 256, w, d->mix_input[1], v + r);
+        }
+    } else {
+        block_q8_K a[32], b[32];
+        pack_k(x, a, nb);
+        pack_k(z, b, nb);
         if (c->op == OP_mv_q4_k) {
             const Q4Panel *w = (const Q4Panel *)src;
-            for (int k = 0; k < nb; k++)
-                for (int t = 0; t < width; t++)
-                    sums[t] = k_block(w + k, NULL, inputs[t] + k, sums[t]);
+            for (int r = first; r < last; r += 4) {
+                float32x4_t u0 = {0}, u1 = {0};
+                for (int k = 0; k < nb; k++, w++) {
+                    u0 = k_block(w, NULL, a + k, u0);
+                    u1 = k_block(w, NULL, b + k, u1);
+                }
+                vst1q_f32(y + r, u0);
+                vst1q_f32(v + r, u1);
+            }
         } else {
             const Q5Panel *w = (const Q5Panel *)src;
-            for (int k = 0; k < nb; k++)
-                for (int t = 0; t < width; t++)
-                    sums[t] = k_block(&w[k].low, w[k].high, inputs[t] + k, sums[t]);
+            for (int r = first; r < last; r += 4) {
+                float32x4_t u0 = {0}, u1 = {0};
+                for (int k = 0; k < nb; k++, w++) {
+                    u0 = k_block(&w->low, w->high, a + k, u0);
+                    u1 = k_block(&w->low, w->high, b + k, u1);
+                }
+                vst1q_f32(y + r, u0);
+                vst1q_f32(v + r, u1);
+            }
         }
-        src += 4 * c->stride;
-        for (int t = 0; t < width; t++)
-            vst1q_f32(d->a + c[t].p[2] + r, sums[t]);
     }
 }
 
@@ -621,7 +630,7 @@ static void execute(CPU *d, int id) {
     uint64_t t = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     for (int step = 0; step < d->end; step++) {
         Command *c = d->active + step;
-        int pos = d->pos + c->row, pools = (pos + 1) / 4;
+        int pos = d->pos + c->second, pools = (pos + 1) / 4;
         int visible = pos < 2051 ? pos + 1 : 2048 + (pos + 1) % 4;
         int pairs = d->attention == PAIR_QK || visible < 64;
         const uint32_t *p = c->p;
@@ -638,12 +647,9 @@ static void execute(CPU *d, int id) {
         if (c->split && d->schedule != SERIAL) {
             split_experts(d, c, id, nt, layer++);
             step += MERGE - 1;
-        } else if (c->fused) {
-            if (d->width == 3)
-                verify_projection(d, c, id, nt, 3);
-            else
-                verify_projection(d, c, id, nt, 2);
-            step += d->width - 1;
+        } else if (c->paired) {
+            verify_projection(d, c, id, nt);
+            step++;
         } else if (c->op <= OP_mv_iq2_xxs)
             projection(d, c, id, nt);
         else if (d->probe)
@@ -661,7 +667,7 @@ static void execute(CPU *d, int id) {
                     normalize(A(0) + 2048 * h, W(1) + 2048 * h, A(2) + 2048 * h, 2048, NULL);
                     // The RMS barrier publishes all four packed streams.
                     if (c->mix_q8)
-                        pack_q8(A(2) + 2048 * h, d->mix_input[c->row] + 64 * h, 64);
+                        pack_q8(A(2) + 2048 * h, d->mix_input[c->second] + 64 * h, 64);
                 }
                 break;
             case OP_norm:
@@ -758,19 +764,16 @@ static void execute(CPU *d, int id) {
             case OP_delta_net: {
                 int first = 4096 * id / nt, last = 4096 * (id + 1) / nt;
                 if (c->save) {
-                    // Keep each possible accepted prefix while advancing
-                    // the same strip of recurrent state in register order.
+                    // Write the anchor directly to rollback storage. The same
+                    // worker consumes it for the proposal while it is hot.
+                    const uint32_t *b = c[1].p;
+                    float *saved = A(2) + p[4];
                     for (int r = first; r < last; r += 32) {
                         int end = r + 32 < last ? r + 32 : last;
-                        float *state = A(2);
-                        for (int t = 0; t < d->width; t++) {
-                            const uint32_t *b = c[t].p;
-                            float *next = t + 1 < d->width ? A(2) + b[4] : A(2);
-                            delta(state, next, d->a + b[0], d->a + b[1], d->a + b[3], r, end);
-                            state = next;
-                        }
+                        delta(A(2), saved, A(0), A(1), A(3), r, end);
+                        delta(saved, A(2), d->a + b[0], d->a + b[1], d->a + b[3], r, end);
                     }
-                    step += d->width - 1;
+                    step++;
                 } else
                     delta(A(2), A(2), A(0), A(1), A(3), first, last);
                 break;
@@ -779,7 +782,7 @@ static void execute(CPU *d, int id) {
                 EACH(h, p[4]) {
                     float *dst = A(2) + h * p[3];
                     normalize(A(0) + h * p[5], W(1), dst, p[3], NULL);
-                    rotary(dst, d->cs[c->row][0]);
+                    rotary(dst, d->cs[c->second][0]);
                 }
                 break;
             case OP_cache_kv:
@@ -796,7 +799,7 @@ static void execute(CPU *d, int id) {
                         for (int i = 0; i < 128; i++)
                             x[i] = (hist[i] + hist[128 + i] + hist[256 + i] + hist[384 + i]) * 0.25f;
                         normalize(x, W(1), x, 128, NULL);
-                        rotary(x, d->cs[c->row][1]);
+                        rotary(x, d->cs[c->second][1]);
                         __fp16 *dst = (__fp16 *)A(3) + pos / 4 * 128;
                         for (int i = 0; i < 128; i++)
                             dst[i] = x[i];
@@ -920,7 +923,7 @@ static void *forward(void *arg) {
     CPU *d = arg;
     for (int i = 0; i < 32; i++) {
         float freq = powf(1e7f, -i / 32.f);
-        for (int row = 0; row < d->width; row++)
+        for (int row = 0; row <= (d->verify && d->active == d->verify); row++)
             for (int j = 0; j < 2; j++) {
                 float theta = (d->pos + row - 3 * j) * freq;
                 d->cs[row][j][i] = cosf(theta);
@@ -960,8 +963,7 @@ static void release(void *ptr) {
                         d->elapsed[i] / 1e3 / d->steps, d->waited[i] / 1e3 / d->steps);
     free(d->trace);
     free(d->workers);
-    free(d->verify[0]);
-    free(d->verify[1]);
+    free(d->verify);
     free(d->draft);
     free(d->cmd);
     free(d->w);
@@ -1094,7 +1096,6 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     d->w = malloc(d->bytes);
     check(d->arena > 0 && d->arena <= UINT32_MAX);
     d->a = calloc(1, d->arena);
-    d->width = 1;
     d->active = d->cmd = calloc(d->total, sizeof(Command));
     if (!d->w || !d->a || !d->cmd)
         rb_memerror();
@@ -1163,71 +1164,16 @@ static void checkpoint_extent(CPU *d, Command *c, int arg, size_t words) {
     c->save = 1;
 }
 
-// Interleave rows at command boundaries. Keep the fused expert block
-// and short-context attention together within each row.
-static void compile_verifier(CPU *d, VALUE rows, int width) {
-    Command *program = d->verify[width - 2] = calloc(width * d->total, sizeof(Command));
-    if (!program)
-        rb_memerror();
-    for (int i = 0; i < d->total;) {
-        Command *a = program + width * i;
-        int count = d->cmd[i].split ? MERGE + 1 : d->cmd[i].op == OP_qk ? 3 : 1;
-        check(i + count <= d->total);
-        memcpy(a, d->cmd + i, count * sizeof(Command));
-        a->fused = count == 1 && a->p[5] == 1 && a->p[4] >= 4 &&
-                   (a->op == OP_mv_q4_k || a->op == OP_mv_q5_k || a->op == OP_mv_f32 ||
-                    (a->op == OP_mv_q8_0 && a->mix_q8));
-        for (int t = 0; t < width; t++) {
-            Command *b = a + t * count;
-            if (t) {
-                VALUE row = rb_ary_entry(rows, t - 1);
-                for (int j = 0; j < count; j++) {
-                    compile(d, b + j, rb_ary_entry(row, i + j), NULL);
-                    check(a[j].op == b[j].op);
-                    if (b[j].op <= OP_mv_iq2_xxs)
-                        check(a[j].p[0] == b[j].p[0] && a[j].p[3] == b[j].p[3] &&
-                              a[j].p[4] == b[j].p[4] && a[j].p[5] == b[j].p[5]);
-                    b[j].row = t;
-                    b[j].mix_q8 = a[j].mix_q8;
-                    if (b[j].mix_q8 && b[j].op == OP_rms)
-                        check(b[j].p[3] == 4);
-                }
-                if (a->split) {
-                    check(split_candidate(b));
-                    b->split = 1;
-                }
-            }
-            if (t + 1 == width)
-                break;
-            switch (b->op) {
-            case OP_ple_conv: checkpoint_extent(d, b, 4, 8192 * 9); break;
-            case OP_conv: checkpoint_extent(d, b, 2, 8192 * 3); break;
-            case OP_delta_net: checkpoint_extent(d, b, 2, 4096 * 128); break;
-            case OP_pool_keys: checkpoint_extent(d, b, 2, 512); break;
-            default: break;
-            }
-            b->independent = count == 1 && !a->fused && !b->save;
-        }
-        i += count;
-    }
-    link_attention(program, width * d->total);
-}
-
-static VALUE enable_mtp(VALUE self, VALUE rows, VALUE draft, VALUE prefix) {
+static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
     CPU *d = device(self);
-    Check_Type(rows, T_ARRAY);
-    check(RARRAY_LEN(rows) == 1 || RARRAY_LEN(rows) == 2);
-    for (int t = 0; t < RARRAY_LEN(rows); t++) {
-        VALUE row = rb_ary_entry(rows, t);
-        Check_Type(row, T_ARRAY);
-        check(RARRAY_LEN(row) == d->total);
-    }
+    Check_Type(second, T_ARRAY);
     Check_Type(draft, T_ARRAY);
-    check(!d->draft && RARRAY_LEN(draft) <= 256);
+    check(!d->verify && !d->draft && RARRAY_LEN(second) == d->total && RARRAY_LEN(draft) <= 256);
     int total = RARRAY_LEN(draft), prompt = NUM2INT(prefix);
     check(prompt > 0 && prompt < total);
     d->draft = calloc(total, sizeof(Command));
-    if (!d->draft)
+    d->verify = calloc(2 * d->total, sizeof(Command));
+    if (!d->draft || !d->verify)
         rb_memerror();
 
     // Four slices of the joined input share eh_proj. The vocabulary
@@ -1249,8 +1195,46 @@ static VALUE enable_mtp(VALUE self, VALUE rows, VALUE draft, VALUE prefix) {
     RB_GC_GUARD(scratch);
     link_attention(d->draft, total);
 
-    for (int width = 2; width <= 1 + RARRAY_LEN(rows); width++)
-        compile_verifier(d, rows, width);
+    // Interleave the two rows at command boundaries, keeping fused
+    // expert branches and the short-context attention path contiguous.
+    for (int i = 0; i < d->total;) {
+        Command *a = d->verify + 2 * i;
+        int count = d->cmd[i].split ? MERGE + 1 : d->cmd[i].op == OP_qk ? 3 : 1;
+        check(i + count <= d->total);
+        memcpy(a, d->cmd + i, count * sizeof(Command));
+        for (int j = 0; j < count; j++) {
+            Command *b = a + count + j;
+            compile(d, b, rb_ary_entry(second, i + j), NULL);
+            check(a[j].op == b->op);
+            if (b->op <= OP_mv_iq2_xxs)
+                check(a[j].p[0] == b->p[0] && a[j].p[3] == b->p[3] && a[j].p[4] == b->p[4] && a[j].p[5] == b->p[5]);
+            b->second = 1;
+            b->mix_q8 = a[j].mix_q8;
+            if (b->mix_q8 && b->op == OP_rms)
+                check(b->p[3] == 4);
+        }
+        a->paired = count == 1 && a->p[5] == 1 && a->p[4] >= 4 &&
+                    (a->op == OP_mv_q4_k || a->op == OP_mv_q5_k || a->op == OP_mv_f32 ||
+                     (a->op == OP_mv_q8_0 && a->mix_q8));
+        if (a->split) {
+            check(split_candidate(a + count));
+            a[count].split = 1;
+        }
+        switch (a->op) {
+        case OP_ple_conv: checkpoint_extent(d, a, 4, 8192 * 9); break;
+        case OP_conv: checkpoint_extent(d, a, 2, 8192 * 3); break;
+        case OP_delta_net:
+            check(a->p[2] == a[1].p[2]);
+            checkpoint_extent(d, a, 2, 4096 * 128);
+            break;
+        case OP_pool_keys: checkpoint_extent(d, a, 2, 512); break;
+        default: break;
+        }
+        // Independent rows publish together at the second row's barrier.
+        a->independent = count == 1 && !a->paired && !a->save;
+        i += count;
+    }
+    link_attention(d->verify, 2 * d->total);
     d->draft_prompt = prompt;
     d->draft_total = total;
     return Qnil;
@@ -1271,7 +1255,6 @@ static VALUE launch(VALUE self, VALUE position, Command *program, int count, int
     CPU *d = device(self);
     int pos = NUM2INT(position);
     check(count > 0 && pos >= 0 && pos <= d->cap - width);
-    d->width = width;
     d->active = program;
     d->pos = pos;
     d->end = count;
@@ -1288,11 +1271,10 @@ static VALUE draft_cpu(VALUE self, VALUE position, VALUE head) {
     CPU *d = device(self);
     return launch(self, position, d->draft, RTEST(head) ? d->draft_total : d->draft_prompt, 1);
 }
-static VALUE verify_cpu(VALUE self, VALUE position, VALUE count) {
+static VALUE verify_cpu(VALUE self, VALUE position) {
     CPU *d = device(self);
-    int width = NUM2INT(count);
-    check(d->draft_total > 0 && (width == 2 || width == 3) && d->verify[width - 2]);
-    return launch(self, position, d->verify[width - 2], width * d->total, width);
+    check(d->draft_total > 0);
+    return launch(self, position, d->verify, 2 * d->total, 2);
 }
 
 // Opt-in instrumentation. Only control runs bypass graph operations.
@@ -1394,7 +1376,7 @@ void citron_init_cpu(VALUE citron) {
     rb_define_method(klass, "probe", probe_cpu, 1);
     rb_define_method(klass, "enable_mtp", enable_mtp, 3);
     rb_define_method(klass, "draft", draft_cpu, 2);
-    rb_define_method(klass, "verify", verify_cpu, 2);
+    rb_define_method(klass, "verify", verify_cpu, 1);
     rb_define_method(klass, "copy", copy_cpu, 3);
     rb_define_method(klass, "run", run_cpu, 2);
     rb_define_method(klass, "wait", wait_cpu, 0);

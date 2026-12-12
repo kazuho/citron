@@ -178,11 +178,9 @@ class CPUDeviceTest < Minitest::Test
     require 'digest'
     vocab = Vocab.open(path)
     sampling = Sampling.new(temperature:0,reasoning:'off')
-    target = MetalTarget.new(GGUF.new(path),76,1,sampling,cpu_threads:8,mtp:2)
+    target = MetalTarget.new(GGUF.new(path),76,1,sampling,cpu_threads:8,mtp:true)
     dev = target.instance_variable_get(:@device)
-    assert_raises(ArgumentError) { dev.verify(75,2) }
-    assert_raises(ArgumentError) { dev.verify(74,3) }
-    assert_raises(ArgumentError) { dev.verify(0,4) }
+    assert_raises(ArgumentError) { dev.verify(75) }
     # Cross the 64-position attention threshold and several pool boundaries.
     prompt = Vocab.tokens(vocab,sampling.format_prompt('Write a Ruby function that computes the first 100 prime numbers.'))
     prompt = ([123]*62+prompt).last(62)
@@ -196,11 +194,7 @@ class CPUDeviceTest < Minitest::Test
     proposal = nil
     target.define_singleton_method(:propose) do |id,params|
       actual = super(id,params)
-      proposal ? {proposal.call(position,1)=>1.0} : actual
-    end
-    target.define_singleton_method(:propose_second) do |id,first,params|
-      actual = super(id,first,params)
-      proposal ? {proposal.call(position,2)=>1.0} : actual
+      proposal ? {proposal.call(position)=>1.0} : actual
     end
     [:group,:sdot].each do |mode|
       dev.attention_mode = mode
@@ -209,14 +203,12 @@ class CPUDeviceTest < Minitest::Test
       13.times { expected << target.step(expected.last).unpack1('L') }
       expected_state = fingerprint.call
       following = target.step(expected.last)
-      # Force every possible accepted prefix, then run both actual drafters.
-      [[2,2],[2,1],[2,0],[2,nil],[true,nil]].each do |mtp,keep|
-        target.instance_variable_set(:@mtp,mtp)
+      [:accept,:reject,:natural].each do |trial|
         target.rewind(prompt.size,initial)
-        proposal = keep && lambda do |pos,n|
-          id = expected[pos-prompt.size+n]
-          n<=keep ? id : (id+1)%MetalGraph::VOCAB
-        end
+        proposal = case trial
+                   when :accept then ->(pos) { expected[pos-prompt.size+1] }
+                   when :reject then ->(pos) { (expected[pos-prompt.size+1]+1)%MetalGraph::VOCAB }
+                   end
         result = []
         target.decode(vocab,anchor,expected.size,sampling,Random.new(7),7) { |id| result << id }
         assert_equal expected,result

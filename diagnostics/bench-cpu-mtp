@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Rotate each decoder through each timing slot, with all weights resident.
+# Alternate both decoders from the same prefix, with all weights resident.
 require_relative '../lib/citron'
 require_relative '../lib/citron/metal'
 include Citron
@@ -15,16 +15,14 @@ begin
   vocab = Vocab.open(path)
   ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
   abort 'expected at least 3 output tokens within the context' unless limit.between?(3,65536-ids.size)
-  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads: :auto,mtp:2)
+  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads: :auto,mtp:true)
   target.prefill(ids[0...-1])
   anchor = target.step(ids.last).unpack1('L')
   state = target.snapshot
   puts "prompt #{ids.size} tokens"
   reference = nil
-  labels = {false=>'ordinary',true=>'MTP 1',2=>'MTP 2'}
-  times = labels.transform_values { [] }
-  modes = labels.keys
-  (modes+modes.permutation.to_a.flatten).each_with_index do |mtp,i|
+  times = {false=>[],true=>[]}
+  ([false,true]+[false,true,true,false]*2).each_with_index do |mtp,i|
     target.rewind(ids.size,state)
     # The ordinary pass ignores the draft KV. Both passes leave the
     # prefix KV intact and overwrite any stale continuation by position.
@@ -36,13 +34,13 @@ begin
     abort 'continuation too short' if tokens.size<3
     reference ||= tokens
     abort 'different greedy output' unless tokens==reference
-    next if i<modes.size
+    next if i<2
     times[mtp] << elapsed
-    puts '%s %.2f tokens/s' % [labels.fetch(mtp),(tokens.size-1)/elapsed]
+    puts '%s %.2f tokens/s' % [mtp ? 'MTP' : 'ordinary',(tokens.size-1)/elapsed]
   end
   times.each do |mtp,runs|
     puts '%s mean %.2f tokens/s (%d identical tokens)' %
-         [labels.fetch(mtp),(reference.size-1)*runs.size/runs.sum,reference.size]
+         [mtp ? 'MTP' : 'ordinary',(reference.size-1)*runs.size/runs.sum,reference.size]
   end
 ensure
   target&.close
