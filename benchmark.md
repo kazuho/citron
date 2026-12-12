@@ -50,16 +50,17 @@ To reproduce, start `bin/citron --listen 8080 --model "$model"`, adding `--draft
 
 ## Apple silicon Metal backend
 
-On a 24 GB M4 Pro, the UD-IQ1_S target processed the 65,024-token Python prompt at **568.70 tokens/s**. This reduced prompt time from 147.3 to 114.3 seconds. Both runs returned all three codes in order and produced byte-identical output over 256 generated tokens. Each row is one fresh greedy CLI launch with a 65,536-token context and MTP disabled. The Radeon measurements use a different quantization and batch size.
+On a 24 GB M4 Pro with a 16-core GPU, the UD-IQ1_S target processed the 65,024-token Python prompt at **603.70 tokens/s**. Prompt time fell from 147.3 to 114.3 and then 107.7 seconds. All three runs returned the three codes in order and produced byte-identical output over 256 generated tokens. Each row is one fresh greedy CLI launch with a 65,536-token context and MTP disabled.
 
 | Metal graph and shaders | Batch | Prefill tokens/s | Decode tokens/s | Arena MiB | Peak footprint GiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | b5a2f48 | 256 | 441.57 | 48.32 | 896.4 | 9.539 |
-| Wider tiles and windowed scratch | 768 | 568.70 | 48.66 | 896.7 | 9.542 |
+| 78d5139, wider tiles and windowed scratch | 768 | 568.70 | 48.66 | 896.7 | 9.542 |
+| Router reuse, grouped DeltaNet and 24-job expert tiles | 768 | 603.70 | 48.41 | 896.7 | 9.520 |
 
-Both runs used the same native extension with support for window offsets. The baseline loaded the previous graph and shaders. The macOS peak memory footprint rose by 3.2 MiB. The separate maximum resident set size counter rose by 239 MiB. An earlier batch-256 launch measured 441.10 prefill and 47.44 decode tokens/s.
+All runs used the same native extension with support for window offsets. The baseline loaded the previous graph and shaders. Going from batch 256 to 768 at `78d5139` increased the macOS peak memory footprint by 3.2 MiB. The separate maximum resident set size counter rose by 239 MiB. An earlier batch-256 launch measured 441.10 prefill and 47.44 decode tokens/s.
 
-As in the Radeon prefill path, jobs are grouped by expert before the matrix multiplies. Metal assigns up to 32 jobs per segment and picks an 8-, 16- or 32-job kernel for each segment. Large dense projections use 64 output rows by 64 positions. The intermediates for pool selection, attention logits and value reduction cover at most 128 queries. The scheduler reuses scratch as soon as each producer's final consumer finishes. For a 1,024-token batch, this reduced the arena from 1,233.3 to 926.1 MiB.
+As in the Radeon prefill path, jobs are grouped by expert before the matrix multiplies. Metal assigns up to 32 jobs per segment and picks an 8-, 16-, 24- or 32-job kernel for each segment. Large dense projections use 64 output rows by 64 positions. The intermediates for pool selection, attention logits and value reduction cover at most 128 queries. The scheduler reuses scratch as soon as each producer's final consumer finishes. For a 1,024-token batch, this reduced the arena from 1,233.3 to 926.1 MiB.
 
 An isolated mixer experiment used the first layer's 260 × 8,192 Q8_0 projection, 768 synthetic input rows and seven timed GPU samples per path. The production half-precision matrix path took 1.030 ms. Packing each 32-element activation block into signed bytes took 0.118 ms and expanding those bytes back to half in the matrix kernel took another 0.939 ms including multiplication. A separate integer implementation processed four output rows and four positions per SIMD group, with widened byte products and integer accumulation. It took 2.381 ms plus 0.124 ms for activation packing. Compared with the float vector kernel on the first 16 rows, relative L2 errors were 0.029%, 0.385% and 0.382% respectively. These measurements cover only this projection.
 
@@ -78,6 +79,82 @@ The first command measures fresh prefill and generation. The diagnostic measures
 For decode, count one read per active weight. This checkpoint uses 1.2834 GB of non-routed weights before the head, 0.2312 GB from eight experts per layer and a 0.2861 GB output matrix per token. Multiply the total by the emitted rate and divide by the measured 512 MiB sequential GPU read rate. This ratio measures useful weight throughput. It excludes KV, state and temporary traffic. Prefill reuses each weight across many positions, so that ratio does not measure prefill efficiency.
 
 For the separate CPU experiment, run `rake metal_cpu` then `build/bench-metal-cpu "$model"`. This compares a read-only scan with dot products on the same allocation. It omits layer synchronization, activation preparation, attention, state updates and sampling.
+
+### Metal prefill by component
+
+The graph performs 2,808,954,880 useful projection multiply-adds per input token, counting eight selected experts per layer. At two operations per multiply-add this is 5.618 GFLOP/token. Dividing this work by full prompt time includes the cost of attention, recurrence, the final vocabulary projection and host overhead in the time, while excluding them from the work count. Padding and dequantization also receive no extra credit.
+
+| Python, 65,024 tokens | Tokens/s | Useful projection TFLOP/s | Reference TFLOP/s | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| M4 Pro, UD-IQ1_S, batch 768 | 603.70 | 3.39 | 6.311 measured | 53.7% |
+| RX 7900 XTX, IQ3_XXS, batch 4,096, `8ecd8fb` | 4,528.3 | 25.44 | 123 catalog | 20.7% |
+
+[AMD rates the RX 7900 XTX](https://www.amd.com/en/products/graphics/desktops/radeon/7000-series/amd-radeon-rx-7900xtx.html) at 123 TFLOP/s for FP16 matrix operations and 960 GB/s. [Apple lists 273 GB/s](https://support.apple.com/en-us/121555) for this M4 Pro without a matrix throughput figure. The Metal control keeps 16 independent 8×8 products in registers per SIMD group with FP16 inputs and FP32 accumulators. It reports the median of seven GPU times after four warmups. The ratios have different denominators and cannot establish which device is better utilized. Dividing the two token rates by their respective rated bandwidths gives the Mac 46.9% of the Radeon rate per GB/s. Actual DRAM traffic was not measured.
+
+```sh
+ruby diagnostics/bench-metal-prefill "$model" build/verifier/strata-code.prompt 768 3072
+ruby diagnostics/bench-metal-prefill "$model" build/verifier/strata-code.prompt 768 63744
+```
+
+Each command processes the prefix, then replays the next 768 real tokens from the same checkpoint. GPU times exclude embedding row fetches, CPU submission and sampling. The benchmark groups adjacent dispatches by kernel and projection shape, averages four replays and verifies recurrent state against an ordinary prefill after each replay. It also times the unsplit graph before and after the four passes.
+
+At position 3,072, the unsplit graph fell from 1,300.87 to 1,222.52 ms. The sum of the individual times fell from 1,300.60 to 1,223.69 ms. The router reuses each group of four input tokens across two output rows. DeltaNet reuses each query and key across four adjacent value channels and fetches two positions together. Both preserve arithmetic order. Adding the 24-job tile reduced routed projection time from 365.75 to 360.64 ms. A separate Q8 mixer experiment cut that kernel to 73.51 ms but raised the unsplit time to 1,239.35 ms, so it was dropped.
+
+At position 63,744 the two unsplit times were 1,284.44 and 1,311.58 ms. The split sum reached 1,414.47 ms, 9% above their mean. Treat the late column as approximate. Pool construction, scoring and selection together rose from 18.39 to 79.82 ms. QK, softmax and value accumulation rose from 98.71 to 117.82 ms.
+
+<details>
+<summary>All 44 Metal kernel and shape timings for the Python prompt</summary>
+
+Before and after refer to position 3,072 at `78d5139` and with the new kernels. Late uses the new kernels. The router and recurrence previously used `mm_f32` and `delta_net`. The last two columns count useful projections at position 3,072 and use the same matrix control for all projection shapes, including the float vector kernels.
+
+| Kernel and input × output width | Before ms | After ms | Late ms | After TFLOP/s | After / control |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tile_wide_q4_k 2048x12288` | 222.628 | 222.506 | 245.472 | 5.212 | 82.6% |
+| `tile_group_iq1_s 2048x512` | 141.798 | 140.160 | 149.456 | 4.413 | 69.9% |
+| `tile_group_iq2_xxs 512x2048` | 96.066 | 94.839 | 102.786 | 4.348 | 68.9% |
+| `tile_wide_q8_0 8192x260` | 81.207 | 81.633 | 89.188 | 3.206 | 50.8% |
+| `tile_wide_q4_k 4096x2048` | 76.374 | 76.362 | 84.086 | 5.062 | 80.2% |
+| `tile_wide_q5_k 2048x8192` | 51.870 | 51.813 | 57.886 | 4.974 | 78.8% |
+| `tile_wide_q4_k 256x8192` | 51.635 | 51.643 | 56.965 | 4.990 | 79.1% |
+| `tile_group_iq1_m 2048x512` | 52.140 | 51.256 | 58.134 | 4.022 | 63.7% |
+| `tile_group_iq2_xxs 2048x512` | 50.458 | 49.537 | 59.440 | 4.162 | 65.9% |
+| `qk` | 45.466 | 45.521 | 52.348 | — | — |
+| `delta_prompt` | 82.365 | 43.495 | 47.707 | — | — |
+| `attend` | 42.183 | 42.195 | 54.604 | — | — |
+| `tile_wide_q5_k 2048x512` | 36.722 | 36.703 | 40.667 | 4.388 | 69.5% |
+| `mm_router 2048x256` | 66.644 | 32.266 | 34.877 | 0.998 | 15.8% |
+| `tile_wide_q5_k 4096x2048` | 26.772 | 26.695 | 29.771 | 4.827 | 76.5% |
+| `tile_group_iq2_xs 512x2048` | 25.288 | 24.844 | 29.986 | 4.149 | 65.7% |
+| `rms` | 18.333 | 18.678 | 19.159 | — | — |
+| `combine` | 17.332 | 17.530 | 18.289 | — | — |
+| `mix_streams` | 17.344 | 17.481 | 18.416 | — | — |
+| `tile_wide_q5_k 512x2048` | 13.700 | 13.712 | 15.098 | 4.698 | 74.4% |
+| `softmax` | 10.924 | 10.991 | 10.872 | — | — |
+| `conv` | 9.812 | 9.824 | 10.339 | — | — |
+| `experts` | 9.560 | 9.666 | 10.286 | — | — |
+| `pool_keys` | 8.394 | 8.394 | 9.052 | — | — |
+| `select_pools` | 6.701 | 6.702 | 22.927 | — | — |
+| `swiglu` | 5.583 | 5.620 | 5.997 | — | — |
+| `tile_wide_bf16 2048x8192` | 4.792 | 4.783 | 5.363 | 5.388 | 85.4% |
+| `norm` | 4.534 | 4.698 | 4.934 | — | — |
+| `tile_wide_bf16 2048x512` | 3.402 | 3.403 | 3.808 | 4.733 | 75.0% |
+| `pool_matrix` | 3.258 | 3.290 | 47.836 | — | — |
+| `tile_q8_0 2048x64` | 3.240 | 3.264 | 3.559 | 1.850 | 29.3% |
+| `attention_gate` | 2.729 | 2.831 | 3.015 | — | — |
+| `plan_experts` | 2.719 | 2.717 | 2.909 | — | — |
+| `delta_prepare` | 1.913 | 1.865 | 1.981 | — | — |
+| `rope` | 1.266 | 1.296 | 1.368 | — | — |
+| `tile_wide_bf16 2048x2048` | 1.238 | 1.232 | 1.334 | 5.230 | 82.9% |
+| `tile_bf16 2048x128` | 1.196 | 1.211 | 1.340 | 3.324 | 52.7% |
+| `mm_f32 2048x1` | 0.718 | 0.731 | 0.774 | 0.172 | 2.7% |
+| `route` | 0.593 | 0.593 | 0.648 | — | — |
+| `ple_conv` | 0.532 | 0.532 | 0.549 | — | — |
+| `low_rank` | 0.422 | 0.434 | 0.456 | — | — |
+| `ple_gate` | 0.337 | 0.343 | 0.347 | — | — |
+| `embedding` | 0.239 | 0.233 | 0.249 | — | — |
+| `cache_kv` | 0.168 | 0.170 | 0.186 | — | — |
+
+</details>
 
 ## CPU generation on M4 Pro
 

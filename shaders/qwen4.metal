@@ -62,6 +62,27 @@ PROMPT(mm_q8_0, block_q8_0, 32, dequantize_q8_0, 4, float4)
 PROMPT(mm_pair_q8_0, block_q8_0, 32, dequantize_q8_0, 2, float2)
 PROMPT(mm_f32, float4x4, 16, dequantize_f32, 4, float4)
 PROMPT(mm_pair_f32, float4x4, 16, dequantize_f32, 2, float2)
+
+// Reuse four tokens across a pair of router rows. Preserve the dot and
+// reduction order of mm_f32 so that close expert scores keep their rank.
+PROJECTION(mm_router) {
+    device const float4 *wt=(device const float4 *)W(0)+row*2*512;
+    device const float4 *x=(device const float4 *)(a+p[1])+t*4*512;
+    float sums[4][2]={};
+    for(ushort k=lane*4;k<512;k+=128) {
+        for(ushort j=0;j<4;j++) {
+            float4 weights[2]={wt[k+j],wt[512+k+j]};
+            for(ushort n=0;n<4;n++) {
+                float4 v=x[512*n+k+j];
+                for(ushort m=0;m<2;m++) sums[n][m]+=dot(weights[m],v);
+            }
+        }
+    }
+    for(ushort n=0;n<4;n++) for(ushort m=0;m<2;m++) {
+        float s=simd_sum(sums[n][m]);
+        if(!lane) a[p[2]+(t*4+n)*256+row*2+m]=s;
+    }
+}
 MATRIX(mv_q4_k, block_q4_K, 256, dequantize_q4_K)
 MATRIX(mv_q5_k, block_q5_K, 256, dequantize_q5_K)
 MATRIX(mv_q8_0, block_q8_0, 32, dequantize_q8_0)
@@ -247,6 +268,35 @@ OP(delta_net) {
         if(b.snapshot && j==0) state[p[4]/4]=s;
     }
     *state=s;
+}
+
+// Four adjacent value channels share the same query, key and coefficients.
+// Fetch two positions together, then advance each state in sequence.
+OP(delta_prompt) {
+    uint r=row*4, h=r/128;
+    device float4 *state=(device float4 *)(a+p[2]+128*r)+lane;
+    float4 s[4];
+    for(ushort m=0;m<4;m++) s[m]=state[m*32];
+    for(uint j=0;j<b.count;j+=2) {
+        float4 q[2],k[2],v[2];
+        float decay[2],beta[2];
+        for(ushort u=0;u<2;u++) {
+            device float *base=a+p[0]+8192*(j+u);
+            device float4 *qk=(device float4 *)(base+(h%16)*128)+lane;
+            q[u]=qk[0];
+            k[u]=qk[512];
+            v[u]=*(device float4 *)(base+4096+r);
+            beta[u]=a[p[1]+64*(j+u)+h];
+            decay[u]=a[p[1]+64*(j+u)+32+h];
+        }
+        for(ushort u=0;u<2;u++) for(ushort m=0;m<4;m++) {
+            s[m]*=decay[u];
+            s[m]+=k[u]*((v[u][m]-simd_sum(dot(s[m],k[u])))*beta[u]);
+            float result=simd_sum(dot(s[m],q[u]));
+            if(!lane) a[p[3]+4096*(j+u)+r+m]=result;
+        }
+    }
+    for(ushort m=0;m<4;m++) state[m*32]=s[m];
 }
 
 inline float rotate(float x, float other, uint i, uint pos) {
@@ -499,15 +549,18 @@ inline void project_tile(device const T *weights, device float *a, constant uint
     // Dense groups split both axes. Expert groups split only the output
     // rows so every SIMD group can use the whole list of routed tokens.
     constexpr ushort m=routed ? 2 : 4, n=tokens/(routed ? 8 : 16);
-    constexpr ushort reads=tokens/8, stride=40;
+    // A 24-job segment stages the same rows as a 32-job segment, but
+    // skips the fourth panel of matrix products.
+    constexpr ushort staged=tokens==24 ? 32 : tokens;
+    constexpr ushort reads=staged/8, stride=40;
     ushort first_r=routed ? wave*16 : (wave%2)*32;
     ushort first_t=routed ? 0 : (wave/2)*(tokens/2);
     uint cols=p[3], rows=p[4], r0=row*64;
     uint expert=routed ? uint(a[p[5]+slots[0]]) : 0;
-    uint input=tid/(128/tokens);
+    uint input=tid/(128/staged);
     uint slot=routed ? slots[input] : 0;
     uint token=routed ? ((slot==~0u ? 0 : slot)>>p[7]) : t*tokens+input;
-    ushort col=(tid%(128/tokens))*2*reads;
+    ushort col=(tid%(128/staged))*2*reads;
     device const float *x=a+p[1]+token*cols+col;
     device const T *src=weights+(expert*rows+min(r0+tid/2,rows-1))*(cols/block);
     threadgroup half *sa=scratch, *sb=scratch+64*stride;
@@ -571,6 +624,7 @@ TILE_KERNEL(name) { \
     device const type *src=(device const type *)W(0); \
     if(slots[8]==~0u) project_tile<8,true,256>(src,a,p,group,tid,wave,slots,scratch); \
     else if(slots[16]==~0u) project_tile<16,true,256>(src,a,p,group,tid,wave,slots,scratch); \
+    else if(slots[24]==~0u) project_tile<24,true,256>(src,a,p,group,tid,wave,slots,scratch); \
     else project_tile<32,true,256>(src,a,p,group,tid,wave,slots,scratch); \
 }
 EXPERT(tile_group_iq1_s,block_iq1_s)

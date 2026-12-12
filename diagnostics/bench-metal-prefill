@@ -1,0 +1,122 @@
+#!/usr/bin/env ruby
+# Time each projection shape and each other operation on real prompt data.
+# GPUStartTime/GPUEndTime are command buffer timestamps. Check the cost of
+# splitting the graph by timing a whole buffer before and after the replay.
+require_relative '../lib/citron/metal'
+require 'digest'
+include Citron
+$stdout.sync = true
+
+def matrix_rate(path)
+  # Keep 16 independent 8x8 accumulators in registers. Each multiply-add
+  # does 2*8^3 FLOP per SIMD group. Verify the first and last group's output.
+  src = <<~MSL
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void matrix_rate(device float *a [[buffer(1)]], constant uint *p [[buffer(2)]],
+                            uint i [[thread_position_in_grid]]) {
+        simdgroup_half8x8 x[4], y[4];
+        simdgroup_float8x8 sums[16];
+        for(ushort j=0;j<4;j++) {
+            simdgroup_load(x[j],(device half *)a+64*j,8);
+            simdgroup_load(y[j],(device half *)a+256+64*j,8);
+        }
+        for(ushort j=0;j<16;j++) sums[j]=make_filled_simdgroup_matrix<float,8>(0.f);
+        for(uint k=0;k<p[0];k++)
+            for(ushort j=0;j<16;j++)
+                simdgroup_multiply_accumulate(sums[j],x[j/4],y[j%4],sums[j]);
+        for(ushort j=0;j<16;j++) simdgroup_store(sums[j],a+256+64*(i/32*16+j),8);
+    }
+  MSL
+  waves = 8192
+  dev = File.open(path,'rb') { |io| MetalDevice.open(src,io.fileno,[0,4096],1024+waves*4096) }
+  rng = Random.new(23)
+  # +/- 1/32 yields exactly representable sums over 1024 iterations.
+  signs = Array.new(512) { rng.rand(2)==1 ? 1 : -1 }
+  dev.write(0,signs.map { |s| s<0 ? 0xa800 : 0x2800 }.pack('S*'))
+  cmd = [['matrix_rate',waves,1,[1024].pack('L')]]
+  times = Array.new(11) do
+    dev.submit(cmd,0,1,false)
+    dev.wait
+  end
+  expected = Array.new(1024) do |i|
+    row,col = (i%64).divmod(8)
+    (0...8).sum { |k| signs[i/256*64+row*8+k]*signs[256+i/64%4*64+8*k+col] }
+  end
+  [0,waves-1].each do |i|
+    abort 'matrix control failed' unless dev.read(1024+4096*i,4096).unpack('e*')==expected
+  end
+  waves*16*1024*1024/times.drop(4).sort[3]/1e12
+ensure
+  dev&.close
+end
+
+def shape(cmd)
+  name,_,_,args = cmd
+  return name unless name.start_with?('tile_','mm_','mv_')
+  cols,rows = args.unpack('L*')[3,2]
+  "#{name} #{cols}x#{rows}"
+end
+
+abort 'usage: bench-metal-prefill FIRST.gguf PROMPT [BATCH] [POSITION]' unless (2..4).cover?(ARGV.size)
+path = ARGV[0]
+batch = Integer(ARGV.fetch(2,MetalGraph::DEFAULT_BATCH))
+pos = Integer(ARGV.fetch(3,4*batch))
+abort 'expected a batch divisible by 32 and a valid context range' unless batch.between?(32,1024) &&
+  batch%32==0 && pos.between?(0,65536-batch)
+begin
+  vocab = Vocab.open(path)
+  ids = Vocab.tokens(vocab,File.binread(ARGV[1]))
+  abort 'prompt too short' if ids.size<pos+batch
+  peak = matrix_rate(path)
+  puts 'FP16 input, FP32 accumulation, register control %.3f TFLOP/s' % peak
+  target = MetalTarget.new(GGUF.new(path),65536,batch,Sampling.new(temperature:0))
+  dev = target.instance_variable_get(:@device)
+  graph = target.instance_variable_get(:@graph)
+  embedding = target.instance_variable_get(:@embedding)
+  target.prefill(ids.take(pos))
+  state = target.snapshot
+  chunk = ids.slice(pos,batch)
+  target.prefill(chunk)
+  expected = Digest::SHA256.digest(target.snapshot.first)
+  ops = graph.commands(pos,batch,false)
+  groups = ops.chunk { |cmd| shape(cmd) }.to_a
+  times,work = Hash.new(0.0),Hash.new(0)
+  ops.each do |cmd|
+    next unless cmd.first.start_with?('tile_','mm_','mv_')
+    cols,rows = cmd[3].unpack('L*')[3,2]
+    slots = cmd.first.start_with?('tile_group_') ? 8 : 1
+    work[shape(cmd)] += 2*batch*cols*rows*slots
+  end
+  run = lambda do |commands|
+    dev.submit(commands,pos,batch,false)
+    dev.wait*1000
+  end
+  6.times do |i|
+    target.rewind(pos,state)
+    main,ple = embedding.tokens(chunk)
+    dev.write(graph.input*4,main)
+    dev.write(graph.ple*4,ple)
+    if i==0 || i==5
+      puts 'whole graph %.3f ms' % run.call(ops)
+    else
+      groups.each { |name,cmds| times[name] += run.call(cmds)/4 }
+    end
+    abort 'recurrent state mismatch' unless Digest::SHA256.digest(target.snapshot.first)==expected
+  end
+  total = times.values.sum
+  puts 'position %d, batch %d, split total %.3f ms, %.3f useful projection GFLOP/token' %
+       [pos,batch,total,work.values.sum.to_f/batch/1e9]
+  puts 'kernel                                  ms    share    TFLOP/s   vs control'
+  times.sort_by { |_,ms| -ms }.each do |name,ms|
+    line = '%-33s %8.3f %7.2f%%' % [name,ms,ms/total*100]
+    if work.key?(name)
+      rate = work[name]/ms/1e9
+      line += ' %10.3f %10.1f%%' % [rate,100*rate/peak]
+    end
+    puts line
+  end
+ensure
+  target&.close
+  Vocab.close(vocab) if vocab
+end

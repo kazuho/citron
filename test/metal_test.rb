@@ -54,6 +54,43 @@ class MetalTest < Minitest::Test
     dev&.close
   end
 
+  def test_prefill_router_and_recurrence
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice)
+    weight = GGUF.new(path).tensors.fetch('blk.0.ffn_gate_inp.weight')
+    dev = File.open(path,'rb') do |io|
+      MetalDevice.open(MetalGraph.source,io.fileno,[weight.offset,2048*256*4],4*1024**2)
+    end
+    rng = Random.new(5)
+    n = 12
+    dev.write(0,Array.new(n*2048) { rng.rand-0.5 }.pack('e*'))
+    args = [0,0,n*2048,2048,256,n].pack('L*')
+    scores = [['mm_f32',256],['mm_router',128]].map do |name,groups|
+      dev.write(n*2048*4,"\0"*(n*256*4))
+      dev.submit([[name,groups,n/4,args]],0,n,false)
+      dev.wait
+      dev.read(n*2048*4,n*256*4)
+    end
+    assert scores.first==scores.last,'router scores changed'
+
+    coef = n*8192
+    state = coef+n*64
+    out = state+4096*128
+    dev.write(0,Array.new(coef) { (rng.rand-0.5)*0.2 }.pack('e*'))
+    dev.write(coef*4,Array.new(n*64) { rng.rand }.pack('e*'))
+    initial = Array.new(4096*128) { rng.rand-0.5 }.pack('e*')
+    results = [['delta_net',4096],['delta_prompt',1024]].map do |name,groups|
+      dev.write(state*4,initial)
+      dev.write(out*4,"\0"*(n*4096*4))
+      dev.submit([[name,groups,1,[0,coef,state,out,0].pack('L*')]],0,n,false)
+      dev.wait
+      dev.read(state*4,initial.bytesize+n*4096*4)
+    end
+    assert results.first==results.last,'DeltaNet state or outputs changed'
+  ensure
+    dev&.close
+  end
+
   def test_dot_products
     path = ENV["CITRON_METAL_MODEL"]
     skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path && defined?(MetalDevice)
@@ -106,9 +143,8 @@ class MetalTest < Minitest::Test
           error = tiled.unpack('e*').each_with_index.map { |v,i| (reference[i%64]*scales[i/64]-v).abs }.max
           assert_operator error,:<,0.002*reference.map(&:abs).max,fmt
           if fmt.start_with?('IQ')
-            # Test scattered slot order and partially occupied 8, 16 and
-            # 32 job panels. Padded lanes must leave other rows untouched.
-            [5,13,23].each do |jobs|
+            # Exercise all panel widths with shuffled slots and padding.
+            [5,13,23,29].each do |jobs|
               slots = (0...32).to_a.shuffle(random:rng).take(jobs)
               dev.write(plan*4,[1,*slots,*([-1]*(32-jobs))].pack('L*'))
               dev.write(dst*4,"\0"*tiled.bytesize)

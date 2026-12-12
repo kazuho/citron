@@ -184,6 +184,8 @@ module Citron
         wide = @n%64==0 && rows>=256
         kernel = wide ? 'tile_wide' : 'tile'
         op("#{kernel}_#{v.type.downcase}",(rows+63)/64,@weights.fetch(key),x,dest,cols,rows,rows:@n/(wide ? 64 : 32))
+      elsif !ids && @n%4==0 && v.type=='F32' && cols==2048 && rows==256
+        op('mm_router',rows/2,@weights.fetch(key),x,dest,cols,rows,rows:@n/4)
       elsif !ids && @n==2 && !v.type.start_with?('IQ')
         # One packed weight stream for the anchor and its proposed successor.
         op("mm_pair_#{v.type.downcase}",rows,@weights.fetch(key),x,dest,cols,rows,@n,rows:1)
@@ -242,7 +244,12 @@ module Citron
       conv, core = tmp(8192), tmp(4096)
       op('conv',256,qkv,weight('ssm_conv1d.weight',[4,8192]),state,conv,@rollback,rows:1)
       op('delta_prepare',32,conv,coefficients,weight('ssm_dt.bias',[32]),weight('ssm_a',[32]))
-      op('delta_net',4096,conv,coefficients,state+8192*3,core,@rollback,rows:1)
+      # The two-token verifier saves state after the first token.
+      if @n>=4 && @n.even?
+        op('delta_prompt',1024,conv,coefficients,state+8192*3,core,rows:1)
+      else
+        op('delta_net',4096,conv,coefficients,state+8192*3,core,@rollback,rows:1)
+      end
       normalized = norm(core,'ssm_norm',128,32,gate:qkv,dest:conv)
       matrix('ssm_out',normalized,4096,2048,dest:core)
     end
