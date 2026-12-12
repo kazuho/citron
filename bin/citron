@@ -37,7 +37,10 @@ parser = OptionParser.new do |opts|
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, "Context capacity in tokens (default #{context_size})") { |n| context_size = n }
   if metal
-    opts.on('--mtp', 'Use the embedded drafter on Metal or CPU (one proposal)') { request_defaults[:mtp] = true }
+    opts.on('--mtp[=N]', Integer, 'Use the embedded drafter (default 1 proposal, CPU also supports 2)') do |n|
+      raise ArgumentError, 'expected --mtp=1 or --mtp=2' unless [nil,1,2].include?(n)
+      request_defaults[:mtp] = n==2 ? 2 : true
+    end
   else
     opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
       raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
@@ -91,6 +94,7 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
+abort '--mtp=2 requires --cpu or --cpu-threads' if request_defaults[:mtp]==2 && !generation_options[:cpu_threads]
 
 begin
   if listen

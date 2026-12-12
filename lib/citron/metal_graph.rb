@@ -25,7 +25,9 @@ module Citron
       @cpu = cpu
       raise ArgumentError, 'Metal context must be 1..65536' unless capacity.between?(1,65536)
       raise ArgumentError, 'Metal batch must be 1..1024' unless batch.between?(1,1024)
-      batch = [2,batch].max if mtp
+      raise ArgumentError, 'two proposals require CPU mode' if mtp==2 && !cpu
+      @width = mtp==2 ? 3 : mtp ? 2 : 1
+      batch = [@width,batch].max
       @model, @capacity, @batch, @mtp = model, capacity, batch, mtp
       @recurrent = model.metadata.fetch('qwen4exp.attention.recurrent_layers')
       unless @recurrent.first(40)==[1,1,1,0]*10 && (!mtp || @recurrent[40]==0) && model.metadata['qwen4exp.ple.layers']==[1]
@@ -56,14 +58,15 @@ module Citron
         # shift for the MTP hidden input a view even at chunk boundaries.
         @previous = alloc(8192)
       end
+      @draft_history = @state[40] if mtp
       @state_bytes = @cursor*4
       @hidden = alloc(batch*8192)
-      @rollback = mtp ? alloc(@rollback_bytes/4) : 0
+      @rollback = mtp ? alloc(@rollback_bytes/4*(@width-1)) : 0
       @draft_hidden = alloc(batch*8192) if mtp
       @pools = (capacity+3)/4
       @cache = @state.size.times.map { |i| [alloc(capacity*272),alloc(@pools*64)] if @recurrent[i]==0 }
       @input, @ple = alloc(batch*288), alloc(batch*288)
-      @logits = alloc(VOCAB*(mtp ? 2 : 1))
+      @logits = alloc(VOCAB*@width)
       @base = @cursor
       @peak = @base
       @schedules = {}
@@ -71,10 +74,12 @@ module Citron
       schedule(1,true)
       schedule(31,false) if batch>=32 # last width using 32 attention splits
       if mtp && cpu
-        # Share weights, recurrent history and KV across the verifier rows.
-        # Only activations need a second scratch region.
-        @second_base = @peak
-        schedule(1,true,row:1)
+        # Separate activations, shared weights and positional caches.
+        @scratch_bases = [@base]
+        @verifier_rows = (1...@width).map do |row|
+          @scratch_bases << @peak
+          schedule(1,true,row:row)
+        end
         schedule(1,true,draft:true)
       elsif mtp
         schedule(2,true)
@@ -84,8 +89,10 @@ module Citron
       @arena_bytes = @peak*4
     end
 
+    attr_reader :draft_history, :draft_hidden
+
     def cpu_mtp(device)
-      device.enable_mtp(schedule(1,true,row:1),schedule(1,true,draft:true),schedule(1,false,draft:true).size)
+      device.enable_mtp(@verifier_rows,schedule(1,true,draft:true),schedule(1,false,draft:true).size)
     end
 
     private def schedule(n, head, draft:false, skip:0, row:0)
@@ -94,7 +101,8 @@ module Citron
         # number of recorded graphs, including their packed argument strings.
         @schedules.shift if @schedules.size >= 12
         @n, @ops = n, []
-        @scratch = row.zero? ? @base : @second_base
+        @scratch = row.zero? ? @base : @scratch_bases.fetch(row)
+        @checkpoint = row+1<@width ? @rollback+row*(@rollback_bytes/4) : 0
         @residual = draft ? @draft_hidden : @hidden+row*8192
         if draft
           @prefix = 'blk.40.'
@@ -250,20 +258,20 @@ module Citron
       value = matrix('ple_value',emb,2048,2048)
       op('ple_gate',4,key,query,value)
       normalized = norm(key,'ple_norm_conv',dest:query)
-      op('ple_conv',256,@residual,key,normalized,weight('ple_conv1d.weight',[4,8192],'F16'),@history,@rollback,rows:1)
+      op('ple_conv',256,@residual,key,normalized,weight('ple_conv1d.weight',[4,8192],'F16'),@history,@checkpoint,rows:1)
     end
 
     def recurrent(x,state)
       qkv = matrix('attn_qkv_gate',x,2048,12288)
       coefficients = matrix('ssm_beta_alpha',x,2048,64)
       conv, core = tmp(8192), tmp(4096)
-      op('conv',256,qkv,weight('ssm_conv1d.weight',[4,8192]),state,conv,@rollback,rows:1)
+      op('conv',256,qkv,weight('ssm_conv1d.weight',[4,8192]),state,conv,@checkpoint,rows:1)
       op('delta_prepare',32,conv,coefficients,weight('ssm_dt.bias',[32]),weight('ssm_a',[32]))
       # The two-token verifier saves state after the first token.
       if @n>=4 && @n.even?
         op('delta_prompt',1024,conv,coefficients,state+8192*3,core,rows:1)
       else
-        op('delta_net',4096,conv,coefficients,state+8192*3,core,@rollback,rows:1)
+        op('delta_net',4096,conv,coefficients,state+8192*3,core,@checkpoint,rows:1)
       end
       normalized = norm(core,'ssm_norm',128,32,gate:qkv,dest:conv)
       matrix('ssm_out',normalized,4096,2048,dest:core)
@@ -281,7 +289,7 @@ module Citron
       v = matrix('attn_v',x,2048,512)
       op('cache_kv',32,k,v,kv)
       index_k = matrix('indexer.k_proj',x,2048,128)
-      op('pool_keys',1,index_k,weight('indexer.k_norm.weight',[128]),@state[i],keys,@rollback,rows:1)
+      op('pool_keys',1,index_k,weight('indexer.k_norm.weight',[128]),@state[i],keys,@checkpoint,rows:1)
       return if cache_only
       qg = matrix('attn_q',x,2048,8192)
       q = rope(qg,'attn_q_norm',256,16,512)
