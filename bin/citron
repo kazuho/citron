@@ -66,8 +66,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
-  opts.on('--cache-ram MIB', Integer, "Host cache payload budget in MiB (default #{metal ? 64 : 8192})") do |v|
-    raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
+  cache_help = metal ? 'Prompt cache budget in MiB, kept on disk (default 8192)' : 'Host cache payload budget in MiB (default 8192)'
+  opts.on('--cache-size MIB', '--cache-ram MIB', Integer, cache_help) do |v|
+    raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
 

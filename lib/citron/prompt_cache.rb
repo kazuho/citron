@@ -1,6 +1,30 @@
+require 'tmpdir'
 require_relative 'generation'
 
 module Citron
+  # Metal checkpoints spill to a file in TMPDIR that is unlinked as soon as
+  # it is opened: they cost disk space instead of memory, and the space is
+  # freed whenever the process exits. The page cache keeps recent ones warm.
+  class SpillFile
+    def initialize(slot_bytes)
+      path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
+      @io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
+      File.unlink(path)
+      @slot, @free, @used = slot_bytes, [], 0
+    end
+
+    def store(data)
+      raise ArgumentError, 'checkpoint larger than its slot' if data.bytesize > @slot
+      index = @free.pop || (@used += 1) - 1
+      @io.pwrite(data,index*@slot)
+      index
+    end
+
+    def load(index,bytes) = @io.pread(bytes,index*@slot)
+    def release(index) = @free << index
+    def close = @io.close
+  end
+
   # One resident sequence. The token history describes the KV actually written on
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
@@ -23,12 +47,30 @@ module Citron
     def close
       @parked.clear
       release_graph
+      @spill&.close
     end
 
     private def release_graph
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
-      @checkpoints = {}
+      self.checkpoints = {}
+    end
+
+    # Metal stores [slot, embedding history] instead of the state itself.
+    # Replacing the table returns slots that no checkpoint uses any more.
+    private def checkpoints=(table)
+      if @spill
+        live = table.values.map { |target,_| target.first }
+        @checkpoints.each_value { |target,_| @spill.release(target.first) unless live.include?(target.first) }
+      end
+      @checkpoints = table
+    end
+
+    # Position 0 has no checkpoint: nil states reset the target.
+    private def saved_state(entry)
+      target, draft = entry
+      return [target,draft] unless @spill && target
+      [[@spill.load(target.first,@target.state_bytes),target.last],draft]
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
@@ -37,10 +79,10 @@ module Citron
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
-        target_state, draft_state = @checkpoints[position]
+        target_state, draft_state = saved_state(@checkpoints[position])
         @target.rewind(position,target_state)
         @drafter&.rewind(draft_state)
-        @checkpoints.delete_if { |n,_| n > position }
+        self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
@@ -167,7 +209,7 @@ module Citron
       end
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
-        @checkpoints = {}
+        self.checkpoints = {}
       end
       position
     end
@@ -194,13 +236,21 @@ module Citron
     end
 
     def checkpoint(position)
-      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
+      kept = @checkpoints.select { |n,_| n % SPACING == 0 }
       bytes = state_bytes
-      return if bytes > @budget
-      @checkpoints.shift while !@checkpoints.empty? &&
-        (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
+      if bytes > @budget
+        self.checkpoints = kept
+        return
+      end
+      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
+      self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
-      @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+      target = @target.snapshot
+      if @metal
+        @spill ||= SpillFile.new(@target.state_bytes)
+        target = [@spill.store(target.first),target.last]
+      end
+      @checkpoints[position] = [target,@drafter&.snapshot]
     end
   end
 end
