@@ -507,21 +507,48 @@ kernel void select_pools(device float *a [[buffer(1)]], constant uint *p [[buffe
     }
     device uint *scores=(device uint *)(a+p[0])+p[2]*t;
     // Bias valid scores by one so that padding sorts below a real zero.
-    uint local[32];
-    for(uint j=0;j<32;j++) {
-        uint i=tid+j*512;
-        local[j]=i<n ? scores[i]+1 : 0;
-    }
-    threadgroup uint counts[16];
+    // The cutoff is the 512th largest biased score.
     uint cutoff=0;
-    for(int bit=30;bit>=0;bit--) {
-        uint test=cutoff|(1u<<bit), count=0;
-        for(uint j=0;j<32;j++) count+=uint(local[j]>=test);
-        count=simd_sum(count);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(!lane) counts[wave]=count;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(simd_sum(lane<16 ? counts[lane] : 0u)>=512) cutoff=test;
+    if(n<=16384) {
+        uint local[32];
+        for(uint j=0;j<32;j++) {
+            uint i=tid+j*512;
+            local[j]=i<n ? scores[i]+1 : 0;
+        }
+        threadgroup uint counts[16];
+        for(int bit=30;bit>=0;bit--) {
+            uint test=cutoff|(1u<<bit), count=0;
+            for(uint j=0;j<32;j++) count+=uint(local[j]>=test);
+            count=simd_sum(count);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if(!lane) counts[wave]=count;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if(simd_sum(lane<16 ? counts[lane] : 0u)>=512) cutoff=test;
+        }
+    } else {
+        // Contexts beyond 64K: the same cutoff from four 8-bit radix
+        // histograms, each pass reading only scores that match the prefix.
+        threadgroup atomic_uint hist[256];
+        threadgroup uint chosen[2];
+        uint prefix=0, mask=0, rank=512;
+        for(int shift=24;shift>=0;shift-=8) {
+            if(tid<256) atomic_store_explicit(&hist[tid],0u,memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for(uint j=tid;j<n;j+=512) {
+                uint v=scores[j]+1;
+                if((v&mask)==prefix) atomic_fetch_add_explicit(&hist[(v>>shift)&255],1u,memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if(!tid) {
+                uint bin=255;
+                while(rank>atomic_load_explicit(&hist[bin],memory_order_relaxed))
+                    rank-=atomic_load_explicit(&hist[bin--],memory_order_relaxed);
+                chosen[0]=bin; chosen[1]=rank;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix|=chosen[0]<<shift; mask|=255u<<shift; rank=chosen[1];
+        }
+        cutoff=prefix;
     }
     if(wave) return;
     uint filled=0;

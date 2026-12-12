@@ -1,5 +1,6 @@
 ENV["CITRON_METAL_MODEL"] ||= ARGV.shift if ARGV.first&.end_with?(".gguf")
 require 'minitest/autorun'
+require 'tempfile'
 require_relative '../lib/citron/metal_graph'
 
 class MetalTest < Minitest::Test
@@ -52,6 +53,31 @@ class MetalTest < Minitest::Test
     assert_operator error,:<,0.00001
   ensure
     dev&.close
+  end
+
+  def test_pool_selection
+    skip unless defined?(MetalDevice)
+    # Up to 16,384 pools the kernel searches registers; beyond 64K
+    # positions it switches to radix histograms. Both must select the
+    # higher scores in pool order, then the earliest ties.
+    rng = Random.new(11)
+    Tempfile.create('metal-pools') do |f|
+      f.write("\0"*4096)
+      f.flush
+      [9000,16384,16385,65536].each do |pools|
+        dev = File.open(f.path,'rb') { |io| MetalDevice.open(MetalGraph.source,io.fileno,[0,4096],(pools+1024)*4) }
+        scores = Array.new(pools) { |i| i%7==0 ? rng.rand(0..3).to_f : rng.rand(0..40)*0.25 }.pack('e*').unpack('e*')
+        cutoff = scores.sort.reverse[511]
+        above = scores.each_index.select { |i| scores[i]>cutoff }
+        ties = scores.each_index.select { |i| scores[i]==cutoff }.first(512-above.size)
+        dev.write(0,scores.pack('e*'))
+        dev.submit([['select_pools',1,1,[0,pools,0].pack('L*')]],pools*4-1,1,false)
+        dev.wait
+        assert_equal above+ties+[pools],dev.read(pools*4,513*4).unpack('L*'),"#{pools} pools"
+      ensure
+        dev&.close
+      end
+    end
   end
 
   def test_prefill_router_and_recurrence

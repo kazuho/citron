@@ -24,7 +24,7 @@ module Citron
     # cpu_decode: Metal prefills and the CPU decodes in the same memory.
     def initialize(model, capacity, batch, mtp:false, cpu:false, cpu_decode:false)
       @cpu = cpu
-      raise ArgumentError, 'Metal context must be 1..65536' unless capacity.between?(1,65536)
+      raise ArgumentError, 'Metal context must be 1..262144' unless capacity.between?(1,262144)
       raise ArgumentError, 'Metal batch must be 1..1024' unless batch.between?(1,1024)
       batch = [2,batch].max if mtp
       @model, @capacity, @batch, @mtp = model, capacity, batch, mtp

@@ -146,15 +146,14 @@ static void route(float *x, float *ids, float *prob) {
 // Scores are non-negative, so their bit patterns order like the values.
 // Find the 512th largest pattern from an 11-bit histogram, then refine only
 // the scores in its bin. Emit the larger scores, then the earliest ties,
-// each in index order. At most 16,384 pools (65,536 positions).
-static void select_pools(const float *scores, uint32_t *ids, int n) {
+// each in index order. cand holds n entries of scratch.
+static void select_pools(const float *scores, uint32_t *ids, int n, uint32_t *cand) {
     if (n <= 512) {
         for (int i = 0; i <= n; i++)
             ids[i] = i;
         return;
     }
     const uint32_t *bits = (const uint32_t *)scores;
-    uint32_t cand[16384];
     int counts[2048] = {0}, rank = 512;
     for (int i = 0; i < n; i++)
         counts[bits[i] >> 21]++;

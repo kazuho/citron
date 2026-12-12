@@ -80,6 +80,7 @@ struct CPU {
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
     int shared_memory; // Weights and arena belong to a Metal device.
+    uint32_t *pool_scratch; // Candidate scores for pool selection.
 };
 
 static void check(int ok) {
@@ -834,7 +835,7 @@ static void execute(CPU *d, int id) {
                 break;
             case OP_select_pools:
                 if (!id)
-                    select_pools(A(0), (uint32_t *)A(1), pools);
+                    select_pools(A(0), (uint32_t *)A(1), pools, d->pool_scratch);
                 break;
             case OP_qk:
                 if (pairs) {
@@ -968,6 +969,7 @@ static void release(void *ptr) {
                 fprintf(stderr, "cpu %-15s %7.1f us %7.1f wait\n",
                         i == OP_route && d->schedule != SERIAL ? "expert_block" : names[i],
                         d->elapsed[i] / 1e3 / d->steps, d->waited[i] / 1e3 / d->steps);
+    free(d->pool_scratch);
     free(d->trace);
     free(d->workers);
     free(d->verify);
@@ -1083,12 +1085,13 @@ static CPU *new_device(VALUE klass, VALUE *self, VALUE cap, VALUE threads, VALUE
     d->cap = NUM2INT(cap);
     d->total = RARRAY_LEN(commands);
     d->prompt = NUM2INT(prefix);
-    check(d->nt >= 1 && d->nt <= 64 && d->cap >= 1 && d->cap <= 65536 && d->prompt >= 0 && d->prompt < d->total);
+    check(d->nt >= 1 && d->nt <= 64 && d->cap >= 1 && d->cap <= 262144 && d->prompt >= 0 && d->prompt < d->total);
     int perf = performance_cores();
     d->primary = d->nt < perf ? d->nt : perf;
     d->workers = calloc(d->nt, sizeof(Worker));
     d->active = d->cmd = calloc(d->total, sizeof(Command));
-    if (!d->workers || !d->cmd)
+    d->pool_scratch = malloc((d->cap + 3) / 4 * sizeof(uint32_t));
+    if (!d->workers || !d->cmd || !d->pool_scratch)
         rb_memerror();
     const char *schedule = getenv("CITRON_CPU_FFN");
     if (schedule)

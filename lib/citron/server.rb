@@ -88,7 +88,7 @@ module Citron
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil, mtp: false, cpu_threads: nil, cpu_attention: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
-        raise ArgumentError, 'Metal context must be 1..65536' unless context_size.between?(1,65536)
+        raise ArgumentError, 'Metal context must be 1..262144' unless context_size.between?(1,262144)
         raise ArgumentError, 'Metal supports one active session' if cache_sessions && cache_sessions!=1
         raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
         cache_sessions = 1

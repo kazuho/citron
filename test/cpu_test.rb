@@ -122,7 +122,7 @@ class CPUDeviceTest < Minitest::Test
     # Long contexts with many ties at the cutoff: higher scores in pool
     # order, then the earliest ties.
     rng = Random.new(5)
-    [600,4097,16384].each do |pools|
+    [600,4097,16384,65536].each do |pools|
       [->(_) { rng.rand(0..40)*0.25 }, ->(_) { rng.rand*8 }, ->(i) { i%3==0 ? 0.0 : rng.rand(0..3).to_f }].each do |gen|
         scores = Array.new(pools) { |i| gen.(i) }.pack('e*').unpack('e*')
         cutoff = scores.sort.reverse[511]
