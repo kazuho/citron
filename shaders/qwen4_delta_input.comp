@@ -16,14 +16,14 @@ layout(push_constant) uniform Params {
 // Per-row strides of conv, alpha/beta and coefficients follow from the
 // layout: conv rows are 128*(2kh+vh) channels, coefficient rows 4*vh.
 shared float qk[8][256];
-shared float squares[2][64];
+shared float squares[8][2][64];
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 float sigmoid(float x) { return 1.0/(1.0+exp(-x)); }
 float silu(float x) { return x*sigmoid(x); }
 
 // sum64's QWEN4 tree: pair lanes 32 apart, then halve within 32 lanes.
-float tree64(uint half_index, uint lane) {
-    float x=squares[half_index][lane%32]+squares[half_index][32+lane%32];
+float tree64(uint r, uint half_index, uint lane) {
+    float x=squares[r][half_index][lane%32]+squares[r][half_index][32+lane%32];
     x+=subgroupShuffleXor(x,16);
     x+=subgroupShuffleXor(x,8);
     x+=subgroupShuffleXor(x,4);
@@ -44,10 +44,9 @@ void main() {
         float val=x*f3;
         val+=h0*f0; val+=h1*f1; val+=h2*f2;
         h0=h1; h1=h2; h2=x;
-        if(r+1<p.rows) {
-            uint s=p.saved+r*p.saved_stride+3*idx;
-            w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
-        }
+        // History after each row, for commit of any accepted prefix.
+        uint s=p.saved+r*p.saved_stride+3*idx;
+        w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
         float y=silu(val);
         w[p.conv+r*channels+idx]=floatBitsToUint(y);
         if(g<p.kh) qk[r][t]=y;
@@ -56,32 +55,31 @@ void main() {
     if(g>=p.kh) return;
     memoryBarrierBuffer();
     barrier();
-    // op 33 for the value heads h = g, g+kh, ... sharing this key head.
-    for(uint r=0;r<p.rows;r++) {
-        if(t<64) {
-            // op 33's loop, reading the convolution output back.
-            uint q=p.conv+r*channels+g*128, k=q+p.kh*128;
-            float qs=0, ks=0;
-            for(uint c=t;c<128;c+=64) {
-                float x=readf(q+c), y=readf(k+c);
-                qs+=x*x; ks+=y*y;
-            }
-            squares[0][t]=qs; squares[1][t]=ks;
+    // op 33 for the value heads h = g, g+kh, ... sharing this key head,
+    // for all rows at once: 64 partial sums per row, then one 32-lane
+    // group per row reduces them in sum64's order.
+    for(uint r=t/64;r<p.rows;r+=4) {
+        // op 33's loop, reading the convolution output back.
+        uint i=t%64, q=p.conv+r*channels+g*128, k=q+p.kh*128;
+        float qs=0, ks=0;
+        for(uint c=i;c<128;c+=64) {
+            float x=readf(q+c), y=readf(k+c);
+            qs+=x*x; ks+=y*y;
         }
-        barrier();
-        if(t<64) {
-            float qs=tree64(0,t), ks=tree64(1,t);
-            float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
-            float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
-            for(uint h=g;h<p.vh;h+=p.kh) if(t==0) {
-                uint row=r*p.vh+h, dst=p.coefficients+4*row;
-                float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
-                w[dst]=floatBitsToUint(qscale);
-                w[dst+1]=floatBitsToUint(kscale);
-                w[dst+2]=floatBitsToUint(exp(readf(p.ssm_a+h)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
-                w[dst+3]=floatBitsToUint(sigmoid(readf(p.beta+r*2*p.vh+h)));
-            }
-        }
-        barrier();
+        squares[r][0][i]=qs; squares[r][1][i]=ks;
+    }
+    barrier();
+    uint r=t/32, lane=t%32;
+    if(r>=p.rows) return;
+    float qs=tree64(r,0,lane), ks=tree64(r,1,lane);
+    float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
+    float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
+    for(uint h=g;h<p.vh;h+=p.kh) if(lane==0) {
+        uint row=r*p.vh+h, dst=p.coefficients+4*row;
+        float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
+        w[dst]=floatBitsToUint(qscale);
+        w[dst+1]=floatBitsToUint(kscale);
+        w[dst+2]=floatBitsToUint(exp(readf(p.ssm_a+h)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
+        w[dst+3]=floatBitsToUint(sigmoid(readf(p.beta+r*2*p.vh+h)));
     }
 }

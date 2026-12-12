@@ -3,9 +3,12 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved; } p;
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position; } p;
 uint lane=gl_LocalInvocationIndex;
 shared vec2 scratch[64];
+#ifdef VERIFY_ROWS
+shared vec2 outputs[8][64];
+#endif
 #define SUM64_TYPE vec2
 #define QWEN4
 #include "wave_sum64.glsl"
@@ -14,16 +17,25 @@ vec2 load_pair(uint addr,uint stride) { return uintBitsToFloat(uvec2(w[addr],w[a
 // Each lane carries two elements from each of two adjacent state columns.
 // Both columns reuse the key, query and coefficients across the whole batch.
 // Keep the scalar contraction points and the same 64-lane reduction order.
+// VERIFY_ROWS: verification rows leave the state unchanged. COMMIT: apply
+// the first p.batch rows of the kept verification inputs to the state.
 void main() {
     uint row=gl_WorkGroupID.x*2,head=row/128,state=p.state+row*128+lane;
     precise vec2 s0=load_pair(state,128),s1=load_pair(state+64,128);
     // The scheduler pads a short batch by repeating its final position.
+#ifdef COMMIT
+    uint valid=p.batch;
+#else
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
+#endif
     // Issue independent reads for eight positions before advancing the state.
     const uint CHUNK=8;
     for(uint group=0;group<valid;group+=CHUNK) {
         vec4 key_query[CHUNK], coeff[CHUNK];
         vec2 values[CHUNK];
+#ifdef VERIFY_ROWS
+        vec2 partial[CHUNK];
+#endif
         [[unroll]] for(uint u=0;u<CHUNK;u++) {
             uint t=min(valid-1,group+u);
             uint base=p.x+t*128*(2*p.kh+p.vh),q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
@@ -42,13 +54,13 @@ void main() {
             vec2 err=(values[u]-sum64(pred))*beta;
             s0=fma(err*key.x,vec2(ks),d0);
             s1=fma(err*key.y,vec2(ks),d1);
-#ifdef SAVE_PREFIX
-            if(group+u+1<p.batch) {
-                uint at=p.saved+((group+u)*p.vh*128+row)*128+lane;
-                w[at]=floatBitsToUint(s0.x); w[at+128]=floatBitsToUint(s0.y);
-                w[at+64]=floatBitsToUint(s1.x); w[at+192]=floatBitsToUint(s1.y);
-            }
-#endif
+#ifdef VERIFY_ROWS
+            // The output does not feed the state: reduce all rows together
+            // after the loop, with sum64's tree.
+            precise vec2 outval=s0*query.x*qs;
+            outval=fma(s1*query.y,vec2(qs),outval);
+            partial[u]=outval;
+#elif !defined(COMMIT)
             precise vec2 outval=s0*query.x*qs;
             outval=fma(s1*query.y,vec2(qs),outval);
             vec2 total=sum64(outval);
@@ -56,8 +68,36 @@ void main() {
                 uint at=p.result+(group+u)*128*p.vh+row;
                 w[at]=floatBitsToUint(total.x); w[at+1]=floatBitsToUint(total.y);
             }
+#endif
         }
+#ifdef VERIFY_ROWS
+        uint rows=min(CHUNK,valid-group);
+        vec2 totals[CHUNK];
+        if(gl_SubgroupSize==32) {
+            [[unroll]] for(uint u=0;u<CHUNK;u++) if(u<rows) outputs[u][lane]=partial[u];
+            barrier();
+            [[unroll]] for(uint u=0;u<CHUNK;u++) if(u<rows) totals[u]=outputs[u][lane%32]+outputs[u][32+lane%32];
+            barrier();
+        } else {
+            [[unroll]] for(uint u=0;u<CHUNK;u++) totals[u]=partial[u]+subgroupShuffleXor(partial[u],32);
+        }
+        [[unroll]] for(uint u=0;u<CHUNK;u++) {
+            if(u>=rows) break;
+            vec2 x=totals[u];
+            x+=subgroupShuffleXor(x,16);
+            x+=subgroupShuffleXor(x,8);
+            x+=subgroupShuffleXor(x,4);
+            x+=subgroupShuffleXor(x,2);
+            x+=subgroupShuffleXor(x,1);
+            if(lane==0) {
+                uint at=p.result+(group+u)*128*p.vh+row;
+                w[at]=floatBitsToUint(x.x); w[at+1]=floatBitsToUint(x.y);
+            }
+        }
+#endif
     }
+#ifndef VERIFY_ROWS
     w[state]=floatBitsToUint(s0.x); w[state+128]=floatBitsToUint(s0.y);
     w[state+64]=floatBitsToUint(s1.x); w[state+192]=floatBitsToUint(s1.y);
+#endif
 }
