@@ -1,3 +1,5 @@
+**MacOS port is available in the [macOS](https://github.com/kazuho/citron/tree/macOS#readme) branch.**
+
 # Citron
 
 Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
