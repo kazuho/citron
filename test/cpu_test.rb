@@ -9,6 +9,10 @@ class CPUDeviceTest < Minitest::Test
     skip 'requires the Apple silicon CPU backend' unless defined?(CPUDevice)
   end
 
+  def test_performance_cores
+    assert_operator CPUDevice.performance_cores,:>,0
+  end
+
   def test_parallel_rows_and_head
     # 260 rows split unevenly over the workers. Include the single-row
     # projection used by the shared expert, which has no four-row panel.
@@ -53,18 +57,86 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_grouped_attention
+    # Compare the original pair traversal and the blocked one, including
+    # partial pools, a sparse selection, and uneven worker assignments.
+    cap = 2100
+    q,selected,kv = 0,4096,8192
+    logits = kv+cap*272
+    out = logits+16*2056
+    commands = [['qk',514,1,[q,selected,kv,logits].pack('L*')],
+                ['softmax',16,1,[logits].pack('L*')],
+                ['attend',512,1,[logits,selected,kv,out,32].pack('L*')]]
+    random = Random.new(7)
+    # Half scale and 32 signed bytes per block.
+    bytes = Array.new(cap*32) { [random.rand(0x1900..0x2300)].pack('S')+random.bytes(32) }.join
+    Tempfile.create('cpu-attention') do |f|
+      f.write('test')
+      f.flush
+      [1,5,8].each do |threads|
+        dev = CPUDevice.open(f.fileno,[0,4],(out+4096)*4,cap,threads,commands,0)
+        dev.write(q*4,Array.new(4096) { random.rand*2-1 }.pack('e*'))
+        dev.write(kv*4,bytes)
+        [63,64,65,130,2048,2099].each do |n|
+          pools = (0...n/4).to_a.shuffle(random:random).take(512)
+          dev.write(selected*4,(pools+[n/4]).pack('L*'))
+          pair,group,sdot = [:pair,:group,:sdot].map do |mode|
+            dev.attention_mode = mode
+            dev.write(logits*4,"\0"*((out+4096-logits)*4))
+            dev.run(n-1,true)
+            dev.read(out*4,4096*4)
+          end
+          assert pair==group,"attention differs at #{n} positions on #{threads} workers"
+          diff = group.unpack('e*').zip(sdot.unpack('e*')).map { |a,b| (a-b).abs }.max
+          assert_operator diff,:<,0.002
+          assert_equal group,sdot if n<64
+        end
+        # With power-of-two scales, integer queries and keys, the two
+        # traversals should agree exactly. Include a zero query block.
+        query = Array.new(128) { [127]+Array.new(31) { random.rand(-127..127) } }
+        query[0].fill(0)
+        dev.write(q*4,query.flatten.map { |x| x/128.0 }.pack('e*'))
+        dev.write(kv*4,Array.new(130*32) { [0x2000].pack('S')+random.bytes(32) }.join)
+        dev.write(selected*4,(0..32).to_a.pack('L*'))
+        group,sdot = [:group,:sdot].map do |mode|
+          dev.attention_mode = mode
+          dev.run(129,true)
+          dev.read(out*4,4096*4)
+        end
+        assert group==sdot
+      ensure
+        dev&.close
+      end
+    end
+  end
+
   def test_checkpoint_and_rewind
     path = ENV['CITRON_METAL_MODEL']
     skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path
     target = MetalTarget.new(GGUF.new(path),128,1,Sampling.new(temperature:0),cpu_threads:8)
     target.prefill([123,234,345])
     saved = target.snapshot
+    device = target.instance_variable_get(:@device)
+    device.ffn_schedule = 'serial'
     target.prefill([456,567])
     expected = target.step(678)
+    %w[serial static dynamic rejoin].each do |schedule|
+      target.rewind(3,saved)
+      device.ffn_schedule = schedule
+      target.step(456)
+      target.step(567)
+      assert_equal expected,target.step(678),schedule
+      assert_operator device.ffn_ns,:>,0
+    end
+    # Replays must leave the recurrent state, KV cache and predictions intact.
+    following = target.step(789)
     target.rewind(3,saved)
-    target.step(456)
-    target.step(567)
+    device.trace_reset
+    target.prefill([456,567])
     assert_equal expected,target.step(678)
+    assert_equal 1_793_867_776,device.trace_data.sum(&:last)
+    %i[empty pack scan stream flat_dense flat_iq hot_iq tiled_iq].each { |probe| device.probe(probe) }
+    assert_equal following,target.step(789)
   ensure
     target&.close
   end

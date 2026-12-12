@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
 #include <math.h>
 #include "neon/decode.h"
 
@@ -13,10 +14,17 @@
 // the Metal graph. Only the last few instructions depend on requesting logits.
 #define OPS(X)                                                                                                         \
     X(mv_q4_k)                                                                                                         \
-    X(mv_q5_k) X(mv_q8_0) X(mv_bf16) X(mv_f32) X(mv_iq1_s) X(mv_iq1_m) X(mv_iq2_xs) X(mv_iq2_xxs) X(embedding) X(rms)  \
-        X(norm) X(low_rank) X(mix_streams) X(combine) X(route) X(swiglu) X(experts) X(ple_gate) X(ple_conv) X(conv)    \
-            X(delta_prepare) X(delta_net) X(rope) X(cache_kv) X(pool_keys) X(pool_scores) X(select_pools) X(qk)        \
-                X(softmax) X(attend) X(attention_gate)
+    X(mv_q5_k)                                                                                                         \
+    X(mv_q8_0)                                                                                                         \
+    X(mv_bf16)                                                                                                         \
+    X(mv_f32)                                                                                                          \
+    X(mv_iq1_s)                                                                                                        \
+    X(mv_iq1_m)                                                                                                        \
+    X(mv_iq2_xs)                                                                                                       \
+    X(mv_iq2_xxs)                                                                                                      \
+    X(embedding) X(rms) X(norm) X(low_rank) X(mix_streams) X(combine) X(route) X(swiglu) X(experts) X(ple_gate)        \
+        X(ple_conv) X(conv) X(delta_prepare) X(delta_net) X(rope) X(cache_kv) X(pool_keys) X(pool_scores)              \
+            X(select_pools) X(qk) X(softmax) X(attend) X(attention_gate)
 #define TAG(x) OP_##x,
 #define NAME(x) #x,
 enum Op { OPS(TAG) OP_COUNT };
@@ -25,7 +33,12 @@ typedef struct {
     enum Op op;
     uint32_t p[8];
     size_t stride;
+    int split; // Start of a validated, independent pair of expert branches.
 } Command;
+typedef struct {
+    uint64_t elapsed, wait;
+    uint8_t ids[8];
+} Trace;
 typedef struct CPU CPU;
 typedef struct {
     CPU *cpu;
@@ -39,13 +52,23 @@ struct CPU {
     unsigned generation;
     pthread_mutex_t lock;
     pthread_cond_t start, finish;
-    Worker workers[16];
+    Worker *workers;
+    int primary;
     Command *cmd;
     int prompt, total, end, pos;
     float cs[2][64];
     int8x8_t iq1[4096], iq2[128];
     atomic_uint arrived;
+    atomic_uint routed, next, shared;
+    pthread_cond_t branch;
+
+    enum { SERIAL, STATIC, DYNAMIC, REJOIN, HELPERS } schedule;
+    enum { GROUPED_QK, PAIR_QK, SDOT_QK } attention;
     int profile, steps;
+    uint64_t ffn_ns;
+    int measure, split_layers;
+    Trace *trace;
+    enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
 };
 
@@ -228,6 +251,9 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
         A(2, d->cap * 272);
         A(3, 16 * 2056);
         break;
+    case OP_softmax:
+        A(0, 16 * 2056);
+        break;
     case OP_attend:
         A(0, 16 * 2056);
         A(1, 513);
@@ -246,9 +272,15 @@ static void compile(CPU *d, Command *c, VALUE cmd, void *tmp) {
 #undef W
 }
 
+#include "cpu_probe.h"
+
 // Dense projections split four-row panels. Routed projections split the
 // eight real expert slices without copying or expanding the experts.
 static void projection(CPU *d, const Command *c, int id, int nt) {
+    if (d->probe) {
+        probe_projection(d, c, id, nt);
+        return;
+    }
     const uint32_t *p = c->p;
     int cols = p[3], rows = p[4], slots = p[5], nb = cols / 256;
     const char *w = (const char *)(d->w + p[0]);
@@ -260,7 +292,9 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         uint16_t bf[8192];
     } input;
     if (slots == 8) {
-        int first = id * (rows * 8) / nt, last = (id + 1) * (rows * 8) / nt;
+        // Keep gate, up and SwiGLU on the same four-row boundaries.
+        int groups = rows * slots / 4;
+        int first = groups * id / nt * 4, last = groups * (id + 1) / nt * 4;
         if (p[7] == 1)
             pack_k(x, input.k, nb);
         for (int r = first; r < last;) {
@@ -324,22 +358,218 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
     }
 }
 
-static void execute(CPU *d, int id) {
-    int nt = d->nt, pos = d->pos, pools = (pos + 1) / 4;
-    unsigned target = 0;
-    int profile = d->profile && !id && d->end == d->total;
-    if (profile)
-        d->steps++;
-    uint64_t t = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+static void swiglu(CPU *d, const Command *c, int id, int nt) {
+    float *gate = d->a + c->p[0], *up = d->a + c->p[1];
+    int groups = c->p[2] / 4;
+    for (int i = groups * id / nt * 4; i < groups * (id + 1) / nt * 4; i += 4) {
+        float32x4_t v = vld1q_f32(gate + i);
+        vst1q_f32(gate + i, v * sigmoid4(v) * vld1q_f32(up + i));
+    }
+}
+
+// Command offsets from route through the merge. For the fused path the
+// routed and shared branches must read the same x and have disjoint scratch.
+enum { ROUTED_GATE = 1, ROUTED_DOWN = 4, SHARED_GATE = 5, SHARED_DOWN = 8, SHARED_COEFF = 9, MERGE = 10 };
+
+static int split_candidate(const Command *c) {
+    if (c->op != OP_route || c[MERGE].op != OP_experts || c[SHARED_COEFF].op != OP_mv_f32 ||
+        c[SHARED_COEFF].p[4] != 1 || c[SHARED_COEFF].p[3] != 2048)
+        return 0;
+    const uint32_t *merge = c[MERGE].p;
+    if (merge[0] != c[ROUTED_DOWN].p[2] || merge[1] != c->p[2] || merge[2] != c[SHARED_DOWN].p[2] ||
+        merge[3] != c[SHARED_COEFF].p[2])
+        return 0;
+    size_t x = c[SHARED_COEFF].p[1], cursor = c->p[0];
+    if (x + 2048 > cursor || c->p[1] != cursor + 256 || c->p[2] != cursor + 264)
+        return 0;
+    cursor += 272;
+    for (int j = ROUTED_GATE; j <= SHARED_GATE; j += 4) {
+        const Command *gate = c + j, *up = c + j + 1, *act = c + j + 2, *down = c + j + 3;
+        int routed = j == ROUTED_GATE;
+        int width = routed ? 4096 : 512;
+        if (act->op != OP_swiglu || act->p[2] != width || act->p[0] != gate->p[2] || act->p[1] != up->p[2] ||
+            down->p[1] != act->p[0])
+            return 0;
+        for (int k = 0; k < 4; k++) {
+            if (k == 2)
+                continue;
+            const Command *m = c + j + k;
+            if (routed ? (m->op < OP_mv_iq1_s || m->op > OP_mv_iq2_xxs || m->p[6] != c->p[1]) : m->op != OP_mv_q5_k)
+                return 0;
+            if (m->p[3] != (k == 3 ? 512 : 2048) || m->p[4] != (k == 3 ? 2048 : 512) || (k != 3 && m->p[1] != x) ||
+                m->p[2] != cursor)
+                return 0;
+            cursor += m->p[4] * m->p[5];
+        }
+    }
+    return cursor == merge[3];
+}
+
+static void branch_input(CPU *d, const Command *gate, int id, int nt) {
+    // Each worker owns matching rows through the activation.
+    projection(d, gate, id, nt);
+    projection(d, gate + 1, id, nt);
+    if (!d->probe)
+        swiglu(d, gate + 2, id, nt);
+}
+
+static void wait_routed(CPU *d, unsigned target) {
+    while (atomic_load_explicit(&d->routed, memory_order_acquire) < target)
+        __asm__ volatile("yield");
+}
+
+// Above the performance-core count, additional workers sleep between
+// shared experts. They participate in two local barriers per layer and
+// never hold up the main team on attention or dense projections.
+static void shared_workers(CPU *d, int id, int count) {
+    unsigned base = 0, ready = 1;
     for (int step = 0; step < d->end; step++) {
         const Command *c = d->cmd + step;
+        if (!c->split)
+            continue;
+        pthread_mutex_lock(&d->lock);
+        while (atomic_load_explicit(&d->routed, memory_order_acquire) < ready)
+            pthread_cond_wait(&d->branch, &d->lock);
+        pthread_mutex_unlock(&d->lock);
+        branch_input(d, c + SHARED_GATE, id, count);
+        atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
+        while (atomic_load_explicit(&d->shared, memory_order_acquire) < base + count)
+            __asm__ volatile("yield");
+        projection(d, c + SHARED_DOWN, id, count);
+        if (!id)
+            projection(d, c + SHARED_COEFF, 0, 1);
+        atomic_fetch_add_explicit(&d->shared, 1, memory_order_acq_rel);
+        base += 2 * count;
+        ready += d->primary + 2;
+    }
+}
+
+static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned layer) {
+    int helpers = d->schedule == HELPERS;
+    int routed = helpers ? nt : nt - 1;
+    unsigned base = layer * (routed + 1 + helpers);
+    if (id == routed) {
+        branch_input(d, c + SHARED_GATE, 0, 1);
+        projection(d, c + SHARED_DOWN, 0, 1);
+        projection(d, c + SHARED_COEFF, 0, 1);
+        if (d->schedule == STATIC)
+            return;
+    } else {
+        // One publication of selected IDs, then one arrival per routed
+        // worker after SwiGLU. The outer barrier joins both branches.
+        if (!id) {
+            if (d->schedule == DYNAMIC)
+                atomic_store_explicit(&d->next, routed, memory_order_relaxed);
+            if (helpers) {
+                // Shared weights can be read before expert IDs are known.
+                pthread_mutex_lock(&d->lock);
+                atomic_store_explicit(&d->routed, base + 1, memory_order_release);
+                pthread_cond_broadcast(&d->branch);
+                pthread_mutex_unlock(&d->lock);
+            }
+            if (!d->probe)
+                route(d->a + c->p[0], d->a + c->p[1], d->a + c->p[2]);
+            atomic_store_explicit(&d->routed, base + 1 + helpers, memory_order_release);
+        } else
+            wait_routed(d, base + 1 + helpers);
+        branch_input(d, c + ROUTED_GATE, id, routed);
+    }
+    // With eight routed workers each owns a complete expert from gate
+    // through down, so no other worker needs to read its activations.
+    if (!(helpers && routed == 8)) {
+        if (id < routed)
+            atomic_fetch_add_explicit(&d->routed, 1, memory_order_acq_rel);
+        wait_routed(d, base + routed + 1 + helpers);
+    }
+    if (d->schedule == DYNAMIC) {
+        // One initial chunk per routed worker. The shared worker can
+        // take any remaining 512-row chunks as soon as it finishes.
+        if (id < routed)
+            projection(d, c + ROUTED_DOWN, id, 32);
+        unsigned chunk;
+        while ((chunk = atomic_fetch_add_explicit(&d->next, 1, memory_order_relaxed)) < 32)
+            projection(d, c + ROUTED_DOWN, chunk, 32);
+    } else {
+        projection(d, c + ROUTED_DOWN, id, d->schedule == STATIC ? routed : nt);
+        if (helpers && !id) {
+            unsigned target = (layer + 1) * 2 * (d->nt - nt);
+            while (atomic_load_explicit(&d->shared, memory_order_acquire) < target)
+                __asm__ volatile("yield");
+        }
+    }
+}
+
+static void execute(CPU *d, int id) {
+    int nt = d->nt, pos = d->pos, pools = (pos + 1) / 4;
+    if (d->probe == STREAM) {
+        size_t bytes = (512UL << 20) / nt / 64 * 64;
+        stream_bytes((const char *)d->w + bytes * id, bytes);
+        return;
+    }
+    if (d->probe == TILED_IQ || d->probe == HOT_IQ) {
+        for (int i = 0; i < d->end; i++) {
+            const Command *c = d->cmd + i;
+            if (c->op >= OP_mv_iq1_s && c->op <= OP_mv_iq2_xxs)
+                probe_iq(d, c, id);
+        }
+        return;
+    }
+    if (d->probe == FLAT_DENSE || d->probe == FLAT_IQ) {
+        // Same rows as the serial-branch schedule. Remove all per-matrix
+        // barriers and measure one uninterrupted scan per worker.
+        for (int step = 0; step < d->end; step++) {
+            Command *c = d->cmd + step;
+            if (c->op <= OP_mv_iq2_xxs && (c->p[5] == 8) == (d->probe == FLAT_IQ))
+                probe_projection(d, c, id, nt);
+        }
+        return;
+    }
+    if (d->schedule == HELPERS) {
+        nt = d->primary;
+        if (id >= nt) {
+            shared_workers(d, id - nt, d->nt - nt);
+            return;
+        }
+    }
+    unsigned target = 0, layer = 0;
+    int visible = pos < 2051 ? pos + 1 : 2048 + (pos + 1) % 4;
+    int pairs = d->attention == PAIR_QK || visible < 64;
+    int profile = d->profile && !d->probe && !id && d->end == d->total;
+    if (profile)
+        d->steps++;
+    uint64_t begin = 0;
+    // Charge late worker wakeup to dispatch instead of the first kernel.
+    if (d->trace && d->end == d->total) {
+        target = nt;
+        atomic_fetch_add_explicit(&d->arrived, 1, memory_order_acq_rel);
+        while (atomic_load_explicit(&d->arrived, memory_order_acquire) < target)
+            __asm__ volatile("yield");
+    }
+    int measure = d->measure && !id && !d->trace;
+    if (measure)
+        d->ffn_ns = 0;
+    Trace *trace = !id && d->end == d->total ? d->trace : NULL;
+    uint64_t t = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    for (int step = 0; step < d->end; step++) {
+        Command *c = d->cmd + step;
         const uint32_t *p = c->p;
 #define A(i) (d->a + p[i])
 #define W(i) (d->w + p[i])
 #define EACH(i, count) for (int i = (int)(count) * id / nt; i < (int)(count) * (id + 1) / nt; i++)
 #define VECTORS(i, count) for (int i = (int)(count) / 4 * id / nt * 4; i < (int)(count) / 4 * (id + 1) / nt * 4; i += 4)
-        if (c->op <= OP_mv_iq2_xxs)
+        if (measure && c->op == OP_route)
+            begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (measure && begin && c->op == OP_experts) {
+            d->ffn_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - begin;
+            begin = 0;
+        }
+        if (c->split && d->schedule != SERIAL) {
+            split_experts(d, c, id, nt, layer++);
+            step += MERGE - 1;
+        } else if (c->op <= OP_mv_iq2_xxs)
             projection(d, c, id, nt);
+        else if (d->probe)
+            continue;
         else
             switch (c->op) {
             case OP_embedding:
@@ -376,10 +606,7 @@ static void execute(CPU *d, int id) {
                     route(A(0), A(1), A(2));
                 break;
             case OP_swiglu:
-                VECTORS(i, p[2]) {
-                    float32x4_t v = vld1q_f32(A(0) + i);
-                    vst1q_f32(A(0) + i, v * sigmoid4(v) * vld1q_f32(A(1) + i));
-                }
+                swiglu(d, c, id, nt);
                 break;
             case OP_experts: {
                 float gate = sigmoid(*A(3));
@@ -480,11 +707,29 @@ static void execute(CPU *d, int id) {
                     select_pools(A(0), (uint32_t *)A(1), pools);
                 break;
             case OP_qk:
-                EACH(j, 8) attention(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), A(4), 2 * j, pos);
+                if (pairs) {
+                    EACH(j, 8)
+                    attention(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), A(4), 2 * j, pos);
+                    step += 2;
+                } else {
+                    int groups = (visible + 3) / 4;
+                    if (d->attention == SDOT_QK) {
+                        attention_sdot(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3),
+                                       2 * groups * id / nt, 2 * groups * (id + 1) / nt, groups, pos);
+                        break;
+                    }
+                    EACH(j, 2 * groups)
+                    attention_keys(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), j / groups, j % groups,
+                                   visible, pos);
+                }
                 break;
             case OP_softmax:
+                EACH(h, 16) attention_softmax(A(0) + h * 2056, visible);
+                break;
             case OP_attend:
-                continue; // fused into qk
+                EACH(j, 16)
+                attention_values(A(0), (const uint32_t *)A(1), (const block_q8_0 *)A(2), A(3), j, visible, pos);
+                break;
             case OP_attention_gate:
                 VECTORS(i, 4096)
                 vst1q_f32(A(2) + i, vld1q_f32(A(0) + i) * sigmoid4(vld1q_f32(A(1) + i / 256 * 512 + 256 + i % 256)));
@@ -496,7 +741,17 @@ static void execute(CPU *d, int id) {
 #undef W
 #undef EACH
 #undef VECTORS
-        uint64_t t2 = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+        if (trace && c->split && !d->probe) {
+            // Preserve the actual IDs before the next layer reuses scratch.
+            for (int i = 0; i < 8; i++) {
+                float v = d->a[p[1] + i];
+                uint8_t selected = (v >= 0 && v < 256) ? (uint8_t)v : 0;
+                trace[c - d->cmd + ROUTED_GATE].ids[i] = selected;
+                trace[c - d->cmd + ROUTED_GATE + 1].ids[i] = selected;
+                trace[c - d->cmd + ROUTED_DOWN].ids[i] = selected;
+            }
+        }
+        uint64_t t2 = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         // Each arrival publishes a worker's writes. A worker entering
         // the next operation cannot reach its next barrier until every
         // worker has contributed to this one. Reset only between tokens.
@@ -506,10 +761,16 @@ static void execute(CPU *d, int id) {
             while (atomic_load_explicit(&d->arrived, memory_order_acquire) < target)
                 __asm__ volatile("yield");
         }
-        if (profile) {
+        if (trace || profile) {
             uint64_t t3 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-            d->elapsed[c->op] += t3 - t;
-            d->waited[c->op] += t3 - t2;
+            if (trace) {
+                trace[c - d->cmd].elapsed += t3 - t;
+                trace[c - d->cmd].wait += t3 - t2;
+            }
+            if (profile) {
+                d->elapsed[c->op] += t3 - t;
+                d->waited[c->op] += t3 - t2;
+            }
             t = t3;
         }
     }
@@ -520,7 +781,7 @@ static void execute(CPU *d, int id) {
 static void *worker_main(void *arg) {
     Worker *w = arg;
     CPU *d = w->cpu;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_set_qos_class_self_np(w->id >= d->primary ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
     unsigned seen = 0;
     pthread_mutex_lock(&d->lock);
     for (;;) {
@@ -551,6 +812,8 @@ static void *forward(void *arg) {
     }
     pthread_mutex_lock(&d->lock);
     atomic_store(&d->arrived, 0);
+    atomic_store(&d->routed, 0);
+    atomic_store(&d->shared, 0);
     d->done = 0;
     d->generation++;
     pthread_cond_broadcast(&d->start);
@@ -568,14 +831,18 @@ static void release(void *ptr) {
     pthread_mutex_unlock(&d->lock);
     for (int i = 0; i < d->created; i++)
         pthread_join(d->workers[i].thread, NULL);
+    pthread_cond_destroy(&d->branch);
     pthread_cond_destroy(&d->start);
     pthread_cond_destroy(&d->finish);
     pthread_mutex_destroy(&d->lock);
     if (d->steps)
         for (int i = 0; i < OP_COUNT; i++)
             if (d->elapsed[i])
-                fprintf(stderr, "cpu %-15s %7.1f us %7.1f wait\n", names[i], d->elapsed[i] / 1e3 / d->steps,
-                        d->waited[i] / 1e3 / d->steps);
+                fprintf(stderr, "cpu %-15s %7.1f us %7.1f wait\n",
+                        i == OP_route && d->schedule != SERIAL ? "expert_block" : names[i],
+                        d->elapsed[i] / 1e3 / d->steps, d->waited[i] / 1e3 / d->steps);
+    free(d->trace);
+    free(d->workers);
     free(d->cmd);
     free(d->w);
     free(d->a);
@@ -596,6 +863,60 @@ static VALUE close_cpu(VALUE self) {
     return Qnil;
 }
 
+static int performance_cores(void) {
+    int n;
+    size_t size = sizeof(n);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &size, NULL, 0) == 0 && n > 0)
+        return n;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online > 0 ? online : 1;
+}
+
+static VALUE cpu_threads(VALUE klass) { return INT2NUM(performance_cores()); }
+
+static void set_schedule(CPU *d, const char *name) {
+    if (!strcmp(name, "serial"))
+        d->schedule = SERIAL;
+    else if (d->nt > d->primary && !strcmp(name, "helpers"))
+        d->schedule = HELPERS;
+    else if (d->nt >= 2 && !strcmp(name, "static"))
+        d->schedule = STATIC;
+    else if (d->nt >= 2 && d->nt <= 32 && !strcmp(name, "dynamic"))
+        d->schedule = DYNAMIC;
+    else if (d->nt >= 2 && !strcmp(name, "rejoin"))
+        d->schedule = REJOIN;
+    else
+        rb_raise(rb_eArgError, "invalid CPU expert schedule for %d threads", d->nt);
+}
+
+// Diagnostic replay changes the schedule between tokens. Time selection
+// through the end of both branches on worker zero, excluding the merge.
+static VALUE schedule_cpu(VALUE self, VALUE value) {
+    const char *name = StringValueCStr(value);
+    CPU *d = device(self);
+    if (d->split_layers != 40)
+        rb_raise(rb_eArgError, "expert replay requires 40 eligible Qwen4 layers");
+    set_schedule(d, name);
+    d->measure = 1;
+    return value;
+}
+
+static VALUE attention_mode_cpu(VALUE self, VALUE value) {
+    CPU *d = device(self);
+    ID mode = SYM2ID(value);
+    if (mode == rb_intern("group"))
+        d->attention = GROUPED_QK;
+    else if (mode == rb_intern("pair"))
+        d->attention = PAIR_QK;
+    else if (mode == rb_intern("sdot"))
+        d->attention = SDOT_QK;
+    else
+        rb_raise(rb_eArgError, "unknown CPU attention mode");
+    return value;
+}
+
+static VALUE ffn_ns_cpu(VALUE self) { return ULL2NUM(device(self)->ffn_ns); }
+
 static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE cap, VALUE threads, VALUE commands,
                       VALUE prefix) {
     Check_Type(ranges, T_ARRAY);
@@ -606,7 +927,12 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     if (!d)
         rb_memerror();
     atomic_init(&d->arrived, 0);
+    atomic_init(&d->routed, 0);
+    atomic_init(&d->next, 0);
+    atomic_init(&d->shared, 0);
+
     pthread_mutex_init(&d->lock, NULL);
+    pthread_cond_init(&d->branch, NULL);
     pthread_cond_init(&d->start, NULL);
     pthread_cond_init(&d->finish, NULL);
     VALUE self = TypedData_Wrap_Struct(klass, &cpu_type, d);
@@ -616,13 +942,26 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     d->arena = NUM2SIZET(arena);
     d->total = RARRAY_LEN(commands);
     d->prompt = NUM2INT(prefix);
-    check(d->nt >= 1 && d->nt <= 16 && d->cap >= 1 && d->cap <= 65536 && d->prompt >= 0 && d->prompt < d->total);
+    check(d->nt >= 1 && d->nt <= 64 && d->cap >= 1 && d->cap <= 65536 && d->prompt >= 0 && d->prompt < d->total);
+    int perf = performance_cores();
+    d->primary = d->nt < perf ? d->nt : perf;
+    d->workers = calloc(d->nt, sizeof(Worker));
+    if (!d->workers)
+        rb_memerror();
+    const char *schedule = getenv("CITRON_CPU_FFN");
+    if (schedule)
+        set_schedule(d, schedule);
+    else if (d->nt > d->primary)
+        d->schedule = HELPERS;
+    else if (d->nt == 8)
+        d->schedule = REJOIN;
     for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
         size_t n = NUM2SIZET(rb_ary_entry(ranges, i + 1));
         check(n <= (1ULL << 34) - d->bytes);
         d->bytes += n;
     }
     d->w = malloc(d->bytes);
+    check(d->arena > 0 && d->arena <= UINT32_MAX);
     d->a = calloc(1, d->arena);
     d->cmd = calloc(d->total, sizeof(Command));
     if (!d->w || !d->a || !d->cmd)
@@ -656,10 +995,18 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     RB_GC_GUARD(scratch);
     for (int i = 0; i < d->total; i++)
         if (d->cmd[i].op == OP_qk) {
-            // The fused attention kernel writes one complete result directly.
+            // The short sequence path writes a complete result directly.
             check(i + 2 < d->total && d->cmd[i + 1].op == OP_softmax && d->cmd[i + 2].op == OP_attend);
-            d->cmd[i].p[4] = d->cmd[i + 2].p[3];
+            Command *q = d->cmd + i;
+            check(q[1].p[0] == q->p[3] && q[2].p[0] == q->p[3] && q[2].p[1] == q->p[1] && q[2].p[2] == q->p[2]);
+            q->p[4] = q[2].p[3];
         }
+    for (int i = 0; i + MERGE < d->prompt; i++) {
+        d->cmd[i].split = split_candidate(d->cmd + i);
+        d->split_layers += d->cmd[i].split;
+    }
+    if (d->nt == 1 || !d->split_layers)
+        d->schedule = SERIAL;
     for (int i = 0; i < d->nt; i++) {
         Worker *w = d->workers + i;
         w->cpu = d;
@@ -677,7 +1024,9 @@ static VALUE run_unlocked(VALUE self) {
     return Qnil;
 }
 static VALUE clear_busy(VALUE self) {
-    ((CPU *)RTYPEDDATA_DATA(self))->busy = 0;
+    CPU *d = RTYPEDDATA_DATA(self);
+    d->probe = LIVE;
+    d->busy = 0;
     return Qnil;
 }
 static VALUE run_cpu(VALUE self, VALUE position, VALUE head) {
@@ -686,6 +1035,60 @@ static VALUE run_cpu(VALUE self, VALUE position, VALUE head) {
     check(pos >= 0 && pos < d->cap);
     d->pos = pos;
     d->end = RTEST(head) ? d->total : d->prompt;
+    d->busy = 1;
+    rb_ensure(run_unlocked, self, clear_busy, self);
+    return Qnil;
+}
+
+// Opt-in instrumentation. Only control runs bypass graph operations.
+// Keep the most recent expert IDs across counter resets.
+static VALUE trace_reset(VALUE self) {
+    CPU *d = device(self);
+    check(d->split_layers == 40 && d->schedule != HELPERS && d->bytes >= (512UL << 20));
+    if (!d->trace) {
+        d->trace = calloc(d->total, sizeof(*d->trace));
+        if (!d->trace)
+            rb_memerror();
+    }
+    for (int i = 0; i < d->total; i++)
+        d->trace[i].elapsed = d->trace[i].wait = 0;
+    return Qnil;
+}
+static VALUE trace_data(VALUE self) {
+    CPU *d = device(self);
+    check(d->trace != NULL);
+    VALUE result = rb_ary_new_capa(d->total);
+    for (int i = 0; i < d->total; i++) {
+        Command *c = d->cmd + i;
+        size_t bytes = c->stride * c->p[4] * c->p[5];
+        rb_ary_push(result,
+                    rb_ary_new_from_args(3, ULL2NUM(d->trace[i].elapsed), ULL2NUM(d->trace[i].wait), SIZET2NUM(bytes)));
+    }
+    return result;
+}
+static VALUE probe_cpu(VALUE self, VALUE mode) {
+    ID name = SYM2ID(mode);
+    CPU *d = device(self);
+    check(d->trace != NULL && d->schedule != HELPERS);
+    if (name == rb_intern("empty"))
+        d->probe = EMPTY;
+    else if (name == rb_intern("scan"))
+        d->probe = SCAN;
+    else if (name == rb_intern("pack"))
+        d->probe = PACK;
+    else if (d->nt == 8 && name == rb_intern("tiled_iq"))
+        d->probe = TILED_IQ;
+    else if (d->nt == 8 && name == rb_intern("hot_iq"))
+        d->probe = HOT_IQ;
+    else if (name == rb_intern("flat_dense"))
+        d->probe = FLAT_DENSE;
+    else if (name == rb_intern("flat_iq"))
+        d->probe = FLAT_IQ;
+    else if (name == rb_intern("stream"))
+        d->probe = STREAM;
+    else
+        rb_raise(rb_eArgError, "unknown CPU probe");
+    d->end = d->total;
     d->busy = 1;
     return rb_ensure(run_unlocked, self, clear_busy, self);
 }
@@ -717,11 +1120,18 @@ static VALUE wait_cpu(VALUE self) { return Qnil; }
 void citron_init_cpu(VALUE citron) {
     VALUE klass = rb_define_class_under(citron, "CPUDevice", rb_cObject);
     rb_undef_alloc_func(klass);
+    rb_define_singleton_method(klass, "performance_cores", cpu_threads, 0);
     rb_define_singleton_method(klass, "open", open_cpu, 7);
     rb_define_method(klass, "close", close_cpu, 0);
     rb_define_method(klass, "read", read_cpu, 2);
     rb_define_method(klass, "write", write_cpu, 2);
     rb_define_method(klass, "candidates", candidates_cpu, 6);
+    rb_define_method(klass, "attention_mode=", attention_mode_cpu, 1);
+    rb_define_method(klass, "ffn_ns", ffn_ns_cpu, 0);
+    rb_define_method(klass, "ffn_schedule=", schedule_cpu, 1);
+    rb_define_method(klass, "trace_reset", trace_reset, 0);
+    rb_define_method(klass, "trace_data", trace_data, 0);
+    rb_define_method(klass, "probe", probe_cpu, 1);
     rb_define_method(klass, "run", run_cpu, 2);
     rb_define_method(klass, "wait", wait_cpu, 0);
 }

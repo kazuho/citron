@@ -29,7 +29,9 @@ On macOS, Citron selects Metal automatically. Ordinary decoding skips the MTP we
 
 Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and 4 MiB token cache fetch packed rows from SSD. Prompt processing overlaps these reads with the preceding GPU batch. The default batch is 256 tokens. Use `--prefill-batch 128` to save about 48 MiB of scratch. Large batches multiply half-precision tiles with float accumulation, so changing batch width can change the continuation.
 
-For experimental CPU-only generation, add `--cpu-threads 8` to the stdin command on Apple silicon with ARM dot product and BF16 support. This mode processes one prompt or generated token at a time and skips MTP. It repacks weights in memory without changing either file and uses the same SSD row caches as Metal. The CPU kernels quantize activations, so greedy outputs can differ from Metal. See the [CPU measurements](benchmark.md#cpu-generation-on-m4-pro).
+For experimental CPU-only generation, add `--cpu` to the stdin command on Apple silicon with ARM dot product and BF16 support. This uses one worker per performance core reported by macOS, falling back to the online processor count if unavailable. Use `--cpu-threads N` to override the count. macOS chooses core placement. This mode processes one prompt or generated token at a time and skips MTP. It repacks weights in memory without changing either file and uses the same SSD row caches as Metal. The CPU kernels quantize activations, so greedy outputs can differ from Metal. See the [CPU measurements](benchmark.md#cpu-generation-on-m4-pro).
+
+Set `CITRON_CPU_QK=sdot` with `--cpu` to quantize queries for faster attention scoring during prefill and decode. This can change the generated text. The default keeps float32 queries. See the [speed and prediction comparison](benchmark.md#q8-query-key-scores-on-cpu).
 
 ### Radeon RX 7900 XTX
 

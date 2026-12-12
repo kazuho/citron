@@ -70,7 +70,7 @@ For the separate CPU experiment, run `rake metal_cpu` then `build/bench-metal-cp
 
 ## CPU generation on M4 Pro
 
-On the 24 GB M4 Pro, the following command processed 45 prompt tokens and emitted 128 tokens with the UD-IQ1_S checkpoint. Omit `--cpu-threads 8` for the Metal comparison. Both runs used greedy decoding without MTP. The CLI counts the prompt through the first emitted token, then times the remaining 127 tokens.
+On the 24 GB M4 Pro at `7659bd1`, the following command processed 45 prompt tokens and emitted 128 tokens with the UD-IQ1_S checkpoint. Omit `--cpu-threads 8` for the Metal comparison. Both runs used greedy decoding without MTP. The CLI counts the prompt through the first emitted token, then times the remaining 127 tokens.
 
 ```sh
 echo 'Write a Python function that returns the first n primes. Explain why it works, then write three tests.' |
@@ -83,9 +83,106 @@ echo 'Write a Python function that returns the first n primes. Explain why it wo
 | CPU, 8 threads | 5.49 s | 66.49 | 64.85 | 8.52 GiB |
 | Metal | 3.37 s | 35.07 | 52.50 | 9.47 GiB |
 
-These are individual cold launches with 65,536 tokens of capacity. Short prompts include first-use overhead and touch only a small part of the cache. CPU runs with one and four threads decoded at 15.27 and 49.96 tokens/s. All three CPU thread counts produced identical text. Metal generated a different implementation. With a separate 2,967-token retrieval prompt, the eight-thread CPU path returned the requested code and measured 61.17 prompt and 50.94 decode tokens/s.
+These are individual cold launches with 65,536 tokens of capacity. Short prompts include first-use overhead and touch only a small part of the cache. CPU runs with one and four threads decoded at 15.27 and 49.96 tokens/s. All three CPU thread counts produced identical text. Metal generated a different implementation. With a separate 2,967-token retrieval prompt, the eight-thread CPU path returned the requested code and measured 61.17 prompt and 50.94 decode tokens/s. Metal returned the same code at 396.71 prompt and 49.53 decode tokens/s. The explanations differed in formatting.
 
-Run `diagnostics/active-weights "$model"` to break down active parameters and packed bytes per token by encoding. The non-routed portion includes the router, shared experts, norms, convolutions and vocabulary projection. It uses 2,316,792,960 weights (1,569,460,736 bytes). The eight selected experts per layer use 1,006,632,960 weights (231,211,008 bytes). These counts exclude MTP, embedding lookups, KV and recurrent state. The CPU partitions dense output rows across workers and assigns one expert per worker at eight threads. Set `CITRON_CPU_PROFILE=1` to report per-operation time including synchronization and the portion worker zero spent waiting.
+Run `diagnostics/active-weights "$model"` to break down active parameters and packed bytes per token by encoding. The non-routed portion includes the router, shared experts, norms, convolutions and vocabulary projection. It uses 2,316,792,960 weights (1,569,460,736 bytes). The eight selected experts per layer use 1,006,632,960 weights (231,211,008 bytes). These counts exclude MTP, embedding lookups, KV and recurrent state. That version partitioned dense output rows across workers and assigned one expert per worker at eight threads. Set `CITRON_CPU_PROFILE=1` to report per-operation time including synchronization and the portion worker zero spent waiting.
+
+### Overlapping the shared and routed experts
+
+Use `diagnostics/bench-cpu-ffn "$model" 192` after `rake native`. The diagnostic loads one model, saves the prompt state, generates a greedy reference and replays it with a warm row cache. Each schedule runs at each position twice, rotating between tokens in forward and reverse order. The test compares the top 20 token IDs and their float scores byte for byte after every step. The expert timer starts at top-eight selection and stops before the branch outputs are combined. Decode timing includes the rest of the graph, embedding fetches and candidate selection.
+
+Set `CITRON_CPU_FFN` to select a schedule with `--cpu-threads 8`. The original `serial` schedule uses all eight workers for the routed branch, then all eight for the shared branch. The other schedules assign seven workers to routing and the routed gate and up projections. The eighth runs the shared expert concurrently. Each worker keeps the same rows through the gate, up and SwiGLU operations. The schedules differ in how they divide the routed down projections.
+
+| Schedule | Down projection assignment |
+| --- | --- |
+| `static` | The seven routed workers split all output rows evenly. |
+| `dynamic` | The shared worker joins the seven routed workers in claiming chunks of 512 output rows. |
+| `rejoin` | Each of the eight workers takes one whole expert as soon as its preceding work and all routed inputs are ready. |
+
+The three runs below used 168, 192 and 256 decode steps respectively. Each schedule processed 1,232 timed steps in total. All top-20 candidate rows matched exactly. The runs used the same model, prompt and eight workers. Times varied between runs, so small differences in throughput should be treated cautiously.
+
+| Schedule | 168 tokens, tok/s | 192 tokens, tok/s | 256 tokens, tok/s | Mean expert ms/token across runs |
+| --- | ---: | ---: | ---: | ---: |
+| `serial` | 67.51 | 63.60 | 63.72 | 5.91 |
+| `static` | 68.06 | 65.50 | 65.26 | 5.67 |
+| `dynamic` | 70.30 | 64.83 | 66.07 | 5.46 |
+| `rejoin` | 68.83 | 65.18 | 66.25 | 5.41 |
+
+The eight-thread default is `rejoin`. It gave the lowest median expert time in each run and avoids a work queue. When the requested thread count exceeds the performance-core count, `helpers` assigns the additional workers to the shared expert and wakes them once per layer. Other counts use `serial` by default. Schedules apply to the validated UD-IQ1_S layer layout. macOS controls actual core placement.
+
+With the original schedule, 12 workers decoded at 13.20 tokens/s versus 63.53 with eight on the short prompt. In separate profiled runs, worker zero spent 62.36 of 76.78 ms per token waiting at barriers with 12 workers, versus 2.79 of 14.84 ms with eight. This measures time at synchronization points, including scheduling delays. It does not isolate hardware barrier cost.
+
+The 12-worker shared-expert experiments ranged from 34.91 to 53.44 tokens/s. Letting the additional workers claim small routed chunks gave 41.25 tokens/s. The final CLI check measured 34.91 tokens/s for `--cpu-threads 12` and 62.64 for `--cpu` (eight workers). Both emitted the same 128 tokens as the original CPU implementation.
+
+### CPU decode bandwidth and time outside projections
+
+Run `diagnostics/bench-cpu-stages "$model" 128` on the first UD-IQ1_S shard. Optionally append a prompt file. The diagnostic uses one worker per reported performance core. It times greedy decode after saving the prompt state, then rewinds and repeats the same continuation with separate branches and with overlap. All three passes must return identical top-20 IDs and scores. The wall timer includes embedding fetches, the graph, candidate selection and sampling. It excludes prefill, the first sampled token, detokenization and terminal output.
+
+The final warm pass on the M4 Pro measured 14.80 ms per token over 128 steps after a 45-token prompt. A contiguous 512 MiB scan of the same model allocation sustained a median 240.66 GB/s over 21 passes. Throughput counts packed projection bytes once per token, including scale metadata. It is a useful-work metric. Physical DRAM traffic also depends on caches, table lookups, state updates and other reads and writes.
+
+| Stage | MB/token | ms/token | Effective GB/s | Same rows, read only GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Dense projections including router and head | 1,475.82 | 7.759 | 190.21 | 214.94 |
+| Overlapping shared and routed branches including top-eight selection | 318.05 | 5.161 | 61.62 | 162.46 |
+| Whole token including all other work | 1,793.87 | 14.799 | 121.22 | — |
+
+The separate-branch replay isolates the selected IQ projections (231.21 MB at 51.80 GB/s) and shared projections including SwiGLU (86.84 MB at 126.53 GB/s). These separate times cannot be added to the overlapping branch time. Read-only replay uses the last step's selected expert IDs, retains matrix boundaries and synchronization, and skips the arithmetic. Each control uses the median batch by total duration among seven batches.
+
+- The uninterrupted scan of all non-routed projection rows including shared weights reached 233.20 GB/s. Matrix boundaries, smaller transfers and synchronization reduced the dense scan rate. The empty dense schedule took 0.153 ms. Adding activation packing took that to 0.288 ms. These controls are separate experiments and distinguish sources of cost without assuming that compute and memory times add.
+- Reading the routed rows reached 238.50 GB/s without matrix barriers and 206.80 GB/s with them. Their live dot products took 4.464 ms versus 1.118 ms for the synchronized scan. With eight workers, a further control splits each expert into eight tiles. Reading eight different tiles with the IQ kernels sustained 50.91 GB/s. Repeating the first tile eight times sustained 52.82 GB/s in equivalent weights processed. Cutting unique bytes by 8× had little effect. This points to work inside the IQ kernels, including dependent codebook loads, index and sign extraction, scales and dot products. The experiment does not separate individual instruction costs.
+- Outside those two live stages, normalization and residual mixing took 0.663 ms, recurrent updates 0.475 ms, attention 0.296 ms, dispatch and completion 0.228 ms, candidate selection and sampling 0.123 ms, expert merge 0.057 ms, embedding fetch and PLE work 0.027 ms, and other host work 0.009 ms. The first pass spent 0.439 ms fetching rows versus 0.014 ms on replay. Worker-zero wait time is already included in the stage timers. It includes waiting for other workers to finish useful work.
+
+After a 2,967-token retrieval prompt, a warm 32-step replay took 17.909 ms/token (55.84 tokens/s). Dense projections used 7.281 ms (202.70 GB/s), experts 5.282 ms (60.21 GB/s), attention 4.086 ms and everything else 1.260 ms. Scoring selected keys, softmax and value accumulation took 3.932 ms of the attention time. Pool scoring and selection took 0.080 ms, and KV updates, RoPE and gating took 0.075 ms.
+
+### How well the CPU experts scale
+
+Set `CITRON_SCALE_THREADS=N` on `diagnostics/bench-cpu-stages "$model" 48` to run the branches in sequence twice without scan controls. The table shows the second 48-step pass at each worker count. The routed column includes the three IQ projections, and the shared column includes its Q5_K projections, coefficient and activation. The wait column measures the part of routed time that worker zero spent at the barriers.
+
+| Workers | Routed ms | Routed GB/s | GB/s per worker | Worker zero wait ms | Shared GB/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30.4143 | 7.60 | 7.60 | 0.0008 | 40.55 |
+| 2 | 15.4251 | 14.99 | 7.49 | 0.1213 | 73.37 |
+| 3 | 10.5499 | 21.92 | 7.31 | 0.2012 | 97.84 |
+| 4 | 7.9309 | 29.15 | 7.29 | 0.1911 | 118.39 |
+| 5 | 6.5169 | 35.48 | 7.10 | 0.2558 | 134.49 |
+| 6 | 5.5025 | 42.02 | 7.00 | 0.2498 | 129.25 |
+| 7 | 4.8448 | 47.72 | 6.82 | 0.2859 | 119.71 |
+| 8 | 4.3828 | 52.75 | 6.59 | 0.3464 | 138.52 |
+
+The isolated one-thread IQ kernels below need 28.947 ms to process 231.21 MB, or 7.99 GB/s. The same mix in the graph measured 7.60 GB/s. Eight workers achieved 6.94× the in-graph rate. Ideal linear scaling would take 3.802 ms versus the measured 4.383 ms. Worker zero spent 0.346 ms waiting. Some of that wait coincides with useful work on other workers. This measurement cannot isolate frequency changes or OS scheduling.
+
+Including the shared branch gives an idealized eight-worker estimate of 318.05 MB divided by (30.414 + 2.142) / 8 ms, or 78.2 GB/s. The warm overlapping run achieved 79% of that estimate. The overlap includes top-eight selection and SwiGLU as well as the projections. It gives seven workers to routed gate/up and eight to routed down. The estimate assumes perfect load balance and excludes selection and routed SwiGLU.
+
+### Grouped CPU attention
+
+The stage timings above used two adjacent query heads per worker. That expanded each Q8_0 key and value four times. At 64 or more visible positions the CPU now distributes the query-key dot products by four-position pool and KV head. The eight queries for one KV head reuse each expanded key. Workers normalize complete score rows, then split the values by 32-channel block. A tile of 64 positions occupies 8 KiB of worker stack. Each expanded value contributes to eight heads in the original position order. The KV cache format and arena size are unchanged.
+
+In all ten attention layers of this checkpoint the Q, K and V projections use Q5_K weights, Q8_K activations and SDOT. The attention calculation itself uses float32 queries, expanded Q8_0 keys and values, and float32 FMA. The indexer's Q and K projections use BF16 with BFDOT. It caches one FP16 key per four tokens and scores that key against four FP32 queries. Scoring is skipped while every pool fits in the 512-pool selection.
+
+Run `diagnostics/bench-cpu-attention "$model" 32 pair` to compare the two CPU traversals. On the 2,967-token retrieval prompt, each mode replayed the same 32 steps six times in alternating order with a warm row cache. All top-20 IDs and scores matched byte for byte. Timings include candidate extraction and exclude prompt processing and output formatting.
+
+| CPU attention traversal | QK + softmax + values, ms/token | Whole step, ms/token | Tokens/s |
+| --- | ---: | ---: | ---: |
+| Head pairs | 4.219 | 19.207 | 52.06 |
+| Grouped | 1.414 | 16.965 | 58.94 |
+
+Grouped QK took 0.803 ms, softmax 0.134 ms and value accumulation 0.477 ms. In a separate warm stage replay, all attention operations including RoPE, gating, KV updates, index scoring (0.052 ms) and pool selection (0.047 ms) took 1.558 ms/token.
+
+### Q8 query-key scores on CPU
+
+Set `CITRON_CPU_QK=sdot` with `--cpu` to try SDOT for attention scores in prefill and decode. The default is `group` for FP32 scoring. Below 64 visible positions both settings use the head-pair traversal. Each worker quantizes its group's eight query heads in 32-element blocks, retaining float32 scales. Four SDOT lanes score four query heads against the same Q8_0 key. Four consecutive positions share the packed queries. The worker's 2,304-byte panel lives on its stack. KV storage, the indexer, softmax and value accumulation are unchanged.
+
+The following runs used eight workers on the M4 Pro. Run `diagnostics/bench-cpu-attention "$model" 32 sdot` for retrieval or `diagnostics/bench-cpu-attention "$model" 128 sdot code` for code review. The diagnostic saves a grouped FP32 prefix and replays the same reference token IDs in both modes. Each mode runs six times with the order reversed on alternate pairs. The timing covers the decode step through candidate selection. Agreement counts each distinct position once. The top-20 column counts common candidate IDs regardless of rank.
+
+| Prompt | QK ms, FP32 / SDOT | Attention ms, FP32 / SDOT | Tokens/s, FP32 / SDOT | Same top choice | Top-20 overlap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short code, 501 tokens | 0.187 / 0.123 | 0.342 / 0.288 | 67.62 / 64.22 | 31/32 | 615/640 |
+| Retrieval, 2,967 tokens | 0.803 / 0.353 | 1.393 / 0.983 | 60.68 / 62.16 | 32/32 | 596/640 |
+| Code, 1,943 tokens | 0.754 / 0.341 | 1.379 / 0.941 | 58.82 / 60.53 | 123/128 | 2,451/2,560 |
+
+Attention here covers QK, softmax and value accumulation. The 1,943-token code prompt was also processed from the beginning with SDOT. The first emitted token matched. On the following 128 reference inputs, 120 top choices matched. These comparisons measure prediction changes under forced inputs. A free-running continuation can diverge after the first change.
+
+For the short case, pass a prompt file instead of `code` with 32 steps. The file contained “Explain how this code works in detail and write tests for its numerical accuracy.” on one line followed by the first 30 lines of `src/neon/decode.h`. Timing varied more than the savings in QK. The first step after the common prefix showed RMS differences of 0.01395 in the last layer’s ungated attention output and 0.08742 in the vocabulary logits. Both include changes propagated from earlier layers.
 
 ## Single-thread CPU kernels on M4 Pro
 

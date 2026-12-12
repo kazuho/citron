@@ -1,0 +1,65 @@
+#!/usr/bin/env ruby
+# Compare CPU schedules on identical greedy decode steps with a warm row cache.
+require_relative '../lib/citron'
+require_relative '../lib/citron/metal'
+include Citron
+$stdout.sync = true
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+def median(values)
+  sorted = values.sort
+  (sorted[(values.size-1)/2]+sorted[values.size/2])*0.5
+end
+
+path = ARGV.fetch(0)
+steps = Integer(ARGV.fetch(1, '192'))
+schedules = ARGV.drop(2)
+schedules = %w[serial static dynamic rejoin] if schedules.empty?
+abort 'expected 1..1024 steps and two to four schedules' unless steps.between?(1,1024) && schedules.size.between?(2,4) && schedules.uniq == schedules
+begin
+  sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
+  vocab = Vocab.open(path)
+  prompt = "Write a Python function that returns the first n primes. Explain why it works, then write three tests.\n"
+  ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
+  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads:8)
+  device = target.instance_variable_get(:@device)
+  device.ffn_schedule = 'serial'
+  target.prefill(ids[0...-1])
+  first = target.step(ids.last).unpack1('L')
+  state = target.snapshot
+  reference = []
+  token = first
+  steps.times do
+    row = target.step(token)
+    reference << row
+    token = row.unpack1('L')
+  end
+  # Alternate schedules within a decode. Rotate their assignment on
+  # replay so every schedule sees every position, in both orders.
+  samples = schedules.to_h { |mode| [mode,[]] }
+  [schedules,schedules.reverse].each do |order|
+    order.size.times do |offset|
+      target.rewind(ids.size,state)
+      token = first
+      steps.times do |i|
+        mode = order[(i+offset)%order.size]
+        device.ffn_schedule = mode
+        start = clock
+        row = target.step(token)
+        elapsed = (clock-start)*1000
+        abort "#{mode} diverged at step #{i}" unless row == reference[i]
+        samples[mode] << [elapsed,device.ffn_ns/1e6]
+        token = row.unpack1('L')
+      end
+      puts "completed #{order.rotate(offset).join(', ')}"
+    end
+  end
+  samples.each do |mode,pairs|
+    total,ffn = pairs.transpose
+    puts '%-10s %d steps, %.2f tokens/s, %.3f ms median, %.3f ms expert mean, %.3f ms expert median' %
+      [mode,pairs.size,1000*pairs.size/total.sum,median(total),ffn.sum/pairs.size,median(ffn)]
+  end
+ensure
+  target&.close
+  Vocab.close(vocab) if vocab
+end

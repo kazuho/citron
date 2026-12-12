@@ -207,3 +207,165 @@ static void attention(const float *q, const uint32_t *selected, const block_q8_0
         }
     }
 }
+
+// A selected pool contains four consecutive keys. Expand each key once
+// for all eight queries. Keep dot's four accumulators and reduction order.
+static void attention_keys(const float *q, const uint32_t *selected, const block_q8_0 *kv, float *scores, int group,
+                           int pool, int n, int pos) {
+    int count = n - pool * 4;
+    if (count > 4)
+        count = 4;
+    float keys[4][256];
+    for (int j = 0; j < count; j++) {
+        unsigned at = selected[pool] * 4 + j;
+        if (at > (unsigned)pos)
+            at = 0;
+        expand_q8(kv + at * 32 + group * 8, keys[j]);
+    }
+    for (int h = group * 8; h < group * 8 + 8; h++) {
+        float *s = scores + h * 2056 + pool * 4;
+        const float *x = q + h * 256;
+        if (count < 4) {
+            for (int j = 0; j < count; j++)
+                s[j] = dot(x, keys[j], 256) * 0.0625f;
+            continue;
+        }
+        float32x4_t sum[4][4] = {0};
+        for (int k = 0; k < 256; k += 16) {
+            for (int r = 0; r < 4; r++) {
+                float32x4_t v = vld1q_f32(x + k + 4 * r);
+                for (int j = 0; j < 4; j++)
+                    sum[j][r] = vfmaq_f32(sum[j][r], v, vld1q_f32(keys[j] + k + 4 * r));
+            }
+        }
+        for (int j = 0; j < 4; j++)
+            s[j] = vaddvq_f32((sum[j][0] + sum[j][1]) + (sum[j][2] + sum[j][3])) * 0.0625f;
+    }
+}
+
+// Each SDOT lane scores one query head. Interleave the query bytes once
+// per worker and KV head. Keys stay in the cache's native Q8_0 layout.
+typedef struct {
+    int8x16_t words[8];
+    float32x4_t scale;
+} QueryPanel;
+
+static void pack_queries(const float *q, QueryPanel panel[8][2]) {
+    for (int b = 0; b < 8; b++) {
+        for (int g = 0; g < 2; g++) {
+            int32x4x4_t lo, hi;
+            float scale[4];
+            for (int h = 0; h < 4; h++) {
+                const float *x = q + (4 * g + h) * 256 + 32 * b;
+                float max = absmax(x, 32);
+                float inv = max ? 127.f / max : 0;
+                scale[h] = max * (0.0625f / 127.f);
+                lo.val[h] = vreinterpretq_s32_s8(quant16(x, inv));
+                hi.val[h] = vreinterpretq_s32_s8(quant16(x + 16, inv));
+            }
+            QueryPanel *p = &panel[b][g];
+            vst4q_s32((int32_t *)p->words, lo);
+            vst4q_s32((int32_t *)(p->words + 4), hi);
+            p->scale = vld1q_f32(scale);
+        }
+    }
+}
+
+static inline int32x4_t query_dot(const QueryPanel *p, int8x16_t lo, int8x16_t hi) {
+    int32x4_t s = vdupq_n_s32(0);
+    s = vdotq_laneq_s32(s, p->words[0], lo, 0);
+    s = vdotq_laneq_s32(s, p->words[1], lo, 1);
+    s = vdotq_laneq_s32(s, p->words[2], lo, 2);
+    s = vdotq_laneq_s32(s, p->words[3], lo, 3);
+    s = vdotq_laneq_s32(s, p->words[4], hi, 0);
+    s = vdotq_laneq_s32(s, p->words[5], hi, 1);
+    s = vdotq_laneq_s32(s, p->words[6], hi, 2);
+    return vdotq_laneq_s32(s, p->words[7], hi, 3);
+}
+
+static void attention_sdot(const float *q, const uint32_t *selected, const block_q8_0 *kv, float *scores, int first,
+                           int last, int pools, int pos) {
+    QueryPanel panel[8][2];
+    for (int i = first; i < last; i++) {
+        int group = i >= pools, pool = i - group * pools;
+        if (i == first || i == pools)
+            pack_queries(q + group * 2048, panel);
+        // Softmax ignores the padding in the final four-position pool.
+        const block_q8_0 *keys[4];
+        for (int j = 0; j < 4; j++) {
+            unsigned at = selected[pool] * 4 + j;
+            keys[j] = kv + (at <= (unsigned)pos ? at : 0) * 32 + 8 * group;
+        }
+        float32x4_t sum[2][4] = {0};
+        for (int b = 0; b < 8; b++) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 4; j++) {
+                const block_q8_0 *k = keys[j] + b;
+                int8x16_t lo = vld1q_s8(k->qs), hi = vld1q_s8(k->qs + 16);
+                float d = half_value(k->d);
+                for (int g = 0; g < 2; g++) {
+                    const QueryPanel *p = &panel[b][g];
+                    int32x4_t dot = query_dot(p, lo, hi);
+                    sum[g][j] = vfmaq_f32(sum[g][j], vcvtq_f32_s32(dot), p->scale * d);
+                }
+            }
+        }
+        for (int g = 0; g < 2; g++) {
+            float32x4x4_t rows = vld4q_f32((const float *)sum[g]);
+            for (int h = 0; h < 4; h++)
+                vst1q_f32(scores + (group * 8 + 4 * g + h) * 2056 + pool * 4, rows.val[h]);
+        }
+    }
+}
+
+static void attention_softmax(float *s, int n) {
+    float peak = -INFINITY, sum = 0;
+    for (int i = 0; i < n; i++)
+        peak = fmaxf(peak, s[i]);
+    for (int i = 0; i < n; i++)
+        sum += s[i] = expf(s[i] - peak);
+    for (int i = 0; i < n; i++)
+        s[i] /= sum;
+}
+
+// Partition V by channel, so each packed 32-channel block is read once.
+// Work on small tiles to keep eight heads' accumulators in registers.
+static void attention_values(const float *scores, const uint32_t *selected, const block_q8_0 *kv, float *out, int block,
+                             int n, int pos) {
+    int h0 = block / 8 * 8;
+    out += h0 * 256 + block % 8 * 32;
+    scores += h0 * 2056;
+    for (int h = 0; h < 8; h++)
+        memset(out + h * 256, 0, 32 * sizeof(float));
+    for (int i = 0; i < n; i += 64) {
+        float values[64][32];
+        int count = n - i < 64 ? n - i : 64;
+        for (int j = 0; j < count; j++) {
+            unsigned at = selected[(i + j) / 4] * 4 + j % 4;
+            if (at > (unsigned)pos)
+                at = 0;
+            const block_q8_0 *v = kv + at * 32 + 16 + block;
+            float d = half_value(v->d);
+            unpack16(vld1q_s8(v->qs), d, values[j]);
+            unpack16(vld1q_s8(v->qs + 16), d, values[j] + 16);
+        }
+        for (int k = 0; k < 32; k += 8) {
+            float32x4_t sum[8][2];
+            for (int h = 0; h < 8; h++)
+                for (int r = 0; r < 2; r++)
+                    sum[h][r] = vld1q_f32(out + h * 256 + k + 4 * r);
+            for (int j = 0; j < count; j++) {
+                float32x4_t a = vld1q_f32(values[j] + k), b = vld1q_f32(values[j] + k + 4);
+#pragma clang loop unroll(full)
+                for (int h = 0; h < 8; h++) {
+                    float p = scores[h * 2056 + i + j];
+                    sum[h][0] = vfmaq_n_f32(sum[h][0], a, p);
+                    sum[h][1] = vfmaq_n_f32(sum[h][1], b, p);
+                }
+            }
+            for (int h = 0; h < 8; h++)
+                for (int r = 0; r < 2; r++)
+                    vst1q_f32(out + h * 256 + k + 4 * r, sum[h][r]);
+        }
+    }
+}

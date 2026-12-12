@@ -1,0 +1,172 @@
+#!/usr/bin/env ruby
+# Profile real single-token generation, then replay read-only controls.
+require_relative '../lib/citron'
+require_relative '../lib/citron/metal'
+include Citron
+$stdout.sync = true
+
+def ns = Process.clock_gettime(Process::CLOCK_MONOTONIC_RAW,:nanosecond)
+
+def instrument(obj,method,totals)
+  call = obj.method(method)
+  obj.define_singleton_method(method) do |*args|
+    start = ns
+    value = call.call(*args)
+    totals[method] += ns-start
+    value
+  end
+end
+
+# Each row owns its elapsed time exactly once. The overlap path fuses
+# route through shared gate into the first command of the expert block.
+def categories(ops,mode)
+  names = ops.map(&:first)
+  names.each_index do |i|
+    if names[i]=='route'
+      names[i-1] = 'router'
+      if mode=='serial'
+        (5..9).each { |j| names[i+j] = 'shared' }
+      else
+        (0..9).each { |j| names[i+j] = 'overlap' }
+      end
+    end
+  end
+  names[-1] = 'output'
+  names.each_index do |i|
+    next unless names[i] == 'mv_q4_k'
+    names[i] = 'mix up' if ops[i].last.unpack('L*')[3] == 256
+  end
+  names.map do |name|
+    case name
+    when 'attend','qk','softmax' then 'KV attention'
+    when 'cache_kv','pool_keys','rope','attention_gate' then 'KV/rope/gate'
+    when 'conv','delta_prepare','delta_net' then 'recurrent'
+    when 'embedding','ple_gate','ple_conv' then 'embedding/PLE'
+    when 'norm','rms','low_rank','mix_streams','combine' then 'norm/mix'
+    when 'route','swiglu','experts' then 'route/merge'
+    else name
+    end
+  end
+end
+
+def summarize(stats,groups,steps)
+  sums = Hash.new { |h,k| h[k]=[0,0,0] }
+  stats.each_with_index do |row,i|
+    acc = sums[groups.fetch(i)]
+    row.each_with_index { |v,j| acc[j] += v }
+  end
+  sums.transform_values { |elapsed,wait,bytes| [elapsed/steps/1e6,wait/steps/1e6,bytes/1e6] }
+end
+
+def report(summaries)
+  live = summaries.fetch(:live)
+  puts '                            MB    live ms    GB/s    wait ms   scan ms  scan GB/s   pack ms   empty ms'
+  dense = %w[mv_q4_k mv_q5_k mv_q8_0 mv_bf16 router output]
+  dense << "mix up"
+  routed = live.keys.grep(/^mv_iq/)
+  totals = {'attention total'=>['KV attention','KV/rope/gate','pool_scores','select_pools'],
+            'dense total'=>dense,'routed total'=>routed,'expert total'=>routed+%w[shared overlap],
+            'all projections'=>live.keys.select { |name| live[name][2]>0 },'graph'=>live.keys}
+  sets = live.keys.to_h { |name| [name,[name]] }.merge(totals)
+  sets.each do |name,keys|
+    next if keys.empty?
+    op = summaries.transform_values do |data|
+      keys.map { |key| data.fetch(key,[0,0,0]) }.transpose.map(&:sum)
+    end
+    ms,wait,mb = op.fetch(:live)
+    scan = op.fetch(:scan)[0]
+    puts '%-21s %9.3f %8.4f %8.2f %8.4f %9.4f %9.2f %9.4f %9.4f' %
+         [name,mb,ms,ms>0 ? mb/ms : 0,wait,scan,scan>0 ? mb/scan : 0,op[:pack][0],op[:empty][0]]
+  end
+end
+
+path = ARGV.fetch(0)
+steps = Integer(ARGV.fetch(1,'128'))
+prompt = ARGV[2] ? File.binread(ARGV[2]) : "Write a Python function that returns the first n primes. Explain why it works, then write three tests.\n"
+scaling = ENV.key?('CITRON_SCALE_THREADS')
+threads = scaling ? Integer(ENV['CITRON_SCALE_THREADS']) : CPUDevice.performance_cores
+abort 'expected 1..1024 steps and 1..64 workers' unless steps.between?(1,1024) && threads.between?(1,64)
+begin
+  sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
+  vocab = Vocab.open(path)
+  ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
+  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads:threads)
+  device = target.instance_variable_get(:@device)
+  graph = target.instance_variable_get(:@graph)
+  ops = graph.commands(0,1,true)
+  target.prefill(ids[0...-1])
+  first = target.step(ids.last).unpack1('L')
+  state = target.snapshot
+  sums = Hash.new(0)
+  instrument(target.instance_variable_get(:@embedding),:tokens,sums)
+  instrument(device,:run,sums)
+  instrument(device,:candidates,sums)
+  instrument(sampling,:sample,sums)
+  reference = nil
+  modes = scaling || threads==1 ? %w[serial serial] : %w[rejoin serial rejoin]
+  modes.each_with_index do |mode,pass|
+    target.rewind(ids.size,state)
+    device.ffn_schedule = mode
+    device.trace_reset
+    sums.clear
+    token = first
+    rng = Random.new(1)
+    start = ns
+    rows = Array.new(steps) do |step|
+      row = target.step(token)
+      token = sampling.sample(row,rng)
+      abort "end of generation at step #{step + 1}, use fewer steps" if Vocab.eog?(vocab,token) && step+1<steps
+      row
+    end
+    total = ns-start
+    reference ||= rows
+    abort 'candidate mismatch on replay' unless rows==reference
+    groups = categories(ops,mode)
+    live = summarize(device.trace_data,groups,steps)
+    puts "schedule #{mode} pass #{pass}, #{threads} threads, #{ids.size} prompt tokens, #{steps} decode steps"
+    puts 'wall %.4f ms, %.2f tokens/s' % [total/steps/1e6,steps*1e9/total]
+    sums.each { |k,v| puts '%s %.4f ms' % [k,v/steps/1e6] }
+    puts 'dispatch/finish %.4f ms, other host %.4f ms' %
+      [sums[:run]/steps/1e6-live.values.sum(&:first),(total-sums.values.sum)/steps/1e6]
+    if scaling
+      iq = live.select { |k,v| k.start_with?('mv_iq') }
+      iq.merge('routed'=>iq.values.transpose.map(&:sum),'shared'=>live.fetch('shared')).each do |name,(ms,wait,mb)|
+        puts '%d %-12s %.4f ms %.4f wait %.2f GB/s %.2f GB/s per worker' % [threads,name,ms,wait,mb/ms,mb/ms/threads]
+      end
+      next
+    end
+    controls = {stream: (512<<20)/threads/64*64*threads}
+    if mode=='serial'
+      controls[:flat_iq] = (live.sum { |k,v| k.start_with?('mv_iq') ? v[2] : 0 }*1e6).round
+      controls[:tiled_iq] = controls[:hot_iq] = controls[:flat_iq] if threads==8
+      controls[:flat_dense] = (live.values.sum(&:last)*1e6).round-controls[:flat_iq]
+    end
+    controls.each do |control,bytes|
+      device.probe(control)
+      scans = Array.new(21) do
+        start = ns
+        device.probe(control)
+        ns-start
+      end
+      puts '%s %.2f GB/s (median), %.2f GB/s (mean time)' %
+        [control,bytes.to_f/scans.sort[10],bytes.to_f*scans.size/scans.sum]
+    end
+    summaries = {live:live}
+    [:empty,:pack,:scan].each do |probe|
+      n = probe==:scan ? 6 : 20
+      device.probe(probe)
+      batches = Array.new(7) do
+        device.trace_reset
+        n.times { device.probe(probe) }
+        summarize(device.trace_data,groups,n)
+      end
+      # Select a whole batch so group totals still add up.
+      summaries[probe] = batches.sort_by { |b| b.values.sum(&:first) }[3]
+    end
+    report(summaries)
+    abort 'incorrect active byte count' unless (live.values.sum(&:last)*1e6).round == 1_793_867_776
+  end
+ensure
+  target&.close
+  Vocab.close(vocab) if vocab
+end

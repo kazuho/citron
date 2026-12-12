@@ -44,7 +44,10 @@ module Citron
       if cpu_threads
         raise ArgumentError, 'CPU backend requires ARM dot product and BF16' unless defined?(CPUDevice)
         raise ArgumentError, 'CPU backend supports batch 1 without MTP' if mtp || batch != 1
-        raise ArgumentError, 'expected 1..16 CPU threads' unless cpu_threads.between?(1,16)
+        qk = ENV.fetch('CITRON_CPU_QK','group')
+        raise ArgumentError, 'expected group or sdot for CITRON_CPU_QK' unless %w[group sdot].include?(qk)
+        cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
+        raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
       end
       @mtp = mtp
       @sampling, @batch, @capacity = sampling, batch, capacity
@@ -57,11 +60,13 @@ module Citron
         if cpu_threads
           @device = CPUDevice.open(io.fileno,@graph.ranges,@graph.arena_bytes,capacity,cpu_threads,
                                    @graph.commands(0,1,true),@graph.commands(0,1,false).size)
+          @device.attention_mode = qk.to_sym
         else
           @device = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
         end
       end
       backend = cpu_threads ? "CPU (#{cpu_threads} threads)" : "Metal"
+      backend += " with Q8 SDOT attention scores" if cpu_threads && qk=='sdot'
       warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
         [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
     rescue StandardError
