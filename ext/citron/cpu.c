@@ -62,7 +62,11 @@ struct CPU {
     float cs[2][2][64];
     int8x8_t iq1[4096], iq2[128];
     block_q8_0 mix_input[2][256];
-    atomic_uint arrived;
+    // One epoch per worker on its own cache line. Writers never share a
+    // line, so a barrier costs one store and a scan of the other slots.
+    struct {
+        _Alignas(128) atomic_uint epoch;
+    } slot[64];
     atomic_uint routed, next, shared;
     pthread_cond_t branch;
 
@@ -579,6 +583,17 @@ static void split_experts(CPU *d, const Command *c, int id, int nt, unsigned lay
     }
 }
 
+// Each arrival publishes a worker's writes. A worker entering the next
+// operation cannot pass its next barrier until every worker has reached
+// this one, so the epochs only need to be reset between tokens.
+static void barrier(CPU *d, int id, int nt, unsigned *epoch) {
+    unsigned e = ++*epoch;
+    atomic_store_explicit(&d->slot[id].epoch, e, memory_order_release);
+    for (int j = 0; j < nt; j++)
+        while (atomic_load_explicit(&d->slot[j].epoch, memory_order_acquire) < e)
+            __asm__ volatile("yield");
+}
+
 static void execute(CPU *d, int id) {
     int nt = d->nt;
     if (d->probe == STREAM) {
@@ -617,12 +632,8 @@ static void execute(CPU *d, int id) {
         d->steps++;
     uint64_t begin = 0;
     // Charge late worker wakeup to dispatch instead of the first kernel.
-    if (d->trace && d->active == d->cmd && d->end == d->total) {
-        target = nt;
-        atomic_fetch_add_explicit(&d->arrived, 1, memory_order_acq_rel);
-        while (atomic_load_explicit(&d->arrived, memory_order_acquire) < target)
-            __asm__ volatile("yield");
-    }
+    if (d->trace && d->active == d->cmd && d->end == d->total)
+        barrier(d, id, nt, &target);
     int measure = d->measure && !id && !d->trace;
     if (measure)
         d->ffn_ns = 0;
@@ -871,15 +882,8 @@ static void execute(CPU *d, int id) {
             }
         }
         uint64_t t2 = (trace || profile) ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
-        // Each arrival publishes a worker's writes. A worker entering
-        // the next operation cannot reach its next barrier until every
-        // worker has contributed to this one. Reset only between tokens.
-        if (nt > 1) {
-            target += nt;
-            atomic_fetch_add_explicit(&d->arrived, 1, memory_order_acq_rel);
-            while (atomic_load_explicit(&d->arrived, memory_order_acquire) < target)
-                __asm__ volatile("yield");
-        }
+        if (nt > 1)
+            barrier(d, id, nt, &target);
         if (trace || profile) {
             uint64_t t3 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
             if (trace) {
@@ -931,7 +935,8 @@ static void *forward(void *arg) {
             }
     }
     pthread_mutex_lock(&d->lock);
-    atomic_store(&d->arrived, 0);
+    for (int i = 0; i < d->nt; i++)
+        atomic_store(&d->slot[i].epoch, 0);
     atomic_store(&d->routed, 0);
     atomic_store(&d->shared, 0);
     d->done = 0;
@@ -1056,10 +1061,11 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     Check_Type(commands, T_ARRAY);
     int fd = NUM2INT(fdv);
     check(RARRAY_LEN(ranges) % 2 == 0 && RARRAY_LEN(commands) <= 4096);
-    CPU *d = calloc(1, sizeof(*d));
+    // Keep the barrier slots on separate cache lines.
+    CPU *d = aligned_alloc(128, (sizeof(*d) + 127) / 128 * 128);
     if (!d)
         rb_memerror();
-    atomic_init(&d->arrived, 0);
+    memset(d, 0, sizeof(*d));
     atomic_init(&d->routed, 0);
     atomic_init(&d->next, 0);
     atomic_init(&d->shared, 0);

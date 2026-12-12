@@ -118,6 +118,31 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_pool_selection_matches_reference
+    # Long contexts with many ties at the cutoff: higher scores in pool
+    # order, then the earliest ties.
+    rng = Random.new(5)
+    [600,4097,16384].each do |pools|
+      [->(_) { rng.rand(0..40)*0.25 }, ->(_) { rng.rand*8 }, ->(i) { i%3==0 ? 0.0 : rng.rand(0..3).to_f }].each do |gen|
+        scores = Array.new(pools) { |i| gen.(i) }.pack('e*').unpack('e*')
+        cutoff = scores.sort.reverse[511]
+        above = scores.each_index.select { |i| scores[i]>cutoff }
+        ties = scores.each_index.select { |i| scores[i]==cutoff }.first(512-above.size)
+        cmd = ['select_pools',1,1,[0,pools,pools].pack('L*')]
+        Tempfile.create('cpu-pools') do |f|
+          f.write('test')
+          f.flush
+          dev = CPUDevice.open(f.fileno,[0,4],(pools+513)*4,pools*4,4,[cmd],0)
+          dev.write(0,scores.pack('e*'))
+          dev.run(pools*4-1,true)
+          assert_equal above+ties+[pools],dev.read(pools*4,513*4).unpack('L*')
+        ensure
+          dev&.close
+        end
+      end
+    end
+  end
+
   def test_grouped_attention
     # Compare the original pair traversal and the blocked one, including
     # partial pools, a sparse selection, and uneven worker assignments.

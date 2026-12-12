@@ -143,37 +143,56 @@ static void route(float *x, float *ids, float *prob) {
         prob[j] /= sum;
 }
 
-// Find the 512th largest nonnegative score with four radix passes.
-// Emit strictly higher scores first, then ties in original pool order.
+// Scores are non-negative, so their bit patterns order like the values.
+// Find the 512th largest pattern from an 11-bit histogram, then refine only
+// the scores in its bin. Emit the larger scores, then the earliest ties,
+// each in index order. At most 16,384 pools (65,536 positions).
 static void select_pools(const float *scores, uint32_t *ids, int n) {
     if (n <= 512) {
         for (int i = 0; i <= n; i++)
             ids[i] = i;
         return;
     }
-    uint32_t prefix = 0, mask = 0;
-    int rank = 512;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        int counts[256] = {0};
-        for (int i = 0; i < n; i++) {
-            uint32_t v;
-            memcpy(&v, scores + i, 4);
-            if ((v & mask) == prefix)
-                counts[(v >> shift) & 255]++;
-        }
-        int bin = 255;
-        while (rank > counts[bin])
-            rank -= counts[bin--];
-        prefix |= (uint32_t)bin << shift;
-        mask |= 255u << shift;
+    const uint32_t *bits = (const uint32_t *)scores;
+    uint32_t cand[16384];
+    int counts[2048] = {0}, rank = 512;
+    for (int i = 0; i < n; i++)
+        counts[bits[i] >> 21]++;
+    int bin = 2047;
+    while (rank > counts[bin])
+        rank -= counts[bin--];
+    uint32_t prefix = (uint32_t)bin << 21;
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        cand[m] = bits[i];
+        m += (bits[i] >> 21) == (uint32_t)bin;
     }
-    float cutoff;
-    memcpy(&cutoff, &prefix, 4);
-    int used = 0;
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < n && used < 512; i++)
-            if (pass ? scores[i] == cutoff : scores[i] > cutoff)
-                ids[used++] = i;
+    for (int shift = 10, width = 11; shift >= 0; width = 10, shift -= 10) {
+        uint32_t mask = (1u << width) - 1;
+        memset(counts, 0, sizeof(counts));
+        for (int i = 0; i < m; i++)
+            counts[(cand[i] >> shift) & mask]++;
+        int b = mask;
+        while (rank > counts[b])
+            rank -= counts[b--];
+        int k = 0;
+        for (int i = 0; i < m; i++) {
+            cand[k] = cand[i];
+            k += ((cand[i] >> shift) & mask) == (uint32_t)b;
+        }
+        m = k;
+        prefix |= (uint32_t)b << shift;
+    }
+    // Exactly 512 - rank scores exceed the cutoff. Stores past them go to
+    // ids[512], which is written last.
+    int above = 512 - rank, g = 0, e = above;
+    for (int i = 0; i < n; i++) {
+        uint32_t v = bits[i];
+        ids[g == above ? 512 : g] = i;
+        g += v > prefix;
+        if (v == prefix && e < 512)
+            ids[e++] = i;
+    }
     ids[512] = n;
 }
 
