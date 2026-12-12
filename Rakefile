@@ -84,3 +84,16 @@ task metal_cpu: :native do
      "-I#{LLAMA_SRC}/ggml/src", 'diagnostics/bench-metal-cpu.mm', "#{dir}/libggml-cpu.a", "#{dir}/libggml-base.a",
      '-framework','Accelerate','-framework','Foundation','-framework','Metal','-o','build/bench-metal-cpu'
 end
+
+desc 'Build the single-thread CPU benchmark on Apple silicon'
+task cpu_bench: :native do
+  dir = "#{NATIVE_BUILD}/llama/ggml/src"
+  sh 'clang', '-std=gnu11', '-O3', '-mcpu=native', "-I#{LLAMA_SRC}/ggml/include", "-I#{LLAMA_SRC}/ggml/src",
+     '-Isrc/neon', '-c', 'diagnostics/bench-cpu.c', '-o', 'build/bench-cpu.o'
+  sh 'clang++', 'build/bench-cpu.o', "#{dir}/libggml-cpu.a", "#{dir}/libggml-base.a",
+     '-framework', 'Accelerate', '-o', 'build/bench-cpu'
+end
+
+task cpu_q4: :cpu_bench do
+  ln_sf 'bench-cpu', 'build/bench-q4'
+end

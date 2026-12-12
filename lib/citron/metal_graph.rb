@@ -20,7 +20,8 @@ module Citron
     DEFAULT_BATCH = 256
     attr_reader :ranges, :weight_bytes, :arena_bytes, :state_bytes, :input, :ple, :logits, :hidden, :previous, :rollback, :rollback_bytes
 
-    def initialize(model, capacity, batch, mtp:false)
+    def initialize(model, capacity, batch, mtp:false, cpu:false)
+      @cpu = cpu
       raise ArgumentError, 'Metal context must be 1..65536' unless capacity.between?(1,65536)
       raise ArgumentError, 'Metal batch must be 1..512' unless batch.between?(1,512)
       batch = [2,batch].max if mtp
@@ -207,7 +208,7 @@ module Citron
       low = tmp(256)
       op('low_rank',8,down,low,head ? 256 : 260)
       x = tmp(2048)
-      if !head && @n<32 && @model.tensors.fetch(@prefix+name+'_up.weight').type=='Q4_K'
+      if !@cpu && !head && @n<32 && @model.tensors.fetch(@prefix+name+'_up.weight').type=='Q4_K'
         op('mix_q4',2048,weight(name+'_up.weight',[256,8192],'Q4_K'),low,normalized,x)
       else
         gates = matrix(name+'_up',low,256,8192)

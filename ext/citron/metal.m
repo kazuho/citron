@@ -218,6 +218,10 @@ static VALUE candidates(VALUE self, VALUE offset, VALUE count, VALUE width, VALU
     if (!k || k > 64 || k > n)
         rb_raise(rb_eArgError, "invalid top-k");
     float *v = region(get_device(self), offset, n * sizeof(float));
+    return citron_candidates(v, n, k, history, presence, repetition);
+}
+
+VALUE citron_candidates(float *v, unsigned n, unsigned k, VALUE history, VALUE presence, VALUE repetition) {
     float penalty = NUM2DBL(presence), repeat = NUM2DBL(repetition);
     Check_Type(history, T_ARRAY);
     for (long i = 0; i < RARRAY_LEN(history); i++) {
@@ -257,4 +261,5 @@ void citron_init_compute(VALUE citron) {
     rb_define_method(klass, "wait", finish, 0);
     rb_define_method(klass, "candidates", candidates, 6);
     citron_init_rows(citron);
+    citron_init_cpu(citron);
 }

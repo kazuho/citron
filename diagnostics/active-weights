@@ -1,0 +1,29 @@
+#!/usr/bin/env ruby
+require_relative '../lib/citron/weights'
+
+abort "usage: #{$0} FIRST.gguf" unless ARGV.size == 1
+model = Citron::GGUF.new(ARGV.first)
+abort 'expected Qwen4-35B-A3B' unless model.metadata['general.architecture'] == 'qwen4exp'
+experts = model.metadata.fetch('qwen4exp.expert_count')
+active = model.metadata.fetch('qwen4exp.expert_used_count')
+groups = {fixed: [], routed: []}
+model.tensors.each_value do |v|
+  next if v.name.start_with?('blk.40.') || v.name == 'token_embd.weight'
+  routed = v.name.end_with?('_exps.weight')
+  rows = v.dims.drop(1).reduce(1, :*)
+  if routed
+    abort "unexpected expert dimensions for #{v.name}" unless v.dims[2] == experts
+    rows = rows / experts * active
+  end
+  groups[routed ? :routed : :fixed] << [v.type, rows * v.dims.first, rows * Citron::Weights.row_size(v)]
+end
+groups.each do |group, tensors|
+  count = tensors.sum { |t| t[1] }
+  bytes = tensors.sum { |t| t[2] }
+  puts "%s  %d weights  %d bytes  %.3f bits/weight" % [group, count, bytes, 8.0 * bytes / count]
+  tensors.group_by(&:first).each do |type, rows|
+    n = rows.sum { |t| t[1] }
+    b = rows.sum { |t| t[2] }
+    puts "  %-8s %10d %6.2f%%  %10d %6.2f%%" % [type, n, 100.0 * n / count, b, 100.0 * b / bytes]
+  end
+end

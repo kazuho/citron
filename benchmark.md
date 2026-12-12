@@ -68,6 +68,56 @@ For decode, count one read per active weight. This checkpoint uses 1.2834 GB of 
 
 For the separate CPU experiment, run `rake metal_cpu` then `build/bench-metal-cpu "$model"`. This compares a read-only scan with dot products on the same allocation. It omits layer synchronization, activation preparation, attention, state updates and sampling.
 
+## CPU generation on M4 Pro
+
+On the 24 GB M4 Pro, the following command processed 45 prompt tokens and emitted 128 tokens with the UD-IQ1_S checkpoint. Omit `--cpu-threads 8` for the Metal comparison. Both runs used greedy decoding without MTP. The CLI counts the prompt through the first emitted token, then times the remaining 127 tokens.
+
+```sh
+echo 'Write a Python function that returns the first n primes. Explain why it works, then write three tests.' |
+  /usr/bin/time -l bin/citron --model "$model" --cpu-threads 8 --reasoning off \
+    --temperature 0 --presence-penalty 0 --max-output-tokens 128
+```
+
+| Backend | Startup | Prompt tokens/s | Decode tokens/s | Peak footprint |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, 8 threads | 5.49 s | 66.49 | 64.85 | 8.52 GiB |
+| Metal | 3.37 s | 35.07 | 52.50 | 9.47 GiB |
+
+These are individual cold launches with 65,536 tokens of capacity. Short prompts include first-use overhead and touch only a small part of the cache. CPU runs with one and four threads decoded at 15.27 and 49.96 tokens/s. All three CPU thread counts produced identical text. Metal generated a different implementation. With a separate 2,967-token retrieval prompt, the eight-thread CPU path returned the requested code and measured 61.17 prompt and 50.94 decode tokens/s.
+
+Run `diagnostics/active-weights "$model"` to break down active parameters and packed bytes per token by encoding. The non-routed portion includes the router, shared experts, norms, convolutions and vocabulary projection. It uses 2,316,792,960 weights (1,569,460,736 bytes). The eight selected experts per layer use 1,006,632,960 weights (231,211,008 bytes). These counts exclude MTP, embedding lookups, KV and recurrent state. The CPU partitions dense output rows across workers and assigns one expert per worker at eight threads. Set `CITRON_CPU_PROFILE=1` to report per-operation time including synchronization and the portion worker zero spent waiting.
+
+## Single-thread CPU kernels on M4 Pro
+
+Run `rake cpu_bench` and then `build/bench-cpu "$model"` with the first Qwen4-35B-A3B-UD-IQ1_S shard. Both shards must be in the same directory. Append a format such as `iq1_s` to run just that format. The NEON kernels use ARM dot product and BF16 instructions. The test runs one high-priority thread and lets macOS choose the core.
+
+Each value is the median of three runs, each with 11 timed passes after warmup. The projection tests use real weights, synthetic prepacked activations and eight experts per layer without MTP. For IQ projections the test cycles through disjoint expert sets to scan at least 128 MiB per pass and divides elapsed time by the number of sets. GB/s counts packed weight bytes only. The scan reads the same data without computing projections. F32 covers routing projections.
+
+| Format | MB/token | Scan GB/s | ggml GB/s | NEON GB/s | Speedup | NEON ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| F32 | 84.21 | 93.87 | 79.53 | 94.20 | 1.18× | 0.894 |
+| BF16 | 68.16 | 97.37 | 4.22 | 65.66 | 15.56× | 1.038 |
+| Q8_0 | 189.68 | 92.33 | 58.62 | 85.94 | 1.47× | 2.207 |
+| Q5_K | 273.94 | 92.85 | 28.46 | 44.46 | 1.56× | 6.161 |
+| Q4_K | 946.67 | 90.73 | 35.24 | 52.50 | 1.49× | 18.031 |
+| IQ2_XS | 19.40 | 96.87 | 6.66 | 7.47 | 1.12× | 2.595 |
+| IQ2_XXS | 103.81 | 93.44 | 5.85 | 7.88 | 1.35× | 13.182 |
+| IQ1_M | 29.36 | 92.91 | 4.71 | 7.74 | 1.65× | 3.791 |
+| IQ1_S | 78.64 | 93.20 | 5.06 | 8.39 | 1.66× | 9.379 |
+
+The projection times sum to 57.28 ms for NEON and 99.38 ms for ggml's per-row `vec_dot`. These isolated timings exclude file I/O, setup, activation preparation, expert selection, attention, state updates and sampling. The benchmark processes one format at a time and repacks in place without expanding the weights. A separate run peaked at 937 MiB for the benchmark process.
+
+The remaining tests use resident, consecutive embedding rows and four-tap filters. The ggml comparison uses `to_float` for embeddings and one four-element `vec_dot` call per channel for filters. The filter test excludes history updates.
+
+| Operation | ggml µs/token | NEON µs/token | NEON GB/s |
+| --- | ---: | ---: | ---: |
+| F32 convolution, 30 layers | 443.260 | 66.995 | 58.69 |
+| F16 convolution, 1 layer | 24.099 | 1.644 | 39.87 |
+| IQ4_NL main embedding, 1 × 2048 | 0.516 | 0.128 | 9.03 |
+| IQ4_NL n-grams, 16 × 128 | 0.506 | 0.129 | 8.96 |
+
+Both paths check every sampled output against a scalar reference. Q4_K, Q5_K and all IQ formats matched exactly. The other formats allow for floating-point reduction order.
+
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
 At `e5cbe3f`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.

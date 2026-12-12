@@ -40,19 +40,30 @@ module Citron
     attr_writer :sampling
     def position = @tokens.size
 
-    def initialize(model,capacity,batch,sampling,mtp:false)
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil)
+      if cpu_threads
+        raise ArgumentError, 'CPU backend requires ARM dot product and BF16' unless defined?(CPUDevice)
+        raise ArgumentError, 'CPU backend supports batch 1 without MTP' if mtp || batch != 1
+        raise ArgumentError, 'expected 1..16 CPU threads' unless cpu_threads.between?(1,16)
+      end
       @mtp = mtp
       @sampling, @batch, @capacity = sampling, batch, capacity
       @tokens = []
-      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp)
+      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu:!!cpu_threads)
       @state_bytes = @graph.state_bytes
       @embedding = MetalEmbedding.new(model)
       @initial = @embedding.checkpoint
       File.open(model.path,'rb') do |io|
-        @device = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
+        if cpu_threads
+          @device = CPUDevice.open(io.fileno,@graph.ranges,@graph.arena_bytes,capacity,cpu_threads,
+                                   @graph.commands(0,1,true),@graph.commands(0,1,false).size)
+        else
+          @device = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
+        end
       end
-      warn 'Metal %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
-        [@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
+      backend = cpu_threads ? "CPU (#{cpu_threads} threads)" : "Metal"
+      warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
+        [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
     rescue StandardError
       close
       raise
@@ -168,7 +179,11 @@ module Citron
       raise RangeError, 'context exceeded' if position+ids.size>@capacity
       @device.write(@graph.input*4,data.first)
       @device.write(@graph.ple*4,data.last)
-      @device.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
+      if defined?(CPUDevice) && @device.is_a?(CPUDevice)
+        @device.run(position,head)
+      else
+        @device.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
+      end
       if @mtp && !verify
         @device.wait
         skip = position.zero? ? 1 : 0

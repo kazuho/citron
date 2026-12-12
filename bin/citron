@@ -72,6 +72,7 @@ parser = OptionParser.new do |opts|
 
   opts.separator ''
   opts.separator 'Stdin generation options'
+  opts.on('--cpu-threads N', Integer, 'Run the single-token CPU backend with N threads') { |v| generation_options[:cpu_threads] = v } if metal
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v } unless metal
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v } unless metal
