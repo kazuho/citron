@@ -43,7 +43,7 @@ task chat_ui: :submodule do
 end
 
 desc 'Build Citron'
-task compile: [:native, :shaders]
+task compile: (RUBY_PLATFORM.include?('darwin') ? [:native] : [:native, :shaders])
 task default: [:compile, :chat_ui]
 
 desc 'Compile the extra shaders for diagnostics and experimental benchmark modes'
@@ -75,4 +75,12 @@ end
 desc 'Run the Ruby tests'
 task test: :native do
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
+end
+
+desc 'Build the macOS CPU bandwidth and packed matvec diagnostic'
+task metal_cpu: :native do
+  dir = "#{NATIVE_BUILD}/llama/ggml/src"
+  sh 'clang++', '-std=c++17', '-O3', '-mcpu=native', '-fobjc-arc', "-I#{LLAMA_SRC}/ggml/include",
+     "-I#{LLAMA_SRC}/ggml/src", 'diagnostics/bench-metal-cpu.mm', "#{dir}/libggml-cpu.a", "#{dir}/libggml-base.a",
+     '-framework','Accelerate','-framework','Foundation','-framework','Metal','-o','build/bench-metal-cpu'
 end

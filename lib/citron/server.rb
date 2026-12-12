@@ -85,8 +85,17 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil, mtp: false,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+      if defined?(MetalDevice)
+        raise ArgumentError, 'Metal context must be 1..65536' unless context_size.between?(1,65536)
+        raise ArgumentError, 'Metal supports one active session' if cache_sessions && cache_sessions!=1
+        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
+        cache_sessions = 1
+        cache_ram ||= 64
+      elsif mtp
+        raise ArgumentError, "MTP requires Metal"
+      end
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -98,7 +107,8 @@ module Citron
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
+                               sessions:cache_sessions || 4,ram_mib:cache_ram || 8192,metal:defined?(MetalDevice),mtp:mtp)
       @slot = Mutex.new
       @created = Time.now.to_i
     end

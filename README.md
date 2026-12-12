@@ -1,6 +1,6 @@
 # Citron
 
-Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
+Citron is a Ruby inference engine for long contexts and agentic work with Qwen4-35B-A3B. The Radeon RX 7900 XTX backend targets GSQ-RCO-IQ3_XXS with a **256K-token context**. The experimental [Apple silicon backend](#apple-silicon) targets UD-IQ1_S with a **64K-token context**. The prompt and response share this capacity.
 
 At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
@@ -12,6 +12,24 @@ At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
 ## Build
+
+### Apple silicon
+
+Use a recent Ruby with development headers, Rake, CMake, Make and Xcode Command Line Tools. Metal compiles the shaders at runtime. Put both [Unsloth UD-IQ1_S shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) together on a local SSD.
+
+```sh
+git submodule update --init deps/llama.cpp
+rake native
+model=/path/to/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" --reasoning off
+ruby test/metal_test.rb "$model"
+```
+
+On macOS, Citron selects Metal automatically. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. Metal keeps one active session and budgets 64 MiB for prefix checkpoints by default. The DFlash2, three-pass adapter and LangFix options below require Vulkan.
+
+Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and 4 MiB token cache fetch packed rows from SSD. Prompt processing overlaps these reads with the preceding GPU batch. The default batch is 256 tokens. Use `--prefill-batch 128` to save about 48 MiB of scratch. Large batches multiply half-precision tiles with float accumulation, so changing batch width can change the continuation.
+
+### Radeon RX 7900 XTX
 
 Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
 

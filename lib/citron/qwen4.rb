@@ -1074,7 +1074,7 @@ module Citron
   # The 21 GB PLE table stays on the host. Fetch only the sixteen rows
   # selected for this position, using the checkpoint's unsigned 64-bit hash.
   class Qwen4Embedding
-    def initialize(model)
+    def initialize(model, rows: Weights::MappedRows)
       @embedding = model.tensors.fetch('token_embd.weight')
       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
       shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
@@ -1088,8 +1088,8 @@ module Citron
       @heads = @sizes.size
       @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
       @history = Array.new(depth, @eos)
-      @main = Weights::MappedRows.new(model.path,@embedding)
-      @shard = Weights::MappedRows.new(shard_path,@table)
+      @main = rows.new(model.path,@embedding)
+      @shard = rows.new(shard_path,@table)
     rescue StandardError
       @main&.close
       raise

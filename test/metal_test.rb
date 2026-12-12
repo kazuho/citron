@@ -1,0 +1,218 @@
+ENV["CITRON_METAL_MODEL"] ||= ARGV.shift if ARGV.first&.end_with?(".gguf")
+require 'minitest/autorun'
+require_relative '../lib/citron/metal_graph'
+
+class MetalTest < Minitest::Test
+  include Citron
+
+  def test_sparse_tiles
+    path = ENV["CITRON_METAL_MODEL"]
+    skip unless path && defined?(MetalDevice)
+    dev = File.open(path,'rb') { |io| MetalDevice.open(MetalGraph.source,io.fileno,[0,4096],2*1024**2) }
+    rng = Random.new(11)
+    # Exercise a non-multiple of 16 and a different causal boundary for every query.
+    pools = 521
+    keys, scores, reference = 8192, 65536, 81920
+    dev.write(0,Array.new(16*512) { rng.rand-0.5 }.pack('e*'))
+    dev.write(keys*4,Array.new(pools*128) { rng.rand(0x3000..0x3c00) }.pack('S*'))
+    dev.submit([['pool_matrix',33,1,[0,keys,scores,pools].pack('L*')],
+                ['pool_scores',pools,16,[0,keys,reference,pools].pack('L*')]],2068,16,false)
+    dev.wait
+    got, expected = [scores,reference].map { |base| dev.read(base*4,pools*16*4).unpack('e*') }
+    error = expected.each_index.filter_map do |i|
+      (got[i]-expected[i]).abs if i%pools<(2069+i/pools)/4
+    end.max
+    assert_operator error,:<,0.0001
+
+    # Thirteen selected positions with a permuted pool order and a partial tile.
+    # Unit Q8 scales keep the reference independent of GGML.
+    selected,kv,logits,partial = 4096,8192,16384,65536
+    order = [2,0,1,3]
+    q = Array.new(4096) { rng.rand(-2..2) }
+    cache = Array.new(13*32) { Array.new(32) { rng.rand(-2..2) } }
+    dev.write(0,q.pack('e*'))
+    dev.write(selected*4,order.pack('L*'))
+    dev.write(kv*4,cache.map { |v| [0x3c00,*v].pack('Sc*') }.join)
+    dev.submit([['qk',4,1,[0,selected,kv,logits].pack('L*')],
+                ['softmax',16,1,[logits].pack('L')],
+                ['attend',32,1,[logits,selected,kv,partial,2].pack('L*')]],12,1,false)
+    dev.wait
+    sums = dev.read(partial*4,8192*4).unpack('e*')
+    error = 16.times.map do |h|
+      indices = 13.times.map { |i| (order[i/4]*4+i%4)*32+(h/8)*8 }
+      probs = indices.map do |k|
+        Math.exp(256.times.sum { |i| q[h*256+i]*cache[k+i/32][i%32] }/16.0)
+      end
+      total = probs.sum
+      256.times.map do |i|
+        wanted = indices.each_with_index.sum { |k,j| probs[j]*cache[k+16+i/32][i%32] }/total
+        (wanted-sums[h*256+i]-sums[4096+h*256+i]).abs
+      end.max
+    end.max
+    assert_operator error,:<,0.00001
+  ensure
+    dev&.close
+  end
+
+  def test_dot_products
+    path = ENV["CITRON_METAL_MODEL"]
+    skip 'set CITRON_METAL_MODEL to the first UD-IQ1_S shard' unless path && defined?(MetalDevice)
+    model = GGUF.new(path)
+    File.open(path,'rb') do |io|
+      formats = %w[Q4_K Q5_K Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS BF16 F32]
+      require 'tempfile'
+      Tempfile.create('citron-metal') do |file|
+        samples = formats.map do |fmt|
+          tensor = model.tensors.values.find { |v| v.type==fmt && v.dims[0]>=512 && v.dims[1].to_i>=64 }
+          n = tensor.dims.first
+          data = io.pread(64*Weights.row_size(tensor),tensor.offset)
+          offset = file.pos
+          file.write(data)
+          [fmt,n,offset,data]
+        end
+        file.flush
+        dev = MetalDevice.open(MetalGraph.source,file.fileno,[0,file.size],2*1024**2)
+        rng = Random.new(1234)
+        samples.each do |fmt,n,offset,data|
+          input = Array.new(n) { rng.rand-0.5 }.pack('e*')
+          dev.write(0,input)
+          cmd = ["mv_#{fmt.downcase}",4,1,[offset/4,0,n,n,4,1,0,1].pack('L*')]
+          dev.submit([cmd],0,1,false)
+          dev.wait
+          got = dev.read(n*4,16).unpack('e*')
+          values = "\0"*(64*n*4)
+          Weights.decoder(GGUF::Tensor.new(nil,nil,fmt)).call(data,values,64*n)
+          x = input.unpack('e*')
+          reference = values.unpack('e*').each_slice(n).map { |v| v.zip(x).sum { |a,b| a*b } }
+          got.each_with_index { |v,i| assert_in_delta reference[i],v,0.0001,fmt }
+          next if fmt=='F32'
+          # Feed distinct rows and check both ends of every SIMD tile.
+          scales = Array.new(32) { |i| ((i%8)+1)/8.0 }
+          dev.write(0,scales.flat_map { |s| x.map { |v| v*s } }.pack('e*'))
+          dst = 32*n
+          commands = if fmt.start_with?('IQ')
+                       # One expert, four groups, each group covers eight slots.
+                       ids,plan = dst+2048,dst+2080
+                       dev.write(ids*4,"\0"*132)
+                       [['plan_experts',256,1,[ids,plan].pack('L*')],
+                        ["tile_group_#{fmt.downcase}",1,32,[offset/4,0,dst,n,64,ids,plan,0].pack('L*')]]
+                     else
+                       [["tile_#{fmt.downcase}",1,1,[offset/4,0,dst,n,64].pack('L*')]]
+                     end
+          dev.submit(commands,0,4,false)
+          dev.wait
+          tiled = dev.read(dst*4,32*64*4).unpack('e*')
+          error = tiled.each_with_index.map { |v,i| (reference[i%64]*scales[i/64]-v).abs }.max
+          assert_operator error,:<,0.002*reference.map(&:abs).max,fmt
+        end
+      ensure
+        dev&.close
+      end
+    end
+  end
+end
+
+class MetalRowTest < Minitest::Test
+  def test_packed_rows
+    skip unless defined?(Citron::MetalDevice)
+    require 'tempfile'
+    Tempfile.create('citron-rows') do |file|
+      cache = "\0"*640
+      data = Random.new(42).bytes(192+72*300)
+      file.binmode
+      file.write(data)
+      file.flush
+      [ [54,54,111,0,299], [0,54,299], (0...300).to_a.reverse ].each do |ids|
+        output = Citron::MetalDevice.rows(file.fileno,192,72,300,cache,ids.pack('L*'))
+        assert_equal ids.map { |i| data.byteslice(192+72*i,72) }.join,output
+      end
+      assert_raises(RangeError) { Citron::MetalDevice.rows(file.fileno,192,72,300,cache,[300].pack('L')) }
+    end
+  end
+end
+
+class MetalGenerationTest < Minitest::Test
+  include Citron
+
+  def test_chunking_and_rewind
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice)
+    require_relative '../lib/citron/metal'
+    sampling = Sampling.new(temperature:0)
+    model = GGUF.new(path)
+    target = MetalTarget.new(model,65536,32,sampling)
+    ids = Array.new(37) { |i| i*117+1 }
+    target.prefill(ids.first(7))
+    saved = target.snapshot
+    target.prefill(ids.drop(7))
+    expected = target.step(333)
+    target.rewind(7,saved)
+    ids.drop(7).each { |i| target.prefill([i]) }
+    assert_equal expected,target.step(333)
+    target.rewind(0,nil)
+    target.prefill(ids)
+    # SIMD matrix prefill rounds tiles to half, unlike scalar decode.
+    # Check the greedy decision and then exact repeatability at fixed width.
+    tiled = target.step(333)
+    assert_equal expected.unpack1('L'),tiled.unpack1('L')
+    target.rewind(0,nil)
+    target.prefill(ids)
+    assert_equal tiled,target.step(333)
+    # Enter the sparse path with more than 512 completed pools, then
+    # compare batched and scalar execution over the cutoff.
+    target.prefill(Array.new(2046-target.position,123))
+    prefix = target.snapshot
+    tail = (1..12).to_a
+    target.prefill(tail)
+    sparse = target.step(88)
+    target.rewind(2046,prefix)
+    tail.each { |i| target.prefill([i]) }
+    assert_equal sparse,target.step(88)
+  ensure
+    target&.close
+  end
+end
+
+class MetalMTPTest < Minitest::Test
+  include Citron
+
+  def test_greedy_mtp_matches_target
+    path = ENV['CITRON_METAL_MODEL']
+    skip unless path && defined?(MetalDevice)
+    require_relative '../lib/citron'
+    require_relative '../lib/citron/metal'
+    sampling = Sampling.new(temperature:0,reasoning:'off')
+    model = GGUF.new(path)
+    vocab = Vocab.open(path)
+    ids = Vocab.tokens(vocab,sampling.format_prompt('Write a Ruby method that adds two numbers. Respond with the code only.'))
+    require_relative '../lib/citron/prompt_cache'
+    outputs = [false,true].map do |mtp|
+      result = []
+      cache = PromptCache.new(model,vocab,65536,metal:true,mtp:mtp,sessions:1,ram_mib:64)
+      generate = lambda do |output|
+        cache.generate(ids,48,sampling:sampling,reuse:true,seed:1) { |id| output << id }
+      end
+      generate.call(result)
+      if mtp
+        # Keep evaluating the draft cache, but force an incorrect proposal
+        # at every verification to exercise rollback across pool boundaries.
+        cache.instance_variable_get(:@target).define_singleton_method(:propose) do |anchor,params|
+          super(anchor,params)
+          {0=>1.0}
+        end
+        rejected = []
+        generate.call(rejected)
+        assert_equal ids.size-1,cache.cached_tokens
+        assert_equal result,rejected
+      end
+      warn result.map { |id| Vocab.piece(vocab,id) }.join
+      result
+    ensure
+      cache&.close
+    end
+    refute_empty outputs.first
+    assert_equal outputs.first, outputs.last
+  ensure
+    Vocab.close(vocab) if vocab
+  end
+end

@@ -48,6 +48,26 @@ At `e5cbe3f`, a single RX 7900 XTX served the IQ3_XXS Python prompt with 65,024 
 
 To reproduce, start `bin/citron --listen 8080 --model "$model"`, adding `--draft "$draft_gguf"` for DFlash2. POST the frozen Python prompt from `build/verifier/strata-code.prompt` verbatim to `/v1/completions` with `prompt_cache_key` set to `A`, `temperature` and `presence_penalty` set to zero, and `max_tokens` set to 20. Send three short prompts with keys `B`, `C`, and `D` to park A. Time the original A request again, then repeat it with `cache_prompt` set to `false` for the full-prefill control. The default session count and host memory budget were used in both modes.
 
+## Apple silicon Metal backend
+
+On a 24 GB M4 Pro, the UD-IQ1_S target processed the 65,024-token Python prompt at **441.10 tokens/s** and generated at **47.44 tokens/s**. This single fresh greedy run used batch 256, a 65,536-token context and no MTP. It returned all three codes in order. The peak memory footprint reported by macOS was **9.54 GiB**. The earlier implementation measured 346.91 and 42.05 tokens/s before parallel residual normalization and the new attention and indexer matrix kernels. The Radeon measurements use a different quantization and batch size.
+
+Use the same frozen Python fixture from [the reproduction instructions](#reproduce-the-iq3_xxs-results) and set `model` to the first UD-IQ1_S shard. Run each command separately.
+
+```sh
+/usr/bin/time -l bin/citron --raw-prompt --model "$model" --context-size 65536 \
+    --max-output-tokens 256 --seed 42 --temperature 0 --top-p 0.95 --top-k 20 \
+    --min-p 0 --presence-penalty 0 --repetition-penalty 1 < build/verifier/strata-code.prompt
+ruby diagnostics/bench-metal "$model" 256 quick 65024
+ruby diagnostics/bench-metal "$model" 256 decode 65024
+```
+
+The first command measures fresh prefill and generation. The diagnostic measures a warm graph with synthetic input, zero prior KV and real weights. It excludes tokenization, row fetches and sampling. The `decode` mode repeats selected kernels to estimate their cost. Cache effects and noise make those estimates non-additive.
+
+For decode, count one read per active weight. This checkpoint uses 1.2834 GB of non-routed weights before the head, 0.2312 GB from eight experts per layer and a 0.2861 GB output matrix per token. Multiply the total by the emitted rate and divide by the measured 512 MiB sequential GPU read rate. This ratio measures useful weight throughput. It excludes KV, state and temporary traffic. Prefill reuses each weight across many positions, so that ratio does not measure prefill efficiency.
+
+For the separate CPU experiment, run `rake metal_cpu` then `build/bench-metal-cpu "$model"`. This compares a read-only scan with dot products on the same allocation. It omits layer synchronization, activation preparation, attention, state updates and sampling.
+
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
 At `e5cbe3f`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.

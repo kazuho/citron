@@ -1,0 +1,83 @@
+#!/usr/bin/env ruby
+# ruby diagnostics/bench-metal FIRST.gguf [WIDTH] [quick|profile|decode] [POSITION]
+# Replay projection kernels to estimate the GPU time of a category.
+# The second application uses the same data, so cache hits can affect it.
+require_relative '../lib/citron/metal'
+include Citron
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+model = GGUF.new(ARGV.fetch(0))
+batch = Integer(ARGV[1] || MetalGraph::DEFAULT_BATCH)
+graph = MetalGraph.new(model,65536,batch)
+embedding = MetalEmbedding.new(model)
+# Measure read bandwidth over the same allocation used by the graph.
+# Each SIMD group reduces 8 KiB and writes one checksum into unused logits.
+source = MetalGraph.source + <<~MSL
+  kernel void stream_weights(device const uint4 *w [[buffer(0)]], device uint *a [[buffer(1)]],
+      constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+      uint4 s=0;
+      for(uint j=0;j<16;j++) s+=w[(i/32)*512+j*32+l];
+      uint v=simd_sum(s.x+s.y+s.z+s.w);
+      if(!l) a[p[0]+i/32]=v;
+  }
+MSL
+dev = File.open(model.path,'rb') { |io| MetalDevice.open(source,io.fileno,graph.ranges,graph.arena_bytes) }
+stream = [['stream_weights',65536,1,[graph.logits].pack('L')]]
+time = Array.new(12) do
+  dev.submit(stream,0,1,false)
+  dev.wait
+end.drop(1).sort[5]
+bandwidth = 512*1024**2/time/1e9
+active = model.tensors.values.sum do |v|
+  next 0 if v.name.start_with?('blk.40.', 'token_embd.')
+  Weights.row_size(v)*v.dims.drop(1).reduce(1,:*)/(v.name.include?('_exps.') ? 32 : 1)
+end
+puts '512 MiB GPU read %.1f GB/s, %.4f GB active weights/token' % [bandwidth,active/1e9]
+rng = Random.new(17)
+(ARGV[2]=='decode' ? [1] : [1,batch]).each do |n|
+  pos = Integer(ARGV[3] || 0)
+  ops = graph.commands(pos,n,n==1)
+  data = embedding.tokens(Array.new(n) { rng.rand(100000) })
+  dev.write(graph.input*4,data.first)
+  dev.write(graph.ple*4,data.last)
+  # Repeat only kernels that can be reissued without advancing state or
+  # appending to the current expert plan.
+  groups = ops.group_by do |name,x|
+    case name
+    when /^(?:m[mv]|tile)_/
+      if x==MetalGraph::VOCAB
+        'head'
+      elsif name.include?('iq')
+        name
+      else
+        name.split('_',2).last
+      end
+    when 'qk','attend','attention_gate' then 'attention'
+    when 'pool_scores','pool_matrix','select_pools' then 'selection'
+    when 'norm','rms','mix_q4','low_rank' then name
+    end
+  end
+  run = lambda do |cmd|
+    start = clock
+    dev.submit(cmd,pos,n,false)
+    encoded = clock
+    gpu = dev.wait
+    [(clock-start)*1000,(encoded-start)*1000,gpu*1000]
+  end
+  run.call(ops)
+  base = Array.new(n==1 ? 10 : 3) { run.call(ops) }.transpose.map { |v| v.sort[v.size/2] }
+  puts "width %d  %.1f t/s  %.2f ms total  %.2f ms encode  %.2f ms GPU" % [n,n*1000/base.first,*base]
+  if n==1
+    useful = active/base.first/1e6
+    puts '  useful weights %.1f GB/s, %.1f%% of streaming' % [useful,100*useful/bandwidth]
+  end
+  next if ARGV[2]=='quick'
+  groups.each_key do |group|
+    next unless group
+    repeated = groups[group].map(&:object_id).to_h { |id| [id,true] }
+    replay = ops.flat_map { |cmd| repeated[cmd.object_id] ? [cmd,cmd,cmd] : [cmd] }
+    delta = Array.new(n==1 ? 5 : 2) { (run.call(replay).last-run.call(ops).last)/2 }
+    puts "  %-12s %.3f ms" % [group,delta.sort[delta.size/2]]
+  end
+end
+dev.close
+embedding.close

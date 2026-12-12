@@ -5,17 +5,17 @@ module Citron
   module Generation
     extend self
 
-    def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
+    def run(path, prompt, limit=nil, context_size: nil, mtp: false, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
-      capacity = context_size || 262_144
+      capacity = context_size || (defined?(MetalDevice) ? 65_536 : 262_144)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
-      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, draft: draft, langfix: langfix, looped: looped,
+      generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, mtp: mtp, draft: draft, langfix: langfix, looped: looped,
                seed: seed, prefill_batch: prefill_batch, gpu_index: gpu_index, start: start,
                dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence, dflash2_adaptive: dflash2_adaptive) do |id|
         STDOUT.write(Vocab.piece(vocab,id))
@@ -31,7 +31,7 @@ module Citron
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)
     end
 
-    def generate(model, vocab, ids, limit, sampling:, capacity:, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
+    def generate(model, vocab, ids, limit, sampling:, capacity:, mtp: false, draft: nil, langfix: false, looped: nil, seed: draft ? 42 : 1,
                  gpu_index: nil, prefill_batch: nil, dflash2_width: nil, dflash2_confidence: nil,
                  dflash2_adaptive: nil, start: clock, &emit)
       raise ArgumentError, 'expected a positive output limit' if limit && !limit.positive?
@@ -50,6 +50,11 @@ module Citron
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
+      if defined?(MetalDevice)
+        raise ArgumentError, 'Metal supports the standard target only' if draft || looped || langfix || gpu_index
+        return metal(model,vocab,ids,limit,sampling,capacity,prefill_batch,seed,start,mtp,&emit)
+      end
+      raise ArgumentError, "MTP requires Metal" if mtp
       batch = prefill_batch || Qwen4.prefill_batch(ids.size, model: model, capacity: capacity, verifier: !!draft, looped: looped)
       looped = Weights.loop_adapter(looped) if looped
       if draft
@@ -80,6 +85,28 @@ module Citron
         warn device if active.empty?
         with_groups(groups, gpu_index, active + [[graph,ctx,arena]], &work)
       end
+    end
+
+    def metal(model,vocab,ids,limit,sampling,capacity,batch,seed,start,mtp)
+      require_relative 'metal'
+      batch ||= MetalGraph::DEFAULT_BATCH
+      target = MetalTarget.new(model,capacity,batch,sampling,mtp:mtp)
+      rng = Random.new(seed)
+      ready = clock
+      warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start,ids.size,batch,capacity]
+      target.prefill(ids[0...-1])
+      anchor = sampling.sample(target.step(ids.last),rng)
+      generated = 0
+      first = nil
+      target.decode(vocab,anchor,limit,sampling,rng,seed) do |id|
+        yield id
+        first ||= clock
+        generated += 1
+      end
+      warn 'prompt eval %.2f tokens/s' % (ids.size/(first-ready)) if first
+      warn 'decode %.2f tokens/s' % ((generated-1)/(clock-first)) if generated>1
+    ensure
+      target&.close
     end
 
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)

@@ -32,6 +32,9 @@ class ServerTest < Minitest::Test
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
           yield sampling, seed, limit if block_given?
+          # Consecutive calls on macOS can return the same monotonic time.
+          now = 0.0
+          timings.define_singleton_method(:clock) { now += 1.0 }
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
           pieces.each_index(&emit) unless limit.zero?

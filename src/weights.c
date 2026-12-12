@@ -1,5 +1,7 @@
 #include <stdint.h>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -40,9 +42,11 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
             madvise((void *)page, row - page + stride, MADV_WILLNEED);
         }
     }
+#ifdef _OPENMP
     int threads = omp_get_max_threads();
     if (threads > 8) threads = 8;
     #pragma omp parallel for schedule(static) num_threads(threads) if(count >= 256 && (size_t)count*cols >= 262144)
+#endif
     for (int i = 0; i < count; ++i) {
         float *row = out + (size_t)i * copies * cols;
         const uint8_t *src = table + ids[i] * stride;

@@ -9,7 +9,8 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, metal: false, mtp: false)
+      @metal, @mtp = metal, mtp
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -73,7 +74,9 @@ module Citron
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
       timings&.finish_prompt
-      if @drafter
+      if @metal
+        @target.decode(@vocab,token,limit,sampling,rng,seed,&emit)
+      elsif @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
@@ -95,6 +98,16 @@ module Citron
     private
 
     def bind(sampling,prompt_tokens)
+      if @metal
+        require_relative 'metal'
+        unless @target
+          @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp)
+          @lifetime = Compute::Lifetime.new
+          @lifetime.defer { @target.close }
+        end
+        @target.sampling = sampling
+        return
+      end
       # Record the long-prompt schedules once; the same graphs accept short tails.
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k

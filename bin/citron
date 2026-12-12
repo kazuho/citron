@@ -5,7 +5,8 @@ require_relative '../lib/citron/sampling'
 
 model = nil
 limit = nil
-context_size = 262_144
+metal = RUBY_PLATFORM.include?('darwin')
+context_size = metal ? 65_536 : 262_144
 gpu_index = nil
 listen = false
 server_options = {}
@@ -34,14 +35,18 @@ parser = OptionParser.new do |opts|
     end
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
-  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
-    raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
-    gpu_index = index
+  opts.on('--context-size N', Integer, "Context capacity in tokens (default #{context_size})") { |n| context_size = n }
+  if metal
+    opts.on('--mtp', 'Use the embedded Metal drafter (one proposal)') { request_defaults[:mtp] = true }
+  else
+    opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RX 7900 XTX)') do |index|
+      raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
+      gpu_index = index
+    end
+    opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
+    opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
+    opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   end
-  opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
-  opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
-  opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
@@ -56,11 +61,11 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
-  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
+  opts.on('--cache-sessions N', Integer, "Cached sessions including the active one (default #{metal ? 1 : 4})") do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
-  opts.on('--cache-ram MIB', Integer, 'Host cache payload budget in MiB (default 8192)') do |v|
+  opts.on('--cache-ram MIB', Integer, "Host cache payload budget in MiB (default #{metal ? 64 : 8192})") do |v|
     raise OptionParser::InvalidArgument, 'cache-ram must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
@@ -68,9 +73,9 @@ parser = OptionParser.new do |opts|
   opts.separator ''
   opts.separator 'Stdin generation options'
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
-  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
-  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
-  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
+  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v } unless metal
+  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v } unless metal
+  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v } unless metal
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
 end
 begin
