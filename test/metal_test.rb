@@ -61,6 +61,8 @@ class MetalTest < Minitest::Test
     dev = File.open(path,'rb') do |io|
       MetalDevice.open(MetalGraph.source,io.fileno,[weight.offset,2048*256*4],4*1024**2)
     end
+    # Kernels read the CPU decoder's layout.
+    dev.pack([[0,'F32',256,2048,false]])
     rng = Random.new(5)
     n = 12
     dev.write(0,Array.new(n*2048) { rng.rand-0.5 }.pack('e*'))
@@ -109,6 +111,8 @@ class MetalTest < Minitest::Test
         end
         file.flush
         dev = MetalDevice.open(MetalGraph.source,file.fileno,[0,file.size],4*1024**2)
+        # Kernels read the CPU decoder's layout. Each sample is 64 rows.
+        dev.pack(samples.map { |fmt,n,offset,_| [offset/4,fmt,64,n,false] })
         rng = Random.new(1234)
         samples.each do |fmt,n,offset,data|
           input = Array.new(n) { rng.rand-0.5 }.pack('e*')

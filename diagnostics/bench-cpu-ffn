@@ -21,7 +21,7 @@ begin
   vocab = Vocab.open(path)
   prompt = "Write a Python function that returns the first n primes. Explain why it works, then write three tests.\n"
   ids = Vocab.tokens(vocab,sampling.format_prompt(prompt))
-  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads:8)
+  target = MetalTarget.new(GGUF.new(path),65536,MetalGraph::DEFAULT_BATCH,sampling,cpu_threads:8)
   device = target.instance_variable_get(:@device)
   device.ffn_schedule = 'serial'
   target.prefill(ids[0...-1])

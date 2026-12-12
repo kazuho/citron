@@ -131,6 +131,25 @@ static VALUE write_arena(VALUE self, VALUE offset, VALUE data) {
 
 // Commands use word offsets into two bound buffers. Batch position is
 // separate so that a recorded graph can be reused throughout generation.
+// Shared-storage buffers for a CPU decoder attached to this device.
+void citron_metal_memory(VALUE self, void **weights, size_t *weight_bytes, void **arena, size_t *arena_bytes) {
+    CitronDevice *d = get_device(self);
+    *weights = d.weights.contents;
+    *weight_bytes = d.weights.length;
+    *arena = d.arena.contents;
+    *arena_bytes = d.arena.length;
+}
+
+// Convert the listed matrices to the CPU decoder's layout, which every
+// Metal kernel reads. Run once, right after loading the weights.
+static VALUE pack_weights(VALUE self, VALUE list) {
+    CitronDevice *d = get_device(self);
+    if (d.pending)
+        rb_raise(rb_eRuntimeError, "Metal work in flight");
+    citron_pack_weights(d.weights.contents, d.weights.length, list);
+    return self;
+}
+
 static VALUE submit(VALUE self, VALUE commands, VALUE position, VALUE count, VALUE save) {
     @autoreleasepool {
         CitronDevice *d = get_device(self);
@@ -282,6 +301,7 @@ void citron_init_compute(VALUE citron) {
     VALUE klass = rb_define_class_under(citron, "MetalDevice", rb_cObject);
     rb_undef_alloc_func(klass);
     rb_define_singleton_method(klass, "open", open_device, 4);
+    rb_define_method(klass, "pack", pack_weights, 1);
     rb_define_method(klass, "close", close_device, 0);
     rb_define_method(klass, "read", read_arena, 2);
     rb_define_method(klass, "copy", copy_arena, 3);

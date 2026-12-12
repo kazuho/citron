@@ -25,7 +25,7 @@ end
 begin
   sampling = Sampling.new(temperature:0,reasoning:'off',presence_penalty:0)
   vocab = Vocab.open(path)
-  target = MetalTarget.new(GGUF.new(path),65536,1,sampling,cpu_threads:CPUDevice.performance_cores)
+  target = MetalTarget.new(GGUF.new(path),65536,MetalGraph::DEFAULT_BATCH,sampling,cpu_threads:CPUDevice.performance_cores)
   device = target.instance_variable_get(:@device)
   graph = target.instance_variable_get(:@graph)
   ops = graph.commands(0,1,true)

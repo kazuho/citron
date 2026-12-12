@@ -254,7 +254,10 @@ class CPUDeviceTest < Minitest::Test
     saved = target.snapshot
     device = target.instance_variable_get(:@device)
     device.ffn_schedule = 'serial'
-    target.prefill([456,567])
+    # Metal prefills and the CPU decodes with different arithmetic, so the
+    # reference takes the same single-token steps as the replays.
+    target.step(456)
+    target.step(567)
     expected = target.step(678)
     %w[serial static dynamic rejoin].each do |schedule|
       target.rewind(3,saved)
@@ -268,7 +271,9 @@ class CPUDeviceTest < Minitest::Test
     following = target.step(789)
     target.rewind(3,saved)
     device.trace_reset
-    target.prefill([456,567])
+    target.step(456)
+    target.step(567)
+    device.trace_reset
     assert_equal expected,target.step(678)
     assert_equal 1_793_867_776,device.trace_data.sum(&:last)
     %i[empty pack scan stream flat_dense flat_iq hot_iq tiled_iq].each { |probe| device.probe(probe) }

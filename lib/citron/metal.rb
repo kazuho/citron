@@ -40,10 +40,11 @@ module Citron
     attr_writer :sampling
     def position = @tokens.size
 
+    # Metal always prefills. With cpu_threads the CPU decodes, attached to the
+    # Metal device's weights and arena: the handoff copies nothing.
     def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil)
       if cpu_threads
-        raise ArgumentError, 'CPU backend requires ARM dot product and BF16' unless defined?(CPUDevice)
-        raise ArgumentError, 'CPU backend requires batch 1' if batch != 1
+        raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
         qk = ENV.fetch('CITRON_CPU_QK','group')
         raise ArgumentError, 'expected group or sdot for CITRON_CPU_QK' unless %w[group sdot].include?(qk)
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
@@ -52,22 +53,23 @@ module Citron
       @mtp, @cpu = mtp, !!cpu_threads
       @sampling, @batch, @capacity = sampling, batch, capacity
       @tokens = []
-      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu:!!cpu_threads)
+      @graph = MetalGraph.new(model,capacity,batch,mtp:mtp,cpu_decode:@cpu)
       @state_bytes = @graph.state_bytes
       @embedding = MetalEmbedding.new(model)
       @initial = @embedding.checkpoint
       File.open(model.path,'rb') do |io|
-        if cpu_threads
-          @device = CPUDevice.open(io.fileno,@graph.ranges,@graph.arena_bytes,capacity,cpu_threads,
-                                   @graph.commands(0,1,true),@graph.commands(0,1,false).size)
-          @device.attention_mode = qk.to_sym
-          @graph.cpu_mtp(@device) if mtp
-        else
-          @device = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
-        end
+        @gpu = MetalDevice.open(MetalGraph.source,io.fileno,@graph.ranges,@graph.arena_bytes)
       end
-      backend = cpu_threads ? "CPU (#{cpu_threads} threads)" : "Metal"
-      backend += " with Q8 SDOT attention scores" if cpu_threads && qk=='sdot'
+      @gpu.pack(@graph.packed_matrices)
+      if @cpu
+        @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
+        @cpu_device.attention_mode = qk.to_sym
+        @graph.cpu_mtp(@cpu_device) if mtp
+      end
+      # Single-token steps, drafts and verification run here.
+      @device = @cpu_device || @gpu
+      backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
+      backend += " with Q8 SDOT attention scores" if @cpu && qk=='sdot'
       warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
         [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
     rescue StandardError
@@ -76,7 +78,9 @@ module Citron
     end
 
     def close
-      @device&.close
+      # The CPU decoder uses the Metal device's memory, so close it first.
+      @cpu_device&.close
+      @gpu&.close
       @embedding&.close
     end
 
@@ -100,11 +104,11 @@ module Citron
         # While the GPU processes the previous chunk, read and deduplicate
         # the next chunk's embedding rows into independent CPU staging.
         data = @embedding.tokens(chunk)
-        @device.wait
+        @gpu.wait
         submit(chunk,data,false)
         yield position-chunk.size,chunk.size if block_given?
       end
-      @device.wait
+      @gpu.wait
     end
 
     def step(id)
@@ -172,8 +176,9 @@ module Citron
                          @sampling.presence_penalty,@sampling.repetition_penalty)
     end
 
-    def draft(pos,n,head,skip:0)
-      if @cpu
+    # Prompt chunks draft on Metal; decoding drafts one token on the decoder.
+    def draft(pos,n,head,skip:0,prefill:false)
+      if @cpu && !prefill
         # Cache an accepted draft against the anchor's target residual.
         if skip==1
           remember(0)
@@ -181,27 +186,31 @@ module Citron
         end
         return @device.draft(pos,head)
       end
-      @device.submit(@graph.commands(pos,n,head,draft:true,skip:skip),pos,n,false)
-      @device.wait
+      @gpu.submit(@graph.commands(pos,n,head,draft:true,skip:skip),pos,n,false)
+      @gpu.wait
     end
 
     def remember(row)
       @device.copy(@graph.previous*4,(@graph.hidden+row*8192)*4,8192*4)
     end
 
+    # Prompt chunks (head false) run on Metal; steps and verification on the
+    # decoder, which is the CPU when one is attached.
     def submit(ids,data,head,verify:false)
       raise RangeError, 'context exceeded' if position+ids.size>@capacity
-      @device.write(@graph.input*4,data.first)
-      @device.write(@graph.ple*4,data.last)
-      if @cpu
+      prefill = !head
+      device = prefill ? @gpu : @device
+      device.write(@graph.input*4,data.first)
+      device.write(@graph.ple*4,data.last)
+      if @cpu && !prefill
         verify ? @device.verify(position) : @device.run(position,head)
       else
-        @device.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
+        @gpu.submit(@graph.commands(position,ids.size,head),position,ids.size,verify)
       end
       if @mtp && !verify
-        @device.wait
+        device.wait
         skip = position.zero? ? 1 : 0
-        draft(position+skip-1,ids.size-skip,false,skip:skip) if ids.size>skip
+        draft(position+skip-1,ids.size-skip,false,skip:skip,prefill:prefill) if ids.size>skip
         remember(ids.size-1)
       end
       @tokens.concat(ids)

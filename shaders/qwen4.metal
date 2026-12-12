@@ -16,20 +16,163 @@ inline float sigmoid(float x) { return 1/(1+exp(-x)); }
 inline float silu(float x) { return x*sigmoid(x); }
 constant float eps = 1e-6f;
 
-// A lane expands only 16 weights at a time with ggml's Metal block readers.
-// Routed gate/up use a shared input. Down uses one input per selected expert.
-#define MATRIX(name, type, block, decode) \
+// ---------------------------------------------------------------------------
+// Weights use the CPU decoder's layout, packed once in place at load:
+//   Q4_K, Q5_K, Q8_0: four consecutive rows share a panel per block. Bytes
+//     interleave in four-byte groups (row u at offset 4u); Q5_K stores each
+//     run of eight five-bit values in five byte planes.
+//   F32, BF16: complete groups of four rows interleave 16-byte chunks.
+//   IQ1_S, IQ1_M: each block keeps its size; scales and grid indices are
+//     re-packed into dense bit fields.
+//   IQ2_XXS, IQ2_XS: unchanged.
+// rd<F>(w, r, i, cols, rows, v) expands weights 16i..16i+15 of row r, where
+// rows counts all rows of the tensor (experts included). Each reader
+// reproduces ggml's dequantize_* arithmetic for the original block.
+// ---------------------------------------------------------------------------
+enum { F_Q4_K, F_Q5_K, F_Q8_0, F_F32, F_BF16, F_IQ1_S, F_IQ1_M, F_IQ2_XXS, F_IQ2_XS };
+
+// Address of float4 c of row r in an interleaved F32 matrix.
+inline device const float4 *f32_at(device const float *w, uint r, uint c, uint cols, uint rows) {
+    if(r>=(rows&~3u)) return (device const float4 *)(w+ulong(r)*cols)+c;
+    return (device const float4 *)(w+ulong(r/4)*4*cols)+4*c+r%4;
+}
+// Address of the eight bf16 values of 16-byte chunk c of row r.
+inline device const ushort *bf16_at(device const float *w, uint r, uint c, uint cols, uint rows) {
+    device const ushort *b=(device const ushort *)w;
+    if(r>=(rows&~3u)) return b+ulong(r)*cols+8*c;
+    return b+ulong(r/4)*4*cols+32*c+8*(r%4);
+}
+
+// Six-bit scale and minimum of sub-block sub, row u of a K-quant panel.
+inline uchar2 k_scale_min(device const uchar *pn, ushort sub, ushort u) {
+    if(sub<4) return uchar2(pn[16+4*sub+u]&63, pn[32+4*sub+u]&63);
+    ushort s=sub-4;
+    uchar e=pn[48+4*s+u];
+    return uchar2((e&0xF)|((pn[16+4*s+u]&0xC0)>>2), (e>>4)|((pn[32+4*s+u]&0xC0)>>2));
+}
+
+// Five-bit fields from two adjacent Q5_K planes, four byte lanes at a
+// time: pair lanes 0,2 and 1,3 as 16-bit halves of a word, shift once,
+// and turn each field into an exact half by OR-ing it into 1024's mantissa.
+inline void q5_fields(uint lo, uint hi, ushort shift, thread half4 &f0, thread half4 &f1) {
+    uint e02=(lo&0x00FF00FFu)|((hi&0x00FF00FFu)<<8), e13=((lo>>8)&0x00FF00FFu)|(hi&0xFF00FF00u);
+    e02>>=shift; e13>>=shift;
+    half2 a=as_type<half2>((e02&0x001F001Fu)|0x64006400u)-half2(1024);
+    half2 b=as_type<half2>((e13&0x001F001Fu)|0x64006400u)-half2(1024);
+    half2 c=as_type<half2>(((e02>>5)&0x001F001Fu)|0x64006400u)-half2(1024);
+    half2 d=as_type<half2>(((e13>>5)&0x001F001Fu)|0x64006400u)-half2(1024);
+    f0=half4(a.x,b.x,a.y,b.y);
+    f1=half4(c.x,d.x,c.y,d.y);
+}
+
+// Byte j of the original 12-byte scale array for panel row u.
+inline uchar k_scale_byte(device const uchar *pn, ushort j, ushort u) { return pn[16+16*(j/4)+4*(j%4)+u]; }
+
+// Eleven- or twelve-bit field at bit position pos of a byte array.
+inline uint bits_at(device const uchar *b, uint pos, uint width) {
+    device const uchar *q=b+pos/8;
+    uint v=uint(q[0])|(uint(q[1])<<8);
+    if(pos%8+width>16) v|=uint(q[2])<<16;
+    return (v>>(pos%8))&((1u<<width)-1);
+}
+
+template<int F>
+inline void rd(device const float *w, uint r, uint i, uint cols, uint rows, thread float4x4 &v) {
+    if(F==F_F32) {
+        for(ushort j=0;j<4;j++) v[j]=*f32_at(w,r,4*i+j,cols,rows);
+    } else if(F==F_BF16) {
+        for(ushort h=0;h<2;h++) {
+            device const ushort *q=bf16_at(w,r,2*i+h,cols,rows);
+            for(ushort j=0;j<8;j++) v[2*h+j/4][j%4]=as_type<float>(uint(q[j])<<16);
+        }
+    } else if(F==F_Q8_0) {
+        uint nb=cols/32, b=i/2, il=i%2, u=r%4;
+        device const uchar *pn=(device const uchar *)w+(ulong(r/4)*nb+b)*136;
+        float d=*(device const half *)(pn+2*u);
+        for(ushort j=0;j<4;j++) v[j]=float4(*(device const char4 *)(pn+8+16*(4*il+j)+4*u))*d;
+    } else if(F==F_Q4_K || F==F_Q5_K) {
+        constexpr uint size=F==F_Q4_K ? 576 : 704;
+        uint nb=cols/256, b=i/16, u=r%4;
+        ushort il=i%16, c=il/4, sub=(il/4)*2+(il&3)/2;
+        device const uchar *pn=(device const uchar *)w+(ulong(r/4)*nb+b)*size;
+        uchar2 sm=k_scale_min(pn,sub,u);
+        half dh=*(device const half *)(pn+2*u), mh=*(device const half *)(pn+8+2*u);
+        if(F==F_Q4_K) {
+            const float d=(il&3)<2 ? float(dh) : float(dh)/16.f;
+            const float dl=d*sm[0], ml=float(mh)*sm[1];
+            const ushort mask=(il&3)<2 ? 0x0F : 0xF0;
+            for(ushort j=0;j<4;j++) {
+                uchar4 q=*(device const uchar4 *)(pn+64+128*c+16*(4*(il&1)+j)+4*u);
+                for(ushort k=0;k<4;k++) v[j][k]=dl*(q[k]&mask)-ml;
+            }
+        } else {
+            const float d=(il&3)<2 ? float(dh) : float(dh)/16.f;
+            const float dl=d*sm[0], ml=float(mh)*sm[1];
+            // Values 4*(il&1)..+3 of each byte lane sit in bits 20*(il&1)
+            // ..+19 of its 40-bit word: fields 0,1 and 2,3 in plane pairs.
+            ushort h=(il>>1)&1, first=(il&1) ? 2 : 0;
+            uint plane[3];
+            for(ushort k=0;k<3;k++) {
+                ushort q=first+k;
+                plane[k]=*(device const uint *)(pn+(q<4 ? 64+128*c+16*(4*h+q) : 576+16*(2*c+h))+4*u);
+            }
+            half4 f[4];
+            q5_fields(plane[0],plane[1],(il&1) ? 4 : 0,f[0],f[1]);
+            q5_fields(plane[1],plane[2],(il&1) ? 6 : 2,f[2],f[3]);
+            const float scale=(il&3)<2 ? 1.f : 16.f;
+            for(ushort e=0;e<4;e++) v[e]=dl*(float4(f[e])*scale)-ml;
+        }
+    } else if(F==F_IQ1_S) {
+        uint nb=cols/256;
+        device const uchar *b=(device const uchar *)w+(ulong(r)*nb+i/16)*sizeof(block_iq1_s);
+        ushort il16=i%16, g=il16/2, il=il16%2;
+        uchar nib=(b[2+g%4]>>(4*(g/4)))&15;
+        const float d=*(device const half *)b;
+        const float dl=d*(2*(nib&7)+1);
+        const float ml=dl*((nib&8) ? -1-IQ1S_DELTA : -1+IQ1S_DELTA);
+        device const uchar *pair=b+6+11*(g/2);
+        uint base=44*(g%2)+11*2*il;
+        constant uint8_t *grid1=(constant uint8_t *)(iq1s_grid_gpu+bits_at(pair,base,11));
+        constant uint8_t *grid2=(constant uint8_t *)(iq1s_grid_gpu+bits_at(pair,base+11,11));
+        for(ushort k=0;k<4;k++) {
+            v[0][k]=dl*(grid1[k]&0xf)+ml; v[1][k]=dl*(grid1[k]>>4)+ml;
+            v[2][k]=dl*(grid2[k]&0xf)+ml; v[3][k]=dl*(grid2[k]>>4)+ml;
+        }
+    } else if(F==F_IQ1_M) {
+        uint nb=cols/256;
+        device const uchar *b=(device const uchar *)w+(ulong(r)*nb+i/16)*sizeof(block_iq1_m);
+        ushort il16=i%16, g=il16/2, il=il16%2;
+        const float d=*(device const half *)b;
+        const float dl=d*(2*bits_at(b+2,6*g+3*il,3)+1);
+        uint c1=bits_at(b+8+6*g,24*il,12), c2=bits_at(b+8+6*g,24*il+12,12);
+        const float ml1=dl*((c1&0x800) ? -1-IQ1M_DELTA : -1+IQ1M_DELTA);
+        const float ml2=dl*((c2&0x800) ? -1-IQ1M_DELTA : -1+IQ1M_DELTA);
+        constant uint8_t *grid1=(constant uint8_t *)(iq1s_grid_gpu+(c1&0x7ff));
+        constant uint8_t *grid2=(constant uint8_t *)(iq1s_grid_gpu+(c2&0x7ff));
+        for(ushort k=0;k<4;k++) {
+            v[0][k]=dl*(grid1[k]&0xf)+ml1; v[1][k]=dl*(grid1[k]>>4)+ml1;
+            v[2][k]=dl*(grid2[k]&0xf)+ml2; v[3][k]=dl*(grid2[k]>>4)+ml2;
+        }
+    } else if(F==F_IQ2_XXS) {
+        dequantize_iq2_xxs((device const block_iq2_xxs *)w+ulong(r)*(cols/256)+i/16,short(i%16),v);
+    } else {
+        dequantize_iq2_xs((device const block_iq2_xs *)w+ulong(r)*(cols/256)+i/16,short(i%16),v);
+    }
+}
+
+// A lane expands only 16 weights at a time. Routed gate/up use a shared
+// input. Down uses one input per selected expert.
+#define MATRIX(name, F) \
 PROJECTION(name) { \
     uint r0=group.x/32; if(r0>=p[4]*p[5]) return; \
     uint cols=p[3], rows=p[4], slot=r0/rows, stride=p[5]; \
     uint expert=stride==1 ? 0 : uint(a[p[6]+8*t+slot]); \
     uint r=expert*rows+r0%rows; \
-    device const type *src=(device const type *)W(0)+r*(cols/block); \
     device const float4 *x=(device const float4 *)(a+p[1]+(t*p[7]+slot*(p[7]>1))*cols); \
     float sum=0; \
     for (uint i=lane; i<cols/16; i+=32) { \
         float4x4 v; \
-        decode(src+i/(block/16), short(i%(block/16)), v); \
+        rd<F>(W(0),r,i,cols,stride==1 ? rows : rows*256,v); \
         for (uint j=0;j<4;j++) sum+=dot(v[j],x[i*4+j]); \
     } \
     sum=simd_sum(sum); \
@@ -38,40 +181,38 @@ PROJECTION(name) { \
 // Reuse a dequantized tile across four adjacent prompt rows. The
 // per-token accumulation order is the same as in the scalar kernel.
 // A partial final panel repeats the last input and stores only live rows.
-#define PROMPT(name, type, block, decode, width, acc) \
+#define PROMPT(name, F, width, acc) \
 PROJECTION(name) { \
     uint r0=group.x/32; if(r0>=p[4]) return; \
     uint cols=p[3], rows=p[4]; \
-    device const type *src=(device const type *)W(0)+r0*(cols/block); \
     device const float4 *x=(device const float4 *)(a+p[1]+t*width*cols); \
     uint valid=min(uint(width),p[5]-t*width); \
     acc sum=0; \
     for(uint i=lane;i<cols/16;i+=32) { \
         float4x4 v; \
-        decode(src+i/(block/16),short(i%(block/16)),v); \
+        rd<F>(W(0),r0,i,cols,rows,v); \
         for(uint k=0;k<width;k++) for(uint j=0;j<4;j++) sum[k]+=dot(v[j],x[min(k,valid-1)*(cols/4)+i*4+j]); \
     } \
     sum=simd_sum(sum); \
     if(!lane) for(uint k=0;k<valid;k++) a[p[2]+(t*width+k)*rows+r0]=sum[k]; \
 }
-PROMPT(mm_q4_k, block_q4_K, 256, dequantize_q4_K, 4, float4)
-PROMPT(mm_pair_q4_k, block_q4_K, 256, dequantize_q4_K, 2, float2)
-PROMPT(mm_q5_k, block_q5_K, 256, dequantize_q5_K, 4, float4)
-PROMPT(mm_pair_q5_k, block_q5_K, 256, dequantize_q5_K, 2, float2)
-PROMPT(mm_q8_0, block_q8_0, 32, dequantize_q8_0, 4, float4)
-PROMPT(mm_pair_q8_0, block_q8_0, 32, dequantize_q8_0, 2, float2)
-PROMPT(mm_f32, float4x4, 16, dequantize_f32, 4, float4)
-PROMPT(mm_pair_f32, float4x4, 16, dequantize_f32, 2, float2)
+PROMPT(mm_q4_k, F_Q4_K, 4, float4)
+PROMPT(mm_pair_q4_k, F_Q4_K, 2, float2)
+PROMPT(mm_q5_k, F_Q5_K, 4, float4)
+PROMPT(mm_pair_q5_k, F_Q5_K, 2, float2)
+PROMPT(mm_q8_0, F_Q8_0, 4, float4)
+PROMPT(mm_pair_q8_0, F_Q8_0, 2, float2)
+PROMPT(mm_f32, F_F32, 4, float4)
+PROMPT(mm_pair_f32, F_F32, 2, float2)
 
 // Reuse four tokens across a pair of router rows. Preserve the dot and
 // reduction order of mm_f32 so that close expert scores keep their rank.
 PROJECTION(mm_router) {
-    device const float4 *wt=(device const float4 *)W(0)+row*2*512;
-    device const float4 *x=(device const float4 *)(a+p[1])+t*4*512;
     float sums[4][2]={};
+    device const float4 *x=(device const float4 *)(a+p[1])+t*4*512;
     for(ushort k=lane*4;k<512;k+=128) {
         for(ushort j=0;j<4;j++) {
-            float4 weights[2]={wt[k+j],wt[512+k+j]};
+            float4 weights[2]={*f32_at(W(0),row*2,k+j,2048,256),*f32_at(W(0),row*2+1,k+j,2048,256)};
             for(ushort n=0;n<4;n++) {
                 float4 v=x[512*n+k+j];
                 for(ushort m=0;m<2;m++) sums[n][m]+=dot(weights[m],v);
@@ -83,24 +224,17 @@ PROJECTION(mm_router) {
         if(!lane) a[p[2]+(t*4+n)*256+row*2+m]=s;
     }
 }
-MATRIX(mv_q4_k, block_q4_K, 256, dequantize_q4_K)
-MATRIX(mv_q5_k, block_q5_K, 256, dequantize_q5_K)
-MATRIX(mv_q8_0, block_q8_0, 32, dequantize_q8_0)
-MATRIX(mv_iq1_s, block_iq1_s, 256, dequantize_iq1_s)
-MATRIX(mv_iq1_m, block_iq1_m, 256, dequantize_iq1_m)
-MATRIX(mv_iq2_xxs, block_iq2_xxs, 256, dequantize_iq2_xxs)
-MATRIX(mv_iq2_xs, block_iq2_xs, 256, dequantize_iq2_xs)
-MATRIX(mv_f32, float4x4, 16, dequantize_f32)
-inline void read_bf(device const ushort *src, short s, thread float4x4 &v) {
-    for (uint j=0;j<16;j++) v[j/4][j%4]=as_type<float>(uint(src[j])<<16);
-}
-struct BFBlock { ushort v[16]; };
-inline void read_bf_block(device const BFBlock *src, short s, thread float4x4 &v) {
-    read_bf(src->v,s,v);
-}
-MATRIX(mv_bf16, BFBlock, 16, read_bf_block)
-PROMPT(mm_bf16, BFBlock, 16, read_bf_block, 4, float4)
-PROMPT(mm_pair_bf16, BFBlock, 16, read_bf_block, 2, float2)
+MATRIX(mv_q4_k, F_Q4_K)
+MATRIX(mv_q5_k, F_Q5_K)
+MATRIX(mv_q8_0, F_Q8_0)
+MATRIX(mv_iq1_s, F_IQ1_S)
+MATRIX(mv_iq1_m, F_IQ1_M)
+MATRIX(mv_iq2_xxs, F_IQ2_XXS)
+MATRIX(mv_iq2_xs, F_IQ2_XS)
+MATRIX(mv_f32, F_F32)
+MATRIX(mv_bf16, F_BF16)
+PROMPT(mm_bf16, F_BF16, 4, float4)
+PROMPT(mm_pair_bf16, F_BF16, 2, float2)
 
 OP(embedding) {
 
@@ -151,12 +285,11 @@ OP(low_rank) { a[p[1]+256*t+idx]=silu(a[p[0]+p[2]*t+idx]*0.25f); }
 // Each half computes two gates and contributes two residual streams.
 OP(mix_q4) {
     uint stream=lane/16;
-    device const block_q4_K *src=(device const block_q4_K *)W(0)+row+2048*stream;
     device const float4 *x=(device const float4 *)(a+p[1]+t*256)+(lane%16)*4;
     float result=0;
     for(ushort k=0;k<2;k++) {
         float4x4 tile;
-        dequantize_q4_K(src+k*4096,lane%16,tile);
+        rd<F_Q4_K>(W(0),row+2048*(stream+2*k),lane%16,256,8192,tile);
         float v=0;
         for(ushort j=0;j<4;j++) v+=dot(x[j],tile[j]);
         for(ushort j=8;j;j>>=1) v+=simd_shuffle_xor(v,j);
@@ -530,20 +663,9 @@ OP(plan_experts) {
 #undef row
 #define row group.x
 
-#define READER(type, fn) \
-inline void unpack_tile(device const type *src, short i, thread float4x4 &v) { fn(src,i,v); }
-READER(block_q4_K, dequantize_q4_K)
-READER(block_q5_K, dequantize_q5_K)
-READER(block_q8_0, dequantize_q8_0)
-READER(BFBlock, read_bf_block)
-READER(block_iq1_s, dequantize_iq1_s)
-READER(block_iq1_m, dequantize_iq1_m)
-READER(block_iq2_xxs, dequantize_iq2_xxs)
-READER(block_iq2_xs, dequantize_iq2_xs)
-#undef READER
 
-template <ushort tokens, bool routed, ushort block, typename T>
-inline void project_tile(device const T *weights, device float *a, constant uint *p,
+template <ushort tokens, bool routed, int F>
+inline void project_tile(device const float *weights, device float *a, constant uint *p,
                          uint2 group, ushort tid, ushort wave, device const uint *slots,
                          threadgroup half *scratch) {
     // Dense groups split both axes. Expert groups split only the output
@@ -562,14 +684,14 @@ inline void project_tile(device const T *weights, device float *a, constant uint
     uint token=routed ? ((slot==~0u ? 0 : slot)>>p[7]) : t*tokens+input;
     ushort col=(tid%(128/staged))*2*reads;
     device const float *x=a+p[1]+token*cols+col;
-    device const T *src=weights+(expert*rows+min(r0+tid/2,rows-1))*(cols/block);
+    uint wr=expert*rows+min(r0+tid/2,rows-1), total=routed ? rows*256 : rows;
     threadgroup half *sa=scratch, *sb=scratch+64*stride;
     simdgroup_float8x8 sums[m*n];
     for(ushort j=0;j<m*n;j++) sums[j]=make_filled_simdgroup_matrix<float,8>(0.f);
     for(uint k=0;k<cols;k+=32) {
         float4x4 tile;
         uint i=k/16+tid%2;
-        unpack_tile(src+i/(block/16),short(i%(block/16)),tile);
+        rd<F>(weights,wr,i,cols,total,tile);
         half2 v[reads];
         for(ushort j=0;j<reads;j++) v[j]=half2(*(device const float2 *)(x+k+2*j));
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -601,36 +723,34 @@ inline void project_tile(device const T *weights, device float *a, constant uint
 #define TILE_KERNEL(name) kernel void name(device const float *w [[buffer(0)]], device float *a [[buffer(1)]], \
     constant uint *p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
     ushort tid [[thread_index_in_threadgroup]], ushort wave [[simdgroup_index_in_threadgroup]])
-#define DENSE(name,type,block,width) \
+#define DENSE(name,F,width) \
 TILE_KERNEL(name) { \
     threadgroup half scratch[(64+width)*40]; \
-    device const type *src=(device const type *)W(0); \
-    project_tile<width,false,block>(src,a,p,group,tid,wave,nullptr,scratch); \
+    project_tile<width,false,F>(W(0),a,p,group,tid,wave,nullptr,scratch); \
 }
-DENSE(tile_q4_k,block_q4_K,256,32)
-DENSE(tile_q5_k,block_q5_K,256,32)
-DENSE(tile_q8_0,block_q8_0,32,32)
-DENSE(tile_bf16,BFBlock,16,32)
-DENSE(tile_wide_q4_k,block_q4_K,256,64)
-DENSE(tile_wide_q5_k,block_q5_K,256,64)
-DENSE(tile_wide_q8_0,block_q8_0,32,64)
-DENSE(tile_wide_bf16,BFBlock,16,64)
+DENSE(tile_q4_k,F_Q4_K,32)
+DENSE(tile_q5_k,F_Q5_K,32)
+DENSE(tile_q8_0,F_Q8_0,32)
+DENSE(tile_bf16,F_BF16,32)
+DENSE(tile_wide_q4_k,F_Q4_K,64)
+DENSE(tile_wide_q5_k,F_Q5_K,64)
+DENSE(tile_wide_q8_0,F_Q8_0,64)
+DENSE(tile_wide_bf16,F_BF16,64)
 
-#define EXPERT(name,type) \
+#define EXPERT(name,F) \
 TILE_KERNEL(name) { \
     threadgroup half scratch[96*40]; \
     if(t>=as_type<uint>(a[p[6]])) return; \
     device const uint *slots=(device const uint *)(a+p[6])+1+32*t; \
-    device const type *src=(device const type *)W(0); \
-    if(slots[8]==~0u) project_tile<8,true,256>(src,a,p,group,tid,wave,slots,scratch); \
-    else if(slots[16]==~0u) project_tile<16,true,256>(src,a,p,group,tid,wave,slots,scratch); \
-    else if(slots[24]==~0u) project_tile<24,true,256>(src,a,p,group,tid,wave,slots,scratch); \
-    else project_tile<32,true,256>(src,a,p,group,tid,wave,slots,scratch); \
+    if(slots[8]==~0u) project_tile<8,true,F>(W(0),a,p,group,tid,wave,slots,scratch); \
+    else if(slots[16]==~0u) project_tile<16,true,F>(W(0),a,p,group,tid,wave,slots,scratch); \
+    else if(slots[24]==~0u) project_tile<24,true,F>(W(0),a,p,group,tid,wave,slots,scratch); \
+    else project_tile<32,true,F>(W(0),a,p,group,tid,wave,slots,scratch); \
 }
-EXPERT(tile_group_iq1_s,block_iq1_s)
-EXPERT(tile_group_iq1_m,block_iq1_m)
-EXPERT(tile_group_iq2_xxs,block_iq2_xxs)
-EXPERT(tile_group_iq2_xs,block_iq2_xs)
+EXPERT(tile_group_iq1_s,F_IQ1_S)
+EXPERT(tile_group_iq1_m,F_IQ1_M)
+EXPERT(tile_group_iq2_xxs,F_IQ2_XXS)
+EXPERT(tile_group_iq2_xs,F_IQ2_XS)
 
 // ---------------------------------------------------------------------------
 // Small-batch projections for decode, MTP verification and prompt chunks of
@@ -679,10 +799,11 @@ inline void dv_store(device float *a, constant uint *p, thread float (&sum)[W][N
 template<short NR, short SPLIT, short W, bool FIVE>
 inline void dv_k(device const float *w, device float *a, constant uint *p, uint2 tg, ushort sgi, ushort lane,
                  threadgroup float *part) {
+    // NR is four, so the rows are exactly one panel per block.
     uint cols=p[3], nb=cols/256, first=(tg.x*(8/SPLIT)+sgi/SPLIT)*NR, tok=tg.y*W, valid=min(uint(W),p[5]-tok);
     ushort slice=sgi%SPLIT, ix=lane/8, iq=(lane%8)/4, ir=lane%4;
-    uint bs=FIVE ? sizeof(block_q5_K) : sizeof(block_q4_K);
-    device const uchar *x=(device const uchar *)(w+ulong(p[0]))+ulong(first)*nb*bs;
+    constexpr uint size=FIVE ? 704 : 576;
+    device const uchar *x=(device const uchar *)(w+ulong(p[0]))+ulong(first/4)*nb*size;
     float sum[W][NR]={};
     if(first<p[4])
     for(uint ib=slice*4+ix; ib<nb; ib+=4*SPLIT) {
@@ -695,38 +816,62 @@ inline void dv_k(device const float *w, device float *a, constant uint *p, uint2
                 sy[k][0]+=yl[k][i]; sy[k][1]+=yl[k][i+8]; sy[k][2]+=yh[k][i]; sy[k][3]+=yh[k][i+8];
             }
         }
+        device const uchar *pn=x+ulong(ib)*size;
+        // Panel header for all four rows: d, dmin, and the scale, minimum
+        // and extra words of sub-blocks 2iq and 2iq+1 (and their +4).
+        half4 dh=*(device const half4 *)pn, mh=*(device const half4 *)(pn+8);
+        uint sw[2][3];
+        for(short e=0;e<2;e++) for(short j=0;j<3;j++) sw[e][j]=*(device const uint *)(pn+16+16*j+4*(2*iq+e));
         for(short r=0;r<NR;r++) {
-            device const uchar *b=x+(ulong(r)*nb+ib)*bs;
-            device const ushort *sc=(device const ushort *)(b+4)+iq;
-            device const ushort *q1=(device const ushort *)(b+(FIVE ? 48 : 16))+16*iq+4*ir, *q2=q1+32;
-            ushort s16[4]={ushort(sc[0]&0x3f3f), ushort(sc[2]&0x3f3f),
-                           ushort(((sc[4]>>0)&0x0f0f)|((sc[0]&0xc0c0)>>2)), ushort(((sc[4]>>4)&0x0f0f)|((sc[2]&0xc0c0)>>2))};
+            // Scale bytes 2iq, 2iq+1 / 4+2iq, 5+2iq / 8+2iq, 9+2iq of row r.
+            ushort sc[3];
+            for(short j=0;j<3;j++) sc[j]=ushort((sw[0][j]>>(8*r))&255)|ushort(((sw[1][j]>>(8*r))&255)<<8);
+            ushort s16[4]={ushort(sc[0]&0x3f3f), ushort(sc[1]&0x3f3f),
+                           ushort(((sc[2]>>0)&0x0f0f)|((sc[0]&0xc0c0)>>2)), ushort(((sc[2]>>4)&0x0f0f)|((sc[1]&0xc0c0)>>2))};
             thread const uchar *s8=(thread const uchar *)s16;
-            ushort u[4], v[4], h[4];
-            for(short i=0;i<4;i++) { u[i]=q1[i]; v[i]=q2[i]; }
-            // qh byte l holds the fifth bit of chunk c's low nibble at bit
-            // 2c and of its high nibble at bit 2c+1.
-            device const ushort *qh=(device const ushort *)(b+16)+4*ir;
-            ushort m1=ushort(0x0101<<(2*iq)), m2=ushort(0x0101<<(2*iq+4));
-            if(FIVE) for(short i=0;i<4;i++) h[i]=qh[i];
-            float d=*(device const half *)b, m=*(device const half *)(b+2);
-            for(short k=0;k<W;k++) {
-                float4 a1=0, a2=0, h1=0, h2=0;
-                for(short i=0;i<4;i++) {
-                    a1[0]+=yl[k][2*i]*(u[i]&0x000F);   a1[1]+=yl[k][2*i+1]*(u[i]&0x0F00);
-                    a1[2]+=yl[k][2*i+8]*(u[i]&0x00F0); a1[3]+=yl[k][2*i+9]*(u[i]&0xF000);
-                    a2[0]+=yh[k][2*i]*(v[i]&0x000F);   a2[1]+=yh[k][2*i+1]*(v[i]&0x0F00);
-                    a2[2]+=yh[k][2*i+8]*(v[i]&0x00F0); a2[3]+=yh[k][2*i+9]*(v[i]&0xF000);
+            float d=dh[r], m=mh[r];
+            if(!FIVE) {
+                ushort u[4], v[4];
+                for(short n=0;n<2;n++) {
+                    uint lo=*(device const uint *)(pn+64+128*iq+16*(2*ir+n)+4*r);
+                    uint hi=*(device const uint *)(pn+64+128*(iq+2)+16*(2*ir+n)+4*r);
+                    u[2*n]=ushort(lo); u[2*n+1]=ushort(lo>>16); v[2*n]=ushort(hi); v[2*n+1]=ushort(hi>>16);
                 }
-                if(FIVE) for(short i=0;i<4;i++) {
-                    h1[0]+=(h[i]&m1&0x00FF) ? yl[k][2*i] : 0.f;        h1[1]+=(h[i]&m1&0xFF00) ? yl[k][2*i+1] : 0.f;
-                    h1[2]+=(h[i]&(m1<<1)&0x00FF) ? yl[k][2*i+8] : 0.f; h1[3]+=(h[i]&(m1<<1)&0xFF00) ? yl[k][2*i+9] : 0.f;
-                    h2[0]+=(h[i]&m2&0x00FF) ? yh[k][2*i] : 0.f;        h2[1]+=(h[i]&m2&0xFF00) ? yh[k][2*i+1] : 0.f;
-                    h2[2]+=(h[i]&(m2<<1)&0x00FF) ? yh[k][2*i+8] : 0.f; h2[3]+=(h[i]&(m2<<1)&0xFF00) ? yh[k][2*i+9] : 0.f;
+                for(short k=0;k<W;k++) {
+                    float4 a1=0, a2=0;
+                    for(short i=0;i<4;i++) {
+                        a1[0]+=yl[k][2*i]*(u[i]&0x000F);   a1[1]+=yl[k][2*i+1]*(u[i]&0x0F00);
+                        a1[2]+=yl[k][2*i+8]*(u[i]&0x00F0); a1[3]+=yl[k][2*i+9]*(u[i]&0xF000);
+                        a2[0]+=yh[k][2*i]*(v[i]&0x000F);   a2[1]+=yh[k][2*i+1]*(v[i]&0x0F00);
+                        a2[2]+=yh[k][2*i+8]*(v[i]&0x00F0); a2[3]+=yh[k][2*i+9]*(v[i]&0xF000);
+                    }
+                    sum[k][r]+=d*((a1[0]+a1[1]/256.f)*s8[0]+(a1[2]+a1[3]/256.f)*s8[1]/16.f+
+                                  (a2[0]+a2[1]/256.f)*s8[4]+(a2[2]+a2[3]/256.f)*s8[5]/16.f)-
+                               m*(sy[k][0]*s8[2]+sy[k][1]*s8[3]+sy[k][2]*s8[6]+sy[k][3]*s8[7]);
                 }
-                sum[k][r]+=d*((a1[0]+a1[1]/256.f+16.f*(h1[0]+h1[1]))*s8[0]+(a1[2]+a1[3]/256.f+256.f*(h1[2]+h1[3]))*s8[1]/16.f+
-                              (a2[0]+a2[1]/256.f+16.f*(h2[0]+h2[1]))*s8[4]+(a2[2]+a2[3]/256.f+256.f*(h2[2]+h2[3]))*s8[5]/16.f)-
-                           m*(sy[k][0]*s8[2]+sy[k][1]*s8[3]+sy[k][2]*s8[6]+sy[k][3]*s8[7]);
+            } else {
+                // Five-bit values for bytes 8ir..8ir+7: byte j is field
+                // 2ir+j/4 of byte lane j%4, in two planes from (10ir)/8.
+                // Index 0/1: chunk iq low/high half, 2/3: chunk iq+2.
+                half4 f[4][2];
+                ushort q=(10*ir)/8, shift=(10*ir)%8;
+                for(short e=0;e<4;e++) {
+                    ushort c=iq+2*(e/2), hh=e%2;
+                    uint lo=*(device const uint *)(pn+64+128*c+16*(4*hh+q)+4*r);
+                    uint hi=*(device const uint *)(pn+(q+1<4 ? 64+128*c+16*(4*hh+q+1) : 576+16*(2*c+hh))+4*r);
+                    q5_fields(lo,hi,shift,f[e][0],f[e][1]);
+                }
+                for(short k=0;k<W;k++) {
+                    float4 acc;
+                    for(short e=0;e<4;e++) {
+                        thread const float *yy=e<2 ? yl[k] : yh[k];
+                        ushort o=8*(e%2);
+                        acc[e]=dot(float4(f[e][0]),float4(yy[o],yy[o+1],yy[o+2],yy[o+3]))+
+                               dot(float4(f[e][1]),float4(yy[o+4],yy[o+5],yy[o+6],yy[o+7]));
+                    }
+                    sum[k][r]+=d*(acc[0]*s8[0]+acc[1]*s8[1]+acc[2]*s8[4]+acc[3]*s8[5])-
+                               m*(sy[k][0]*s8[2]+sy[k][1]*s8[3]+sy[k][2]*s8[6]+sy[k][3]*s8[7]);
+                }
             }
         }
     }
@@ -739,7 +884,7 @@ inline void dv_q8(device const float *w, device float *a, constant uint *p, uint
                   threadgroup float *part) {
     uint cols=p[3], nb=cols/32, first=(tg.x*(8/SPLIT)+sgi/SPLIT)*NR, tok=tg.y*W, valid=min(uint(W),p[5]-tok);
     ushort slice=sgi%SPLIT;
-    device const block_q8_0 *x=(device const block_q8_0 *)(w+ulong(p[0]))+ulong(first)*nb;
+    device const uchar *x=(device const uchar *)(w+ulong(p[0]));
     float sum[W][NR]={};
     if(first<p[4])
     for(uint ib=slice*32+lane; ib<nb; ib+=32*SPLIT) {
@@ -748,15 +893,27 @@ inline void dv_q8(device const float *w, device float *a, constant uint *p, uint
             device const float4 *y=(device const float4 *)(a+p[1]+(tok+min(uint(k),valid-1))*cols);
             for(short j=0;j<8;j++) yv[k][j]=y[ib*8+j];
         }
-        for(short r=0;r<NR;r++) {
-            device const block_q8_0 *b=x+ulong(r)*nb+ib;
-            device const ushort *q=(device const ushort *)b->qs;
-            float4 c[8];
+        if(NR==4) {
+            // One panel: group j holds bytes 4j..4j+3 of rows 0..3.
+            device const uchar *pn=x+(ulong(first/4)*nb+ib)*136;
+            half4 dh=*(device const half4 *)pn;
+            float s[W][4]={};
             for(short j=0;j<8;j++) {
-                char2 c0=as_type<char2>(q[2*j]), c1=as_type<char2>(q[2*j+1]);
-                c[j]=float4(c0.x,c0.y,c1.x,c1.y);
+                uint2 lo=*(device const uint2 *)(pn+8+16*j), hi=*(device const uint2 *)(pn+16+16*j);
+                uint words[4]={lo.x,lo.y,hi.x,hi.y};
+                for(short r=0;r<4;r++) {
+                    float4 c=float4(as_type<char4>(words[r]));
+                    for(short k=0;k<W;k++) s[k][r]+=dot(c,yv[k][j]);
+                }
             }
-            float d=b->d;
+            for(short k=0;k<W;k++) for(short r=0;r<4;r++) sum[k][r]+=float(dh[r])*s[k][r];
+        } else
+        for(short r=0;r<NR;r++) {
+            uint row4=first+r, u=row4%4;
+            device const uchar *pn=x+(ulong(row4/4)*nb+ib)*136;
+            float4 c[8];
+            for(short j=0;j<8;j++) c[j]=float4(*(device const char4 *)(pn+8+16*j+4*u));
+            float d=*(device const half *)(pn+2*u);
             for(short k=0;k<W;k++) {
                 float s=0;
                 for(short j=0;j<8;j++) s+=dot(c[j],yv[k][j]);
@@ -774,7 +931,7 @@ inline void dv_q8(device const float *w, device float *a, constant uint *p, uint
 #define DV_FAMILY(W) \
     DVK(dv##W##_q4_k_4_1,4,1,W,false) DVK(dv##W##_q4_k_4_8,4,8,W,false) \
     DVK(dv##W##_q5_k_4_1,4,1,W,true) DVK(dv##W##_q5_k_4_8,4,8,W,true) \
-    DVQ8(dv##W##_q8_0_1_8,1,8,W) DVQ8(dv##W##_q8_0_2_8,2,8,W)
+    DVQ8(dv##W##_q8_0_1_8,1,8,W) DVQ8(dv##W##_q8_0_2_8,2,8,W) DVQ8(dv##W##_q8_0_4_8,4,8,W)
 DV_FAMILY(1)
 DV_FAMILY(2)
 
@@ -792,11 +949,11 @@ DV_FAMILY(2)
     uint2 tgp [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]], \
     ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]
 
-// One SIMD group per row, ggml block readers, 16 weights per lane step.
-#define MOE_ROW(type, block, decode, src, x, cols, lane, out) { \
+// One SIMD group per row, 16 weights per lane step.
+#define MOE_ROW(F, wt, r, cols, total, x, lane, out) { \
     float s_=0; \
     for(uint i=lane;i<(cols)/16;i+=32) { \
-        float4x4 v_; decode((src)+i/(block/16),short(i%(block/16)),v_); \
+        float4x4 v_; rd<F>(wt,r,i,cols,total,v_); \
         for(uint j=0;j<4;j++) s_+=dot(v_[j],(x)[i*4+j]); \
     } \
     out=simd_sum(s_); }
@@ -853,17 +1010,23 @@ inline void moe_routed_iq1_s(device const float *w, device float *a, constant ui
         float acc=0;
         for(short k=0;k<2;k++) {
             uint g=lane+32*k, ib=g%8;
+            // CPU packing: block+2 holds the scale nibbles of groups ib and
+            // ib+4 in one byte; each pair of groups packs its eleven-bit
+            // grid indices into 88 bits from block+6.
             device const block_iq1_s *q=base+ulong(r)*8+g/8;
-            ushort h=q->qh[ib];
-            device const ushort *qs=(device const ushort *)(q->qs+4*ib);
-            uint codes=uint(qs[0])|(uint(qs[1])<<16);
+            device const uchar *b=(device const uchar *)q;
+            uchar nib=(b[2+ib%4]>>(4*(ib/4)))&15;
+            device const uchar *run=b+6+11*(ib/2)+5*(ib%2);
+            ulong codes=0;
+            for(short j=0;j<6;j++) codes|=ulong(run[j])<<(8*j);
+            codes>>=4*(ib%2);
             float s=0;
             for(short l=0;l<4;l++) {
-                uint gv=tab[((codes>>(8*l))&255)|(((h>>(3*l))&7)<<8)];
+                uint gv=tab[(codes>>(11*l))&2047];
                 s+=dot(float4(nib_lo(gv)),xr[k][2*l])+dot(float4(nib_hi(gv)),xr[k][2*l+1]);
             }
-            float dl=float(q->d)*float(2*((h>>12)&7)+1);
-            float ml=dl*((h&0x8000) ? -1-IQ1S_DELTA : -1+IQ1S_DELTA);
+            float dl=float(q->d)*float(2*(nib&7)+1);
+            float ml=dl*((nib&8) ? -1-IQ1S_DELTA : -1+IQ1S_DELTA);
             acc+=dl*s+ml*xs[k];
         }
         acc=simd_sum(acc);
@@ -884,12 +1047,10 @@ kernel void name(MOE_ARGS) { \
     uint sg=(tgp.x-128)*8+sgi; \
     if(sg<1024) { \
         uint up=sg/512, r=sg%512; \
-        device const block_q5_K *src=(device const block_q5_K *)(w+ulong(p[8+up]))+r*8; \
-        float s; MOE_ROW(block_q5_K,256,dequantize_q5_K,src,x,2048,lane,s); \
+        float s; MOE_ROW(F_Q5_K,w+ulong(p[8+up]),r,2048,512,x,lane,s); \
         if(!lane) a[p[10+up]+t*512+r]=s; \
     } else if(sg==1024) { \
-        device const float4x4 *src=(device const float4x4 *)(w+ulong(p[12])); \
-        float s; MOE_ROW(float4x4,16,dequantize_f32,src,x,2048,lane,s); \
+        float s; MOE_ROW(F_F32,w+ulong(p[12]),0,2048,1,x,lane,s); \
         if(!lane) a[p[13]+t]=s; \
     } \
 }
@@ -898,7 +1059,7 @@ MOE_GATE(moe_gate_iq1_s)
 // IQ1_M and IQ2_XXS run faster with a SIMD group per routed row and ggml's
 // block readers. Threadgroups: 1024 routed (each selects the experts),
 // then the shared rows and the coefficient as above.
-#define MOE_GATE_ROWS(name, type, decode) \
+#define MOE_GATE_ROWS(name, F) \
 kernel void name(MOE_ARGS) { \
     threadgroup uint ids[8]; threadgroup float probs[8]; \
     uint t=tgp.y, sg=tgp.x*8+sgi; \
@@ -908,25 +1069,22 @@ kernel void name(MOE_ARGS) { \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         if(tgp.x==0 && tid<8) { a[p[6]+8*t+tid]=ids[tid]; a[p[7]+8*t+tid]=probs[tid]; } \
         uint up=sg/4096, slot=(sg%4096)/512, r=sg%512; \
-        device const type *src=(device const type *)(w+ulong(p[up]))+(ids[slot]*512+r)*8; \
-        float s; MOE_ROW(type,256,decode,src,x,2048,lane,s); \
+        float s; MOE_ROW(F,w+ulong(p[up]),ids[slot]*512+r,2048,512*256,x,lane,s); \
         if(!lane) a[p[3+up]+t*4096+slot*512+r]=s; \
         return; \
     } \
     sg-=8192; \
     if(sg<1024) { \
         uint up=sg/512, r=sg%512; \
-        device const block_q5_K *src=(device const block_q5_K *)(w+ulong(p[8+up]))+r*8; \
-        float s; MOE_ROW(block_q5_K,256,dequantize_q5_K,src,x,2048,lane,s); \
+        float s; MOE_ROW(F_Q5_K,w+ulong(p[8+up]),r,2048,512,x,lane,s); \
         if(!lane) a[p[10+up]+t*512+r]=s; \
     } else if(sg==1024) { \
-        device const float4x4 *src=(device const float4x4 *)(w+ulong(p[12])); \
-        float s; MOE_ROW(float4x4,16,dequantize_f32,src,x,2048,lane,s); \
+        float s; MOE_ROW(F_F32,w+ulong(p[12]),0,2048,1,x,lane,s); \
         if(!lane) a[p[13]+t]=s; \
     } \
 }
-MOE_GATE_ROWS(moe_gate_iq1_m, block_iq1_m, dequantize_iq1_m)
-MOE_GATE_ROWS(moe_gate_iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs)
+MOE_GATE_ROWS(moe_gate_iq1_m, F_IQ1_M)
+MOE_GATE_ROWS(moe_gate_iq2_xxs, F_IQ2_XXS)
 
 // p: routed gate, routed up, shared gate, shared up. 4096 + 512 per token.
 kernel void moe_swiglu(MOE_ARGS) {
@@ -941,9 +1099,8 @@ inline bool moe_shared_down(device const float *w, device float *a, constant uin
                             ushort lane) {
     if(tg>=256) return false;
     uint r=tg*8+sgi;
-    device const block_q5_K *src=(device const block_q5_K *)(w+ulong(p[4]))+r*2;
     device const float4 *x=(device const float4 *)(a+p[5]+t*512);
-    float s; MOE_ROW(block_q5_K,256,dequantize_q5_K,src,x,512,lane,s);
+    float s; MOE_ROW(F_Q5_K,w+ulong(p[4]),r,512,2048,x,lane,s);
     if(!lane) a[p[6]+t*2048+r]=s;
     return true;
 }
@@ -952,9 +1109,8 @@ kernel void moe_down_iq2_xs(MOE_ARGS) {
     if(moe_shared_down(w,a,p,t,tgp.x,sgi,lane)) return;
     uint sg=(tgp.x-256)*8+sgi, slot=sg/2048, r=sg%2048;
     uint expert=uint(a[p[3]+8*t+slot]);
-    device const block_iq2_xs *src=(device const block_iq2_xs *)(w+ulong(p[0]))+(expert*2048+r)*2;
     device const float4 *x=(device const float4 *)(a+p[1]+(t*8+slot)*512);
-    float s; MOE_ROW(block_iq2_xs,256,dequantize_iq2_xs,src,x,512,lane,s);
+    float s; MOE_ROW(F_IQ2_XS,w+ulong(p[0]),expert*2048+r,512,2048*256,x,lane,s);
     if(!lane) a[p[2]+(t*8+slot)*2048+r]=s;
 }
 // IQ2_XXS: 256 rows of one expert per threadgroup, grid and sign masks in

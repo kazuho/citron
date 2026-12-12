@@ -9,8 +9,9 @@ module Citron
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, metal: false, mtp: false)
-      @metal, @mtp = metal, mtp
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, metal: false, mtp: false,
+                   cpu_threads: nil)
+      @metal, @mtp, @cpu_threads = metal, mtp, cpu_threads
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
@@ -101,7 +102,8 @@ module Citron
       if @metal
         require_relative 'metal'
         unless @target
-          @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp)
+          @target = MetalTarget.new(@model,@capacity,MetalGraph::DEFAULT_BATCH,sampling,mtp:@mtp,
+                                    cpu_threads:Generation.decode_threads(@cpu_threads))
           @lifetime = Compute::Lifetime.new
           @lifetime.defer { @target.close }
         end

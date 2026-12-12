@@ -21,6 +21,7 @@ source = MetalGraph.source + <<~MSL
   }
 MSL
 dev = File.open(model.path,'rb') { |io| MetalDevice.open(source,io.fileno,graph.ranges,graph.arena_bytes) }
+dev.pack(graph.packed_matrices)
 stream = [['stream_weights',65536,1,[graph.logits].pack('L')]]
 time = Array.new(12) do
   dev.submit(stream,0,1,false)

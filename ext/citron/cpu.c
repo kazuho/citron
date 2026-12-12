@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <math.h>
+#include <dispatch/dispatch.h>
 #include "neon/decode.h"
 
 // Compile the single-token graph once. Offsets stay in words just as in
@@ -78,6 +79,7 @@ struct CPU {
     Trace *trace;
     enum { LIVE, EMPTY, PACK, SCAN, STREAM, FLAT_DENSE, FLAT_IQ, TILED_IQ, HOT_IQ } probe;
     uint64_t elapsed[OP_COUNT], waited[OP_COUNT];
+    int shared_memory; // Weights and arena belong to a Metal device.
 };
 
 static void check(int ok) {
@@ -971,8 +973,10 @@ static void release(void *ptr) {
     free(d->verify);
     free(d->draft);
     free(d->cmd);
-    free(d->w);
-    free(d->a);
+    if (!d->shared_memory) {
+        free(d->w);
+        free(d->a);
+    }
     free(d);
 }
 static const rb_data_type_t cpu_type = {"Citron::CPUDevice", {NULL, release}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY};
@@ -1055,12 +1059,11 @@ static void link_attention(Command *cmd, int total) {
         }
 }
 
-static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE cap, VALUE threads, VALUE commands,
-                      VALUE prefix) {
-    Check_Type(ranges, T_ARRAY);
+// Allocate a device and its scheduling state. The caller provides weights
+// and arena, then calls start_device.
+static CPU *new_device(VALUE klass, VALUE *self, VALUE cap, VALUE threads, VALUE commands, VALUE prefix) {
     Check_Type(commands, T_ARRAY);
-    int fd = NUM2INT(fdv);
-    check(RARRAY_LEN(ranges) % 2 == 0 && RARRAY_LEN(commands) <= 4096);
+    check(RARRAY_LEN(commands) <= 4096);
     // Keep the barrier slots on separate cache lines.
     CPU *d = aligned_alloc(128, (sizeof(*d) + 127) / 128 * 128);
     if (!d)
@@ -1074,18 +1077,18 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     pthread_cond_init(&d->branch, NULL);
     pthread_cond_init(&d->start, NULL);
     pthread_cond_init(&d->finish, NULL);
-    VALUE self = TypedData_Wrap_Struct(klass, &cpu_type, d);
+    *self = TypedData_Wrap_Struct(klass, &cpu_type, d);
     d->profile = getenv("CITRON_CPU_PROFILE") != NULL;
     d->nt = NUM2INT(threads);
     d->cap = NUM2INT(cap);
-    d->arena = NUM2SIZET(arena);
     d->total = RARRAY_LEN(commands);
     d->prompt = NUM2INT(prefix);
     check(d->nt >= 1 && d->nt <= 64 && d->cap >= 1 && d->cap <= 65536 && d->prompt >= 0 && d->prompt < d->total);
     int perf = performance_cores();
     d->primary = d->nt < perf ? d->nt : perf;
     d->workers = calloc(d->nt, sizeof(Worker));
-    if (!d->workers)
+    d->active = d->cmd = calloc(d->total, sizeof(Command));
+    if (!d->workers || !d->cmd)
         rb_memerror();
     const char *schedule = getenv("CITRON_CPU_FFN");
     if (schedule)
@@ -1094,43 +1097,18 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
         d->schedule = HELPERS;
     else if (d->nt == 8)
         d->schedule = REJOIN;
-    for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
-        size_t n = NUM2SIZET(rb_ary_entry(ranges, i + 1));
-        check(n <= (1ULL << 34) - d->bytes);
-        d->bytes += n;
-    }
-    d->w = malloc(d->bytes);
+    return d;
+}
+
+// Compile the graph (packing weights unless they are shared and already in
+// the CPU layout), then start the workers.
+static void start_device(CPU *d, VALUE commands) {
     check(d->arena > 0 && d->arena <= UINT32_MAX);
-    d->a = calloc(1, d->arena);
-    d->active = d->cmd = calloc(d->total, sizeof(Command));
-    if (!d->w || !d->a || !d->cmd)
-        rb_memerror();
-    if (fcntl(fd, F_NOCACHE, 1) < 0)
-        rb_sys_fail("F_NOCACHE");
-    size_t off = 0;
-    for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
-        off_t at = NUM2LL(rb_ary_entry(ranges, i));
-        size_t n = NUM2SIZET(rb_ary_entry(ranges, i + 1));
-        check(at >= 0 && n <= INT64_MAX - at && n <= d->bytes - off);
-        while (n) {
-            ssize_t got = pread(fd, (char *)d->w + off, n < (8 << 20) ? n : 8 << 20, at);
-            if (got < 0 && errno == EINTR)
-                continue;
-            if (got < 0)
-                rb_sys_fail("reading weights");
-            if (!got)
-                rb_raise(rb_eEOFError, "short CPU weight file");
-            off += got;
-            n -= got;
-            at += got;
-        }
-    }
-    check(off == d->bytes);
     iq1_table(d->iq1);
     iq2_table(d->iq2);
     VALUE scratch = rb_str_new(NULL, 4 * 8192 * 4);
     for (int i = 0; i < d->total; i++)
-        compile(d, d->cmd + i, rb_ary_entry(commands, i), RSTRING_PTR(scratch));
+        compile(d, d->cmd + i, rb_ary_entry(commands, i), d->shared_memory ? NULL : RSTRING_PTR(scratch));
     RB_GC_GUARD(scratch);
     for (int i = 0; i + 1 < d->total; i++) {
         Command *c = d->cmd + i;
@@ -1158,6 +1136,65 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
             rb_syserr_fail(err, "starting CPU worker");
         d->created++;
     }
+}
+
+// A standalone device that reads and packs its own copy of the weights.
+static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE cap, VALUE threads, VALUE commands,
+                      VALUE prefix) {
+    Check_Type(ranges, T_ARRAY);
+    int fd = NUM2INT(fdv);
+    check(RARRAY_LEN(ranges) % 2 == 0);
+    VALUE self;
+    CPU *d = new_device(klass, &self, cap, threads, commands, prefix);
+    d->arena = NUM2SIZET(arena);
+    for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
+        size_t n = NUM2SIZET(rb_ary_entry(ranges, i + 1));
+        check(n <= (1ULL << 34) - d->bytes);
+        d->bytes += n;
+    }
+    check(d->arena > 0 && d->arena <= UINT32_MAX);
+    d->w = malloc(d->bytes);
+    d->a = calloc(1, d->arena);
+    if (!d->w || !d->a)
+        rb_memerror();
+    if (fcntl(fd, F_NOCACHE, 1) < 0)
+        rb_sys_fail("F_NOCACHE");
+    size_t off = 0;
+    for (long i = 0; i < RARRAY_LEN(ranges); i += 2) {
+        off_t at = NUM2LL(rb_ary_entry(ranges, i));
+        size_t n = NUM2SIZET(rb_ary_entry(ranges, i + 1));
+        check(at >= 0 && n <= INT64_MAX - at && n <= d->bytes - off);
+        while (n) {
+            ssize_t got = pread(fd, (char *)d->w + off, n < (8 << 20) ? n : 8 << 20, at);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0)
+                rb_sys_fail("reading weights");
+            if (!got)
+                rb_raise(rb_eEOFError, "short CPU weight file");
+            off += got;
+            n -= got;
+            at += got;
+        }
+    }
+    check(off == d->bytes);
+    start_device(d, commands);
+    return self;
+}
+
+// Decode on the weights and arena of a Metal device. Metal prefills into the
+// same memory, and its kernels read the CPU layout, so nothing is copied or
+// packed. The Metal device stays alive as long as this one.
+static VALUE attach_cpu(VALUE klass, VALUE metal, VALUE cap, VALUE threads, VALUE commands, VALUE prefix) {
+    VALUE self;
+    CPU *d = new_device(klass, &self, cap, threads, commands, prefix);
+    void *w, *a;
+    citron_metal_memory(metal, &w, &d->bytes, &a, &d->arena);
+    d->w = w;
+    d->a = a;
+    d->shared_memory = 1;
+    rb_ivar_set(self, rb_intern("@metal"), metal);
+    start_device(d, commands);
     return self;
 }
 
@@ -1196,7 +1233,8 @@ static VALUE enable_mtp(VALUE self, VALUE second, VALUE draft, VALUE prefix) {
             continue;
         }
         check(i != total - 1);
-        pack_matrix(d, c, RSTRING_PTR(scratch));
+        if (!d->shared_memory)
+            pack_matrix(d, c, RSTRING_PTR(scratch));
     }
     RB_GC_GUARD(scratch);
     link_attention(d->draft, total);
@@ -1365,11 +1403,102 @@ static VALUE candidates_cpu(VALUE self, VALUE offset, VALUE count, VALUE width, 
 }
 static VALUE wait_cpu(VALUE self) { return Qnil; }
 
+// Pack matrices into the CPU layout in place, for a weight buffer the CPU
+// shares with Metal. Each entry is [word offset, type, rows, cols, routed].
+// Work splits into runs of four-row groups (or IQ1 blocks) across cores.
+enum { PACK_Q4_K, PACK_Q5_K, PACK_Q8_0, PACK_F32, PACK_BF16, PACK_IQ1_S, PACK_IQ1_M };
+typedef struct {
+    char *w;
+    int kind, rows, cols;
+} PackJob;
+
+static size_t pack_row_bytes(int kind, int cols) {
+    static const size_t per256[] = {sizeof(block_q4_K), sizeof(block_q5_K), 8 * sizeof(block_q8_0), 1024, 512,
+                                    sizeof(block_iq1_s), sizeof(block_iq1_m)};
+    return cols / 256 * per256[kind];
+}
+
+static void pack_job(const PackJob *j, void *tmp) {
+    size_t row = pack_row_bytes(j->kind, j->cols);
+    switch (j->kind) {
+    case PACK_Q4_K:
+    case PACK_Q5_K:
+        k_pack(j->w, j->rows, j->cols / 256, tmp, j->kind == PACK_Q5_K);
+        break;
+    case PACK_Q8_0:
+        q8_pack(j->w, j->rows, j->cols / 32, tmp);
+        break;
+    case PACK_F32:
+    case PACK_BF16:
+        interleave(j->w, j->rows, row, tmp);
+        break;
+    case PACK_IQ1_S:
+        iq1_s_pack((block_iq1_s *)j->w, (size_t)j->rows * (j->cols / 256));
+        break;
+    case PACK_IQ1_M:
+        iq1_m_pack((block_iq1_m *)j->w, (size_t)j->rows * (j->cols / 256));
+        break;
+    }
+}
+
+void citron_pack_weights(char *base, size_t bytes, VALUE list) {
+    static const char *types[] = {"Q4_K", "Q5_K", "Q8_0", "F32", "BF16", "IQ1_S", "IQ1_M"};
+    Check_Type(list, T_ARRAY);
+    size_t count = 0, cap = 1024;
+    PackJob *jobs = malloc(cap * sizeof(PackJob));
+    if (!jobs)
+        rb_memerror();
+    for (long i = 0; i < RARRAY_LEN(list); i++) {
+        VALUE e = rb_ary_entry(list, i);
+        Check_Type(e, T_ARRAY);
+        VALUE name = rb_ary_entry(e, 1);
+        const char *type = StringValueCStr(name);
+        int kind = 0;
+        while (kind < 7 && strcmp(type, types[kind]))
+            kind++;
+        if (kind == 7)
+            continue;
+        size_t offset = NUM2SIZET(rb_ary_entry(e, 0)) * 4;
+        int rows = NUM2INT(rb_ary_entry(e, 2)), cols = NUM2INT(rb_ary_entry(e, 3));
+        if (RTEST(rb_ary_entry(e, 4)))
+            rows *= 256;
+        if (cols < 256 || cols % 256 || rows < 1 || (rows % 4 && !(kind == PACK_F32 && rows == 1))) {
+            free(jobs);
+            rb_raise(rb_eArgError, "cannot pack a %s matrix of %d x %d", type, rows, cols);
+        }
+        size_t row = pack_row_bytes(kind, cols);
+        if (offset > bytes || (size_t)rows * row > bytes - offset) {
+            free(jobs);
+            rb_raise(rb_eArgError, "packed matrix outside the weights");
+        }
+        // Runs of 256 rows (a multiple of four) keep the cores busy.
+        for (int r = 0; r < rows; r += 256) {
+            if (count == cap) {
+                PackJob *more = realloc(jobs, (cap *= 2) * sizeof(PackJob));
+                if (!more) {
+                    free(jobs);
+                    rb_memerror();
+                }
+                jobs = more;
+            }
+            jobs[count++] = (PackJob){base + offset + (size_t)r * row, kind, rows - r < 256 ? rows - r : 256, cols};
+        }
+    }
+    dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+      void *tmp = malloc(4 * 8192 * 4);
+      if (tmp)
+          pack_job(jobs + i, tmp);
+      free(tmp);
+    });
+    free(jobs);
+}
+
 void citron_init_cpu(VALUE citron) {
     VALUE klass = rb_define_class_under(citron, "CPUDevice", rb_cObject);
     rb_undef_alloc_func(klass);
     rb_define_singleton_method(klass, "performance_cores", cpu_threads, 0);
     rb_define_singleton_method(klass, "open", open_cpu, 7);
+    rb_define_singleton_method(klass, "attach", attach_cpu, 5);
     rb_define_method(klass, "close", close_cpu, 0);
     rb_define_method(klass, "read", read_cpu, 2);
     rb_define_method(klass, "write", write_cpu, 2);
@@ -1389,4 +1518,5 @@ void citron_init_cpu(VALUE citron) {
 }
 #else
 void citron_init_cpu(VALUE citron) {}
+void citron_pack_weights(char *base, size_t bytes, VALUE list) { rb_raise(rb_eNotImpError, "CPU layout needs ARM dot product"); }
 #endif

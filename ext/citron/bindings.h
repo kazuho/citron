@@ -13,5 +13,7 @@ void citron_init_weights(VALUE citron);
 void citron_init_vocab(VALUE citron);
 #ifdef __APPLE__
 void citron_init_cpu(VALUE citron);
+void citron_pack_weights(char *base, size_t bytes, VALUE list);
+void citron_metal_memory(VALUE device, void **weights, size_t *weight_bytes, void **arena, size_t *arena_bytes);
 VALUE citron_candidates(float *, unsigned, unsigned, VALUE, VALUE, VALUE);
 #endif

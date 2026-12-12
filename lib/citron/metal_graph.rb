@@ -21,7 +21,8 @@ module Citron
     ATTENTION_BATCH = 128
     attr_reader :ranges, :weight_bytes, :arena_bytes, :state_bytes, :input, :ple, :logits, :hidden, :previous, :rollback, :rollback_bytes
 
-    def initialize(model, capacity, batch, mtp:false, cpu:false)
+    # cpu_decode: Metal prefills and the CPU decodes in the same memory.
+    def initialize(model, capacity, batch, mtp:false, cpu:false, cpu_decode:false)
       @cpu = cpu
       raise ArgumentError, 'Metal context must be 1..65536' unless capacity.between?(1,65536)
       raise ArgumentError, 'Metal batch must be 1..1024' unless batch.between?(1,1024)
@@ -70,12 +71,14 @@ module Citron
       schedule(cpu ? 1 : batch,false)
       schedule(1,true)
       schedule(31,false) if batch>=32 # last width using 32 attention splits
-      if mtp && cpu
+      if mtp && (cpu || cpu_decode)
         # Share weights, recurrent history and KV across the verifier rows.
         # Only activations need a second scratch region.
+        schedule(2,true) if cpu_decode
+        schedule(batch,false,draft:true) if cpu_decode
         @second_base = @peak
-        schedule(1,true,row:1)
-        schedule(1,true,draft:true)
+        cpu_schedule(1,true,row:1)
+        cpu_schedule(1,true,draft:true)
       elsif mtp
         schedule(2,true)
         schedule(batch,false,draft:true)
@@ -85,11 +88,35 @@ module Citron
     end
 
     def cpu_mtp(device)
-      device.enable_mtp(schedule(1,true,row:1),schedule(1,true,draft:true),schedule(1,false,draft:true).size)
+      device.enable_mtp(cpu_schedule(1,true,row:1),cpu_schedule(1,true,draft:true),cpu_schedule(1,false,draft:true).size)
     end
 
-    private def schedule(n, head, draft:false, skip:0, row:0)
-      @schedules[[n,head,draft,skip,row]] ||= begin
+    # The CPU decoder's single-token program, with or without the head.
+    def cpu_commands(head) = cpu_schedule(1,head)
+
+    # Matrices the CPU decoder projects with. Their weights are packed into
+    # the CPU layout at load, and every Metal kernel reads that layout.
+    def packed_matrices
+      @packed_matrices ||= begin
+        ops = cpu_schedule(1,true)
+        ops += cpu_schedule(1,true,draft:true) if @mtp
+        ops.select { |c| c.first.start_with?('mv_') }.map do |c|
+          p = c[3].unpack('L*')
+          [p[0],c.first.delete_prefix('mv_').upcase,p[4],p[3],p[5]==8]
+        end.uniq(&:first)
+      end
+    end
+
+    # A schedule with the CPU kernels over this graph's memory layout.
+    def cpu_schedule(n, head, **options)
+      saved, @cpu = @cpu, true
+      schedule(n,head,cpu:true,**options)
+    ensure
+      @cpu = saved
+    end
+
+    private def schedule(n, head, draft:false, skip:0, row:0, cpu:@cpu)
+      @schedules[[n,head,draft,skip,row,cpu]] ||= begin
         # Long-running servers see many different tail lengths. Bound the
         # number of recorded graphs, including their packed argument strings.
         @schedules.shift if @schedules.size >= 12
@@ -229,7 +256,7 @@ module Citron
       kernel, nr, split = case type
         when 'Q4_K' then rows>=8192 ? ['q4_k_4_1',4,1] : (['q4_k_4_8',4,8] if cols>=2048)
         when 'Q5_K' then rows>=8192 ? ['q5_k_4_1',4,1] : (['q5_k_4_8',4,8] if cols>=4096)
-        when 'Q8_0' then cols>=8192 ? ['q8_0_1_8',1,8] : (['q8_0_2_8',2,8] if cols>=2048)
+        when 'Q8_0' then cols>=8192 ? ['q8_0_4_8',4,8] : (['q8_0_2_8',2,8] if cols>=2048)
         end
       ["dv#{width}_#{kernel}",sets.(nr,split),(@n+width-1)/width] if kernel
     end

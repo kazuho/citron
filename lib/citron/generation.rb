@@ -87,12 +87,16 @@ module Citron
       end
     end
 
+    # CPU decoding after Metal prefill is the default where the CPU kernels
+    # run. false selects Metal decoding; nil picks one thread per P-core.
+    def self.decode_threads(cpu_threads)
+      return nil if cpu_threads==false
+      cpu_threads || (defined?(CPUDevice) ? :auto : nil)
+    end
+
     def metal(model,vocab,ids,limit,sampling,capacity,batch,seed,start,mtp,cpu_threads)
       require_relative 'metal'
-      if cpu_threads
-        raise ArgumentError, 'CPU mode requires --prefill-batch 1' if batch && batch != 1
-        batch = 1
-      end
+      cpu_threads = Generation.decode_threads(cpu_threads)
       batch ||= MetalGraph::DEFAULT_BATCH
       target = MetalTarget.new(model,capacity,batch,sampling,mtp:mtp,cpu_threads:cpu_threads)
       rng = Random.new(seed)
