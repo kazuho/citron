@@ -1,6 +1,34 @@
+# Citron for MacBook Pro
+
+This branch is a port of Citron that targets the MacBook Pro (M4 Pro, 24 GB) running Qwen4-35B-A3B-UD-IQ1_S with about 10 GB of memory footprint. Short prompts decode at up to 87 tokens/s with MTP on.
+
+Throughput (tokens/s) with 65,024-token prompts in a 64K window:
+
+| Configuration | English prefill | English decode | Python prefill | Python decode |
+| --- | ---: | ---: | ---: | ---: |
+| Default (INT8 attention) | 613.4 | 62.72 | 613.0 | 63.21 |
+| `--cpu-attention fp32` | 612.7 | 60.36 | 613.0 | 60.52 |
+| `--mtp` | 602.2 | 56.98 | 602.0 | 64.69 |
+| `--mtp --cpu-attention fp32` | 601.1 | 55.42 | 601.8 | 64.19 |
+
+Features:
+
+- The GPU does the prefill and the CPU generates the tokens. Weights are shared in the main memory.
+- 9.5 GiB peak at 64K context, mostly the 8.4 GiB of weights. The n-gram table and token embeddings stay on the SSD.
+- Contexts up to 256K, about 0.7 GiB more per 64K.
+- INT8 attention on the CPU by default (`--cpu-attention fp32` to disable).
+- MTP with `--mtp`.
+- Prompts are cached on disk.
+
+For the full set of benchmarks on MacBook Pro, see [benchmark-macbook.md](benchmark-macbook.md).
+
+The rest of this README is unchanged from upstream.
+
+---
+
 # Citron
 
-Citron is a Ruby inference engine for long contexts and agentic work with Qwen4-35B-A3B. The Radeon RX 7900 XTX backend targets GSQ-RCO-IQ3_XXS with a **256K-token context**. The experimental [Apple silicon backend](#apple-silicon) targets UD-IQ1_S with a **64K-token context**. The prompt and response share this capacity.
+Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response).
 
 At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
@@ -12,28 +40,6 @@ At commit `8ecd8fb`, Citron achieved the following throughput (tokens/s) with 65
 [Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
 
 ## Build
-
-### Apple silicon
-
-Use a recent Ruby with development headers, Rake, CMake, Make and Xcode Command Line Tools. Metal compiles the shaders at runtime. Put both [Unsloth UD-IQ1_S shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) together on a local SSD.
-
-```sh
-git submodule update --init deps/llama.cpp
-rake native
-model=/path/to/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
-echo 'Write a Ruby method that adds two numbers.' | bin/citron --model "$model" --reasoning off
-ruby test/metal_test.rb "$model"
-```
-
-On macOS, Citron selects Metal automatically. Ordinary decoding skips the MTP weights and state. Add `--mtp` to try a single speculative token per step. This costs about 610 MiB extra at 65,536 tokens. For HTTP serving install the `webrick` gem, run `rake chat_ui` and start `bin/citron --model "$model" --listen`. Metal keeps one active session and budgets 64 MiB for prefix checkpoints by default. The DFlash2, three-pass adapter and LangFix options below require Vulkan.
-
-Metal uses one shared allocation for packed weights. The 32 MiB n-gram cache and 4 MiB token cache fetch packed rows from SSD. Prompt processing overlaps these reads with the preceding GPU batch. The default prefill batch is 768 tokens. Attention processes 128 queries at a time to limit scratch space. With a 64K context and MTP off, `--prefill-batch 128` saves about 74 MiB and `--prefill-batch 1024` uses about 29 MiB more than the default. Large batches multiply half-precision tiles with float accumulation, so changing batch width can change the continuation. See the [Metal prefill measurements](benchmark.md#apple-silicon-metal-backend).
-
-For experimental CPU-only generation, add `--cpu` to the stdin command on Apple silicon with ARM dot product and BF16 support. This uses one worker per performance core reported by macOS, falling back to the online processor count if unavailable. Use `--cpu-threads N` to override the count. macOS chooses core placement. Prefill processes one token at a time. Add `--cpu --mtp` to draft one token and verify two tokens together during generation. This reserves about 602 MiB extra at 65,536 tokens. The speedup depends on how many proposals the target accepts. See the [CPU MTP comparison](benchmark.md#cpu-mtp-on-m4-pro). It repacks weights in memory without changing either file and uses the same SSD row caches as Metal. The CPU kernels quantize activations, so greedy outputs can differ from Metal. See the [CPU measurements](benchmark.md#cpu-generation-on-m4-pro).
-
-Set `CITRON_CPU_QK=sdot` with `--cpu` to quantize queries for faster attention scoring during prefill and decode. This can change the generated text. The default keeps float32 queries. See the [speed and prediction comparison](benchmark.md#q8-query-key-scores-on-cpu).
-
-### Radeon RX 7900 XTX
 
 Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
 
