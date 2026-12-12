@@ -517,6 +517,8 @@ bin/citron-bench ordinary --prompt rfc-code --profile decode --label decode-stag
 
 ### How many experts should run together during decode?
 
+The experimental expert schedules in this section (`--expert-group`, `--gate-rows`, `--gate-order`, `--gate-streams`, `--fused-expert-rows`, `--fused-order`, `--serial-grid`, `--all-ups-first`, `--stagger-experts`, `--pack-hidden`, `--overlap-experts` and `--dispatch-control`) were removed after 8531299. Their commands reproduce at that commit.
+
 The following ordinary decode runs used the same 53,140-token RFC prose prompt, compact weights, 262,144-token context and RX 7900 XTX. Each produced the same 1,209-token answer through EOS and used 16.486 GiB of device arenas. Rates exclude the first token. Each row is one uninstrumented run.
 
 | Routed experts per group | Gate rows per workgroup | Execution | Emitted tok/s |
