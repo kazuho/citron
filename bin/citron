@@ -76,6 +76,9 @@ parser = OptionParser.new do |opts|
       decode_options[:cpu_threads] = v
     end
     opts.on('--gpu-decode', 'Decode on Metal instead of the CPU') { decode_options[:cpu_threads] = false }
+    opts.on('--cpu-attention MODE', %w[int8 fp32], 'CPU decoding attention queries: int8 (default) or fp32') do |v|
+      decode_options[:cpu_attention] = v.to_sym
+    end
   end
 
   opts.separator ''

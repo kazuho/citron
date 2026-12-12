@@ -85,7 +85,7 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil, mtp: false, cpu_threads: nil,
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: nil, cache_ram: nil, mtp: false, cpu_threads: nil, cpu_attention: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       if defined?(MetalDevice)
         raise ArgumentError, 'Metal context must be 1..65536' unless context_size.between?(1,65536)
@@ -109,7 +109,7 @@ module Citron
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
                                sessions:cache_sessions || 4,ram_mib:cache_ram || 8192,metal:defined?(MetalDevice),mtp:mtp,
-                               cpu_threads:cpu_threads)
+                               cpu_threads:cpu_threads,cpu_attention:Generation.cpu_attention(cpu_threads,cpu_attention))
       @slot = Mutex.new
       @created = Time.now.to_i
     end

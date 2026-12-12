@@ -42,11 +42,13 @@ module Citron
 
     # Metal always prefills. With cpu_threads the CPU decodes, attached to the
     # Metal device's weights and arena: the handoff copies nothing.
-    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil)
+    # cpu_attention: int8 quantizes the CPU's attention queries for SDOT
+    # scoring (the default); fp32 keeps them in float.
+    CPU_ATTENTION = {int8: :sdot, fp32: :group}.freeze
+    def initialize(model,capacity,batch,sampling,mtp:false,cpu_threads:nil,cpu_attention: :int8)
       if cpu_threads
         raise ArgumentError, 'CPU decoding requires ARM dot product and BF16' unless defined?(CPUDevice)
-        qk = ENV.fetch('CITRON_CPU_QK','group')
-        raise ArgumentError, 'expected group or sdot for CITRON_CPU_QK' unless %w[group sdot].include?(qk)
+        qk = CPU_ATTENTION.fetch(cpu_attention.to_sym) { raise ArgumentError, 'expected int8 or fp32 CPU attention' }
         cpu_threads = CPUDevice.performance_cores if cpu_threads == :auto
         raise ArgumentError, 'expected 1..64 CPU threads' unless cpu_threads.between?(1,64)
       end
@@ -63,13 +65,13 @@ module Citron
       @gpu.pack(@graph.packed_matrices)
       if @cpu
         @cpu_device = CPUDevice.attach(@gpu,capacity,cpu_threads,@graph.cpu_commands(true),@graph.cpu_commands(false).size)
-        @cpu_device.attention_mode = qk.to_sym
+        @cpu_device.attention_mode = qk
         @graph.cpu_mtp(@cpu_device) if mtp
       end
       # Single-token steps, drafts and verification run here.
       @device = @cpu_device || @gpu
       backend = @cpu ? "Metal prefill, CPU decode (#{cpu_threads} threads)" : "Metal"
-      backend += " with Q8 SDOT attention scores" if @cpu && qk=='sdot'
+      backend += ", #{cpu_attention} attention" if @cpu
       warn '%s %.3f GiB packed weights, %.1f MiB arena, 36 MiB row caches' %
         [backend,@graph.weight_bytes/1024.0**3,@graph.arena_bytes/1024.0**2]
     rescue StandardError
