@@ -242,6 +242,22 @@ The warm comparison preceded a final change to startup. Eliminating the IQ2_XXS 
 
 The final implementation reads each page. This moves work to startup and increases residency without allocating another buffer or locking pages. Major page fault counts were unchanged across the decode interval in all six runs. The counters do not distinguish decompression from other causes of page reclaims. Variation across launches is larger than the small difference in mean CLI decode throughput between the original and final builds.
 
+### CPU selection and shared Q8 inputs on M4 Pro
+
+The router keeps maxima for 16 groups of 16 scores. After each selection it updates only the winning group. The vocabulary scan skips groups of 32 finite scores when their maximum cannot enter the top k. Both scans still favor the earliest index on ties. In the first and last overlapping passes of `diagnostics/bench-cpu-stages "$model" 128`, candidate selection fell from 131 to 16 µs/token.
+
+For the 8,192-column Q8 projections immediately after RMS normalization, the four stream owners now pack their own outputs once. All workers read those blocks after the existing barrier. This adds 8.5 KiB of reusable scratch per session and leaves the packed weights unchanged.
+
+A temporary comparison build switched paths between tokens using the replay loop in `diagnostics/bench-cpu-ffn`. Each path ran twice at each of 256 positions with eight workers and the `rejoin` schedule. All top-20 IDs and scores matched the serial reference byte for byte.
+
+| Path | Decode tokens/s | Median ms/token | Mean expert ms/token |
+| --- | ---: | ---: | ---: |
+| 08fdbfa | 70.55 | 13.378 | 5.018 |
+| Faster router and vocabulary selection | 73.49 | 12.999 | 4.678 |
+| Also share packed Q8 inputs | 74.54 | 12.877 | 4.640 |
+
+Fresh CLI launches showed a smaller gain. With the same 45-token prompt, 128 generated tokens and greedy sampling, the baseline measured 74.10 and 74.66 tokens/s. The final build measured 76.05 and 74.73 tokens/s. The launch order was baseline, final, final, baseline. All four outputs matched byte for byte and peak RSS rounded to 8,659 MiB in each run.
+
 ## IQ3_XXS with 261,673 input tokens in a 256K window
 
 At `e5cbe3f`, both trial-zero prompts contained 261,673 tokens in a 262,144-token window. Each row represents one ordinary run and one adaptive DFlash2 run on a single RX 7900 XTX. Each run generated 256 tokens with greedy decoding. Prefill uses the full `prompt eval` timer. Decode counts the 255 tokens emitted after the first. Rates are in tokens/s.

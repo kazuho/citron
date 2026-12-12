@@ -34,6 +34,7 @@ typedef struct {
     uint32_t p[8];
     size_t stride;
     int split; // Start of a validated, independent pair of expert branches.
+    int mix_q8; // Adjacent RMS and Q8 projection sharing the packed input.
 } Command;
 typedef struct {
     uint64_t elapsed, wait;
@@ -58,6 +59,7 @@ struct CPU {
     int prompt, total, end, pos;
     float cs[2][64];
     int8x8_t iq1[4096], iq2[128];
+    block_q8_0 mix_input[256];
     atomic_uint arrived;
     atomic_uint routed, next, shared;
     pthread_cond_t branch;
@@ -339,8 +341,12 @@ static void projection(CPU *d, const Command *c, int id, int nt) {
         q5_matvec(n, nb, src, input.k, y);
         break;
     case OP_mv_q8_0:
-        pack_q8(x, input.q, cols / 32);
-        q8_matvec(n, cols / 32, src, input.q, y);
+        if (c->mix_q8)
+            q8_matvec(n, 256, src, d->mix_input, y);
+        else {
+            pack_q8(x, input.q, cols / 32);
+            q8_matvec(n, cols / 32, src, input.q, y);
+        }
         break;
     case OP_mv_bf16:
         for (int i = 0; i < cols; i += 4)
@@ -573,7 +579,12 @@ static void execute(CPU *d, int id) {
                 EACH(j, p[2] / 2048) iq4_row((const void *)A(0), A(1) + j * 2048, 2048);
                 break;
             case OP_rms:
-                EACH(h, 4) normalize(A(0) + 2048 * h, W(1) + 2048 * h, A(2) + 2048 * h, 2048, NULL);
+                EACH(h, 4) {
+                    normalize(A(0) + 2048 * h, W(1) + 2048 * h, A(2) + 2048 * h, 2048, NULL);
+                    // The RMS barrier publishes all four packed streams.
+                    if (c->mix_q8)
+                        pack_q8(A(2) + 2048 * h, d->mix_input + 64 * h, 64);
+                }
                 break;
             case OP_norm:
                 EACH(h, 32) normalize(A(0) + 128 * h, W(1), A(2) + 128 * h, 128, A(6) + 8192 + 128 * h);
@@ -990,6 +1001,11 @@ static VALUE open_cpu(VALUE klass, VALUE fdv, VALUE ranges, VALUE arena, VALUE c
     for (int i = 0; i < d->total; i++)
         compile(d, d->cmd + i, rb_ary_entry(commands, i), RSTRING_PTR(scratch));
     RB_GC_GUARD(scratch);
+    for (int i = 0; i + 1 < d->total; i++) {
+        Command *c = d->cmd + i;
+        if (c->op == OP_rms && c[1].op == OP_mv_q8_0 && c[1].p[3] == 8192 && c[1].p[1] == c->p[2])
+            c->mix_q8 = c[1].mix_q8 = 1;
+    }
     // IQ2 no longer gets a repacking pass. Read one byte per weight
     // page now to reduce page reclaims during sparse expert access.
     size_t page = getpagesize();

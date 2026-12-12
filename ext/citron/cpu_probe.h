@@ -36,6 +36,12 @@ static void probe_projection(CPU *d, const Command *c, int id, int nt) {
     if (d->probe == EMPTY)
         return;
     const uint32_t *p = c->p;
+    if (d->probe == PACK && c->mix_q8) {
+        // Use the same stream owners as the preceding RMS operation.
+        for (int h = 4 * id / nt; h < 4 * (id + 1) / nt; h++)
+            probe_pack(c->op, d->a + p[1] + 2048 * h, 2048);
+        return;
+    }
     int rows = p[4], slots = p[5], groups = rows * slots / 4;
     int first = groups * id / nt * 4, last = groups * (id + 1) / nt * 4;
     if (rows == 1)

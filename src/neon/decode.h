@@ -111,18 +111,33 @@ static void delta(float *state, const float *qkv, const float *coef, float *out,
     }
 }
 
+static inline float max16(const float *x) {
+    float32x4_t lo = vmaxnmq_f32(vld1q_f32(x), vld1q_f32(x + 4));
+    float32x4_t hi = vmaxnmq_f32(vld1q_f32(x + 8), vld1q_f32(x + 12));
+    return vmaxnmvq_f32(vmaxnmq_f32(lo, hi));
+}
+
 static void route(float *x, float *ids, float *prob) {
+    // Refresh only the winning group. Scan ties in ascending expert order.
+    float maxima[16];
+    for (int i = 0; i < 16; i++)
+        maxima[i] = max16(x + i * 16);
     float peak = 0, sum = 0;
     for (int j = 0; j < 8; j++) {
         int best = 0;
-        for (int i = 1; i < 256; i++)
-            if (x[i] > x[best])
-                best = i;
+        float high = max16(maxima);
+        if (high > x[0]) {
+            while (maxima[best / 16] != high)
+                best += 16;
+            while (x[best] != high)
+                best++;
+        }
         if (!j)
             peak = x[best];
         ids[j] = best;
         sum += prob[j] = expf(x[best] - peak);
         x[best] = -INFINITY;
+        maxima[best / 16] = max16(x + (best & ~15));
     }
     for (int j = 0; j < 8; j++)
         prob[j] /= sum;

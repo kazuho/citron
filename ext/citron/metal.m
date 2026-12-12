@@ -4,6 +4,9 @@
 #include <unistd.h>
 #include "bindings.h"
 #include <ruby/thread.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 // Metal objects are held by a single Ruby-owned session. Only one command
 // buffer may be in flight. The CPU can prepare the next row batch meanwhile.
@@ -232,18 +235,37 @@ VALUE citron_candidates(float *v, unsigned n, unsigned k, VALUE history, VALUE p
     }
     Candidate best[64];
     unsigned used = 0;
-    for (unsigned i = 0; i < n; i++) {
-        float x = v[i];
-        if (!isfinite(x))
-            rb_raise(rb_eRuntimeError, "nonfinite logit");
-        if (used == k && x <= best[k - 1].logit)
-            continue;
-        unsigned j = used < k ? used++ : k - 1;
-        while (j && best[j - 1].logit < x) {
-            best[j] = best[j - 1];
-            j--;
+    for (unsigned i = 0; i < n;) {
+#ifdef __ARM_NEON
+        // Most blocks cannot beat the current cutoff. Propagating NaNs
+        // through both extrema keeps the scalar nonfinite check intact.
+        if (used == k && n - i >= 32) {
+            float32x4_t lo = vld1q_f32(v + i), hi = lo;
+            for (unsigned j = 4; j < 32; j += 4) {
+                float32x4_t values = vld1q_f32(v + i + j);
+                lo = vminq_f32(lo, values);
+                hi = vmaxq_f32(hi, values);
+            }
+            if (vmaxvq_f32(hi) <= best[k - 1].logit && vminvq_f32(lo) > -INFINITY) {
+                i += 32;
+                continue;
+            }
         }
-        best[j] = (Candidate){i, x};
+#endif
+        unsigned end = i + MIN(32u, n - i);
+        for (; i < end; i++) {
+            float x = v[i];
+            if (!isfinite(x))
+                rb_raise(rb_eRuntimeError, "nonfinite logit");
+            if (used == k && x <= best[k - 1].logit)
+                continue;
+            unsigned j = used < k ? used++ : k - 1;
+            while (j && best[j - 1].logit < x) {
+                best[j] = best[j - 1];
+                j--;
+            }
+            best[j] = (Candidate){i, x};
+        }
     }
     return rb_str_new((const char *)best, k * sizeof(Candidate));
 }

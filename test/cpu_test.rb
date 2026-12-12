@@ -40,6 +40,67 @@ class CPUDeviceTest < Minitest::Test
     end
   end
 
+  def test_shared_q8_input
+    # Project the same normalized vector twice. Only the first projection
+    # can reuse the input packed by the four RMS stream owners.
+    rows = 32
+    rng = Random.new(3)
+    weights = Array.new(rows*256) { [0x2000].pack('S')+rng.bytes(32) }.join
+    commands = [['rms',4,1,[0,0,8192,4].pack('L*')]]
+    2.times do |i|
+      args = [8192+i*weights.size/4,8192,16384+i*rows,8192,rows,1,0,1]
+      commands << ['mv_q8_0',rows,1,args.pack('L*')]
+    end
+    Tempfile.create('cpu-mix') do |f|
+      f.binmode
+      f.write(([1.0]*8192).pack('e*')+weights*2)
+      f.flush
+      [1,3,8].each do |threads|
+        dev = CPUDevice.open(f.fileno,[0,f.size],(16384+2*rows)*4,2,threads,commands,1)
+        2.times do |pos|
+          dev.write(0,Array.new(8192) { rng.rand-0.5 }.pack('e*'))
+          dev.run(pos,true)
+          assert_equal dev.read((16384+rows)*4,rows*4),dev.read(16384*4,rows*4)
+        end
+      ensure
+        dev&.close
+      end
+    end
+  end
+
+  def test_expert_and_token_selection
+    cmd = ['route',1,1,[0,256,264,0].pack('L*')]
+    Tempfile.create('cpu-top-k') do |f|
+      f.write('test')
+      f.flush
+      dev = CPUDevice.open(f.fileno,[0,4],272*4,1,2,[cmd],0)
+      rng = Random.new(19)
+      scores = Array.new(256,-5)
+      [0,15,16,17,18,31,32,63,64,255].each { |i| scores[i] = 1 }
+      scores[255] = 2
+      [scores,Array.new(256,0),Array.new(256) { rng.rand(-8..8) }].each do |logits|
+        order = logits.each_index.sort_by { |i| [-logits[i],i] }
+        dev.write(0,logits.pack('e*'))
+        dev.run(0,true)
+        assert_equal order.first(8),dev.read(256*4,32).unpack('e*')
+        [1,20,64].each do |k|
+          dev.write(0,logits.pack('e*'))
+          expected = order.first(k).map { |i| [i,logits[i]].pack('Le') }.join
+          assert_equal expected,dev.candidates(0,256,k,[],0,1)
+        end
+      end
+      # Include a partial block and a penalty that changes the winner.
+      dev.write(0,(Array.new(66,0)+[1]).pack('e*'))
+      assert_equal [0,0].pack('Le'),dev.candidates(0,67,1,[66],1,1)
+      [Float::NAN,Float::INFINITY,-Float::INFINITY].each do |bad|
+        dev.write(0,(Array.new(63,0)+[bad]).pack('e*'))
+        assert_raises(RuntimeError) { dev.candidates(0,64,1,[],0,1) }
+      end
+    ensure
+      dev&.close
+    end
+  end
+
   def test_pool_selection
     # More than 512 complete pools and one incomplete pool. The highest
     # scores come last, and ties at the cutoff should favor earlier pools.
