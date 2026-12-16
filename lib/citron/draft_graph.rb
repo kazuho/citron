@@ -8,6 +8,8 @@ module Citron
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
+    # Device memory of the drafter's arena (its vocabulary table stays in system memory).
+    def vram_bytes = @words*4
 
     def initialize(path,width,target:nil)
       @model = GGUF.new(path)
@@ -74,7 +76,7 @@ module Citron
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
-                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime) do |ctx,upload|
+                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime, upload:true) do |ctx,upload|
         @ctx = ctx
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
